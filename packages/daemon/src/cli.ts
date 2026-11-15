@@ -2,7 +2,9 @@
 // ccremote 命令行：start / token / pair / devices / password / doctor / profiles (list|check|import)
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { homedir, userInfo } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -26,6 +28,7 @@ import { LimitScheduler } from './sched/limits.ts';
 import { AppServer } from './server/server.ts';
 import { SessionManager } from './session/manager.ts';
 import { VERSION } from './version.ts';
+import { executeService, servicePlan, type ServiceAction } from './service.ts';
 
 const HELP = `ccremote ${VERSION}
 
@@ -36,6 +39,8 @@ const HELP = `ccremote ${VERSION}
   ccremote devices [revoke <设备 id>]              列出已配对的设备 / 吊销一台
   ccremote password set|off|status                 手机上的密码登录：设置 / 关闭 / 查看（可选，默认只能配对）
   ccremote doctor                                  检查运行环境
+  ccremote service install|uninstall|status [--dry-run]
+                                                   当前用户登录自启；install 不立即启动
   ccremote profiles list                           列出启动配置
   ccremote profiles check                          校验启动配置（不显示密钥）
   ccremote profiles import <文件> [--write] [--store-secrets]
@@ -328,7 +333,20 @@ async function cmdDoctor(): Promise<number> {
     line(false, (e as Error).message);
   }
   line(webRoot() ? true : 'warn', webRoot() ? `网页资源：${webRoot()}` : '没有找到网页构建产物（开发时先运行 pnpm build）');
+  try { line('warn', await executeService(currentServicePlan('status'))); }
+  catch (e) { line('warn', `登录自启检查：${(e as Error).message}`); }
   return bad ? 1 : 0;
+}
+
+function currentServicePlan(action: ServiceAction) {
+  return servicePlan(action, { platform: process.platform, node: resolve(process.execPath), cli: fileURLToPath(import.meta.url), cwd: resolve(process.cwd()), home: resolve(appHome()), userHome: homedir(), path: process.env.PATH ?? process.env.Path ?? '', uid: process.platform === 'win32' ? 0 : userInfo().uid, systemRoot: process.env.SystemRoot });
+}
+
+async function cmdService(argv: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { 'dry-run': { type: 'boolean' } } });
+  const action = positionals[0];
+  if (!['install', 'uninstall', 'status'].includes(action ?? '') || positionals.length !== 1) throw new Error('用法：ccremote service install|uninstall|status [--dry-run]');
+  process.stdout.write(await executeService(currentServicePlan(action as ServiceAction), { dryRun: values['dry-run'] }) + '\n');
 }
 
 function cmdProfiles(argv: string[]): number {
@@ -397,6 +415,8 @@ async function main(): Promise<void> {
       case 'doctor':
         process.exitCode = await cmdDoctor();
         return;
+      case 'service':
+        return await cmdService(rest);
       case 'profiles':
         process.exitCode = cmdProfiles(rest);
         return;

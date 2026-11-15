@@ -14,7 +14,7 @@ export interface LaunchRequest {
   effort?: string | undefined;
   skipPermissions?: boolean | undefined;
   debug?: boolean | undefined;
-  /** claude 的会话 id；同一个 config_dir 下才能找到（风险 R11） */
+  /** Agent 的会话 id；同一个记录目录下才能恢复（风险 R11） */
   resume?: string | undefined;
 }
 

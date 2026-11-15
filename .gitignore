@@ -1,4 +1,5 @@
 node_modules/
+.pnpm-store/
 dist/
 coverage/
 *.log
@@ -10,4 +11,8 @@ spikes/work/spike.txt
 test-results/
 playwright-report/
 .dev-home/
+.artifacts/
+/packages/daemon/web/
+/packages/daemon/README.md
+/packages/daemon/LICENSE
 spikes/work/shot.png

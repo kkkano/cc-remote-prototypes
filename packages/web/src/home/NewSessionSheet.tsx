@@ -1,5 +1,5 @@
 // 新会话面板：先选启动配置，再选目录（可浏览电脑上的文件夹）、effort 和开关；
-// 目录下已有的 claude 对话会列出来，点一下用 --resume 接着聊。
+// 按 Profile 列出全部项目或指定目录的 Claude/Codex 记录，退出外部终端后才能恢复。
 import { useEffect, useMemo, useState } from 'react';
 import type { ConversationSummary, ProfileSummary } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
@@ -38,6 +38,8 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [convos, setConvos] = useState<ConversationSummary[] | null>(null);
+  const [scope, setScope] = useState<'all' | 'cwd'>('all');
+  const [convoError, setConvoError] = useState('');
   const now = useNow(60_000);
   const presets = useMemo(() => [...new Set([...(profile?.cwdPresets ?? []), ...recentCwds()])], [profile]);
   const skipPermissions = skip ?? profile?.skipPermissions ?? false;
@@ -45,32 +47,33 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
   useEffect(() => {
     const dir = cwd.trim();
     setConvos(null);
-    if (!profile || !dir) return;
+    setConvoError('');
+    if (!profile || (scope === 'cwd' && !dir)) return;
     let live = true;
     const t = window.setTimeout(() => {
       conn
-        .api<{ list: ConversationSummary[] }>(`/api/conversations?profile=${encodeURIComponent(profile.name)}&cwd=${encodeURIComponent(dir)}`)
+        .api<{ list: ConversationSummary[] }>(`/api/conversations?profile=${encodeURIComponent(profile.name)}${scope === 'cwd' ? `&cwd=${encodeURIComponent(dir)}` : ''}`)
         .then((r) => live && setConvos(r.list))
-        .catch(() => live && setConvos([]));
+        .catch((e: Error) => live && setConvoError(e.message));
     }, CONVO_DEBOUNCE_MS);
     return () => {
       live = false;
       clearTimeout(t);
     };
-  }, [cwd, profile]);
+  }, [cwd, profile, scope]);
 
-  const launch = async (resume?: string) => {
-    if (!profile || !cwd.trim()) return;
+  const launch = async (conversation?: ConversationSummary) => {
+    const dir = conversation?.cwd ?? cwd.trim();
+    if (!profile || !dir) return;
     setBusy(true);
     try {
-      const dir = cwd.trim();
       const sid = await conn.request('launch', {
         profile: profile.name,
         cwd: dir,
         ...(effort ? { effort } : {}),
         skipPermissions,
         ...(debug ? { debug } : {}),
-        ...(resume ? { resume } : {}),
+        ...(conversation ? { resume: conversation.id } : {}),
       });
       localStorage.setItem(RECENT_KEY, JSON.stringify([dir, ...recentCwds().filter((c) => c !== dir)].slice(0, 8)));
       localStorage.setItem(LAST_PROFILE_KEY, profile.name);
@@ -127,14 +130,22 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
               ))}
             </datalist>
           </label>
+          <div className="convo-scope" role="group" aria-label="历史记录范围">
+            <button type="button" className="cmd" aria-pressed={scope === 'all'} onClick={() => setScope('all')}>全部项目最近记录</button>
+            <button type="button" className="cmd" aria-pressed={scope === 'cwd'} onClick={() => setScope('cwd')}>当前项目记录</button>
+          </div>
+          <p className="resume-warning" role="note">先退出电脑终端中的同一会话，再点“在这里继续”。这会用所选 Profile 恢复记录并启动托管会话，无法接管仍运行的外部终端。</p>
+          {convoError && <p role="alert">{convoError}</p>}
+          {convos?.length === 0 && <p className="field-note">所选范围内没有可恢复的最近记录</p>}
           {!!convos?.length && (
             <div className="convos">
-              <span className="field-note">这个文件夹下已有的对话，点一下接着聊（--resume）</span>
+              <span className="field-note">{profile.agent} · {scope === 'all' ? '全部项目最近记录' : '当前项目记录'}</span>
               {convos.map((c) => (
-                <button key={c.id} type="button" className="row" disabled={busy} onClick={() => void launch(c.id)}>
+                <button key={c.id} type="button" className="row" disabled={busy} onClick={() => void launch(c)}>
                   <span className="stack">
                     <span className="t">{c.title}</span>
-                    <span className="d mono">{c.id.slice(0, 8)}</span>
+                    <span className="d mono">{c.cwd}</span>
+                    <span className="d">在这里继续 · {c.id.slice(0, 8)}</span>
                   </span>
                   <span className="meta">{ago(c.updatedAt, now)}</span>
                 </button>
@@ -150,7 +161,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
             调试日志
             <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
           </label>
-          <p className="hint">第一次在某个目录启动时，claude 会先问是否信任这个文件夹，默认选项是“退出”。进会话后按 ↓ 再按 ⏎ 选“信任”。</p>
+          <p className="hint">第一次在某个目录启动时，{profile.agent} 可能要求信任目录或登录，请在终端里确认。</p>
           <button type="submit" className="primary" disabled={busy || !cwd.trim()}>
             {busy ? '启动中…' : '启动'}
           </button>

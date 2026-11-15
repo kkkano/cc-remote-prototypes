@@ -13,7 +13,8 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "smoke:package": "node scripts/package-smoke.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

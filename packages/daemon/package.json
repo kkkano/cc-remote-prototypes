@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "用手机遥控电脑上的 Claude Code 和 Codex",
   "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/kkkano/cc-remote-prototypes.git" },
   "type": "module",
   "bin": {
     "ccremote": "dist/cli.js"
@@ -10,7 +11,9 @@
   "files": [
     "dist",
     "relay",
-    "web"
+    "web",
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22"
@@ -22,7 +25,6 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@ccremote/protocol": "workspace:*",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "node-pty": "1.1.0",
@@ -37,6 +39,7 @@
     "@napi-rs/keyring": "^1.1.0"
   },
   "devDependencies": {
+    "@ccremote/protocol": "workspace:*",
     "@types/qrcode": "^1.5.6",
     "@types/web-push": "^3.6.4",
     "@types/ws": "^8.18.0",

@@ -1,6 +1,6 @@
 # 远程访问、配对和通知
 
-ccremote 的后台程序只监听 `127.0.0.1`。手机要从公司网络之外访问，需要一个 **HTTPS** 入口把请求转到这台电脑。只有 HTTPS 地址才能安装成应用（PWA）、收到通知。
+ccremote 默认只监听 `127.0.0.1`。电脑本机用 `start` 打印的本机地址；手机需要一个 **HTTPS** 入口把请求转到这台电脑。手机的 localhost 是手机自己，局域网 HTTP 也不能代替 PWA/推送的 HTTPS 前提。
 
 > 先确认所在单位的远程访问政策。拿到设备令牌，就能以你的身份在这台电脑上执行任意命令。
 
@@ -16,10 +16,14 @@ ccremote 的后台程序只监听 `127.0.0.1`。手机要从公司网络之外�
 不管用哪种方案，最后都要在 `~/.ccremote/config.yaml` 里写上手机访问的地址，然后重启后台程序：
 
 ```yaml
-public_origin: https://你的地址
+public_origin: https://remote.example.com
 ```
 
 浏览器的 Origin 必须和它一致，否则接口和 WebSocket 一律返回 403，后台日志里会出现 `origin.rejected`。
+
+先按 README 构建并 `start`，再配置 HTTPS 和 `public_origin`，重启后台后才能 `pair` 扫码。npm 尚未发布时用 `node packages/daemon/dist/cli.js` 代替下文的 `ccremote`。不要把带本机令牌的 URL 或配对码发到公开地方。
+
+登录自启可主动执行 `ccremote service install`，安装后**下次登录**启动，当前不会另起实例。配置 HTTPS 后要先结束旧后台再启动，使新配置生效；不能靠安装自启重载配置。隧道的登录自启由对应工具自行管理，ccremote 不代装/代注册隧道。电脑必须保持登录，休眠、公司网络限制和证书到期仍可能使手机无法连接。
 
 ## A. Tailscale Serve
 
@@ -36,7 +40,7 @@ public_origin: https://你的地址
 
 关闭入口：`tailscale serve reset`。
 
-手机上的 Tailscale 断开时打不开页面，但**通知照样能收到**：通知走 Apple 或 Google 的推送服务，不经过 Tailscale。
+手机上的 Tailscale 断开时打不开页面。通知走 Apple 或 Google 的推送服务，不经过 Tailscale；是否送达仍取决于网络、系统权限和主屏幕安装状态，需在主人手机上验证。
 
 ## A2. Tailscale Funnel（手机不装 Tailscale）
 
@@ -50,7 +54,7 @@ tailscale funnel status          # https://<电脑名>.<tailnet>.ts.net (Funnel 
 
 `public_origin` 不用改。第一次使用时 Tailscale 可能要求在后台允许这台电脑使用 Funnel，照着提示的链接点一下。关闭：`tailscale funnel --https=443 off`。
 
-公网上任何人都能打开配对页，但做不了任何事：配对只能在电脑上发起，配对码输错 5 次作废，设备令牌是 256 位随机数，其他网址发起的连接一律拒绝。流量经过 Tailscale 的中转服务器，延迟比直连略高。
+公网上任何人都能打开配对/登录页面。执行功能需要有效设备令牌；配对码输错 5 次作废，其他网址的 Origin 会被拒绝。若开启密码登录，公网访客也能尝试密码，必须使用强密码。公开入口仍有攻击与流量风险，不因有配对认证就变成私有网络。流量可能经过 Tailscale 中转服务器。
 
 ## B. VPS 上的 frp + Caddy
 
@@ -158,7 +162,7 @@ ccremote password off      # 关闭；已经登录的设备不受影响
 
 ### 网页推送（Web Push）
 
-在手机的“设置”页点“开启这台设备的通知”就行，不需要额外配置。通知内容是端到端加密的，Apple 和 Google 看不到。
+在手机的“设置”页点“开启这台设备的通知”。Web Push 的载荷按协议加密，推送服务仍可见流量元数据。通知包含会话名与状态，请勿用敏感内容命名。权限允许并不证明后台网络可达或通知实际送达，真机验收要覆盖锁屏收到、点击进入对应会话。
 
 如果公司网络连不上推送服务，给后台程序配一个代理：
 

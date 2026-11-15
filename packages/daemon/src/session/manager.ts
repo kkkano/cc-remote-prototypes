@@ -7,6 +7,7 @@ import { basename, join } from 'node:path';
 import type { CommandCount, LimitInfo, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
+import { recordDirKey, recordDirOf } from '../ingest/browse.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
 import { buildCodexLaunch } from '../launch/codex.ts';
 import { RolloutRegistry, RolloutTail, type RolloutLine } from '../ingest/rollout.ts';
@@ -28,6 +29,8 @@ interface Entry {
   pty: PtyHost | null;
   pid: number | null;
   runDir: string;
+  /** 启动时实际使用的记录目录，只在后台内部比较，不下发手机。 */
+  recordDir?: string;
   watch: InterruptWatch;
   /** 用户要求结束（stop），退出不算意外 */
   stopRequested?: boolean;
@@ -130,6 +133,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   private emitting = false;
   /** 已被某个 codex 会话认领的 rollout 文件 */
   private readonly rollouts = new RolloutRegistry();
+  /** before 脚本等异步步骤期间也占位，防止两个并发请求恢复同一记录。 */
+  private readonly pendingResumes = new Set<string>();
   commands: CommandCount[] = [];
   profiles: Profile[];
 
@@ -235,6 +240,21 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const cwd = expandHome(req.cwd);
     if (!dirExists(cwd)) throw new Error(`目录不存在：${cwd}`);
 
+    const recordDir = recordDirKey(recordDirOf(profile, this.opts.baseEnv ?? process.env));
+    const key = req.resume ? JSON.stringify([profile.agent, recordDir, req.resume]) : null;
+    if (key) {
+      const active = [...this.entries.values()].some((e) => e.pty?.alive && e.info.agent === profile.agent && e.info.agentSessionId === req.resume && e.recordDir === recordDir);
+      if (active || this.pendingResumes.has(key)) throw new Error('同一记录已在托管会话中运行或启动，请先结束该会话');
+      this.pendingResumes.add(key);
+    }
+    try {
+      return await this.launchPrepared(profile, req, cwd);
+    } finally {
+      if (key) this.pendingResumes.delete(key);
+    }
+  }
+
+  private async launchPrepared(profile: Profile, req: LaunchRequest & { cols?: number; rows?: number }, cwd: string): Promise<SessionInfo> {
     const sid = randomBytes(6).toString('base64url');
     const secret = randomBytes(24).toString('base64url');
     const runDir = paths.run(sid);
@@ -283,7 +303,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       exitCode: null,
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
-    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, watch: new InterruptWatch() };
+    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, recordDir: recordDirKey(plan.configDir), watch: new InterruptWatch() };
     this.entries.set(sid, entry);
     host.on('frame', (f) => {
       this.emit('frame', sid, f);

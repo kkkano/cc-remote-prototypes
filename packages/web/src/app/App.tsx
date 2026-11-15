@@ -54,6 +54,9 @@ export function App() {
   return (
     <div className="app">
       {banner && <div className={`conn conn-${st.status}`}>{banner}</div>}
+      {st.refreshRequired && <div className="version-warning" role="status">后台版本已变化（{st.serverVersion}），请先保存草稿再手动刷新。
+        <button type="button" className="cmd" onClick={() => location.reload()}>手动刷新</button>
+      </div>}
       {page}
       <div className="toasts" aria-live="polite">
         {st.notices.map((n) => (

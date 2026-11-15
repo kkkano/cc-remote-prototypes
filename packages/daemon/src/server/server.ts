@@ -15,7 +15,8 @@ import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
 import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
-import { configDirOf, listConversations, listDirs } from '../ingest/browse.ts';
+import { listProfileConversations, listDirs } from '../ingest/browse.ts';
+import { ConfigError } from '../config/load.ts';
 
 export interface ServerOptions {
   host: string;
@@ -364,15 +365,17 @@ export class AppServer {
     }
   }
 
-  /** GET /api/conversations?profile=…&cwd=… 这个文件夹下已有的 claude 对话，最近的在前 */
+  /** GET /api/conversations?profile=…[&cwd=…]：只读摘要，最近的在前。 */
   private async conversations(res: ServerResponse, url: URL): Promise<void> {
     const profile = this.o.manager.profiles.find((p) => p.name === url.searchParams.get('profile'));
     const cwd = url.searchParams.get('cwd') ?? '';
-    if (!profile || profile.agent !== 'claude' || !cwd.trim()) return json(res, 200, { list: [] });
+    if (!profile) return json(res, 400, { error: '启动配置不存在' });
+    if (cwd.length > 1024) return json(res, 400, { error: '项目目录过长' });
     try {
-      json(res, 200, { list: await listConversations(configDirOf(profile), cwd) });
+      json(res, 200, { list: await listProfileConversations(profile, cwd) });
     } catch (e) {
       this.o.log.warn('conversations.failed', { err: String(e) });
+      if (e instanceof ConfigError) return json(res, 400, { error: e.message });
       json(res, 200, { list: [] });
     }
   }

@@ -3,6 +3,7 @@
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
 import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
+import { needsRefresh } from './version.ts';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -11,6 +12,7 @@ export type ConnStatus = 'connecting' | 'open' | 'closed' | 'unauthorized' | 'no
 export interface ConnState {
   status: ConnStatus;
   serverVersion: string | null;
+  refreshRequired: boolean;
   profiles: ProfileSummary[];
   quotaGroups: QuotaGroupInfo[];
   commands: CommandCount[];
@@ -44,7 +46,7 @@ const CMD_TIMEOUT_MS = 8_000;
 
 export type CmdData = Extract<ClientMessage, { t: 'cmd' }>['data'];
 
-class Conn {
+export class Conn {
   private ws: WebSocket | null = null;
   private listeners = new Set<() => void>();
   private sinks = new Map<string, TermSink>();
@@ -56,7 +58,7 @@ class Conn {
   private heartbeat: number | undefined;
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
-  state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [], device: null, push: null };
+  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -178,7 +180,7 @@ class Conn {
     switch (m.t) {
       case 'hello':
         this.retry = 0;
-        this.set({ status: 'open', serverVersion: m.data.serverVersion, profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
+        this.set({ status: 'open', serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
         // 重连后恢复终端订阅，只补增量
         for (const sid of this.sinks.keys()) this.sendSub(sid);
         return;

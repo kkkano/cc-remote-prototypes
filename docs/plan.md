@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）；M5、M6 已完成（2026-11-15）；之后：M7 |
+| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）；M5、M6 已完成（2026-11-15）；M7 代码与发布准备完成，真机和发布待验收 |
 | 依据 | 需求讨论（2026-11-14）、原型 `E:/cc-remote-prototypes/`（主人选定：C 做首页，B 做会话详情） |
 | 项目名 | 工作名 `ccremote`（配置目录 `~/.ccremote/`、命令 `ccremote start`、环境变量前缀 `CCREMOTE_`）；下文仍用 `<app>` 代指，正式定名后全局替换。不用 `ccr`：与 claude-code-router 的命令重名 |
 | 计划位置 | 仓库 `kkkano/cc-remote-prototypes` 的 `docs/plan.md`（本地 `E:/ccremote`） |
@@ -109,10 +109,10 @@
 
 ### 4.2 零侵入原则
 
-- 不修改用户的 `settings.json`、`config.toml`、`auth.json`、PowerShell profile。
+- 不直接修改用户的 Agent 源配置 `settings.json`、`config.toml`、`auth.json`、PowerShell profile；原生 Agent 自己仍会写历史、信任目录或登录状态。
 - 所有注入只通过启动参数（`--settings`、`-c`）和子进程环境变量完成。
 - Codex 需要独立 `CODEX_HOME` 时，只在 `~/.<app>/codex-homes/` 下生成。
-- 卸载只需要停掉程序、删除 `~/.<app>/`。
+- 用户主动安装登录自启会写本程序的用户级系统配置；卸载先 `service uninstall`、停掉程序，再由用户确认删除私有数据。`service --dry-run` 不执行命令、不读写系统配置。
 
 ---
 
@@ -562,6 +562,14 @@
 
 **完成标准**：陌生用户照着 README 能在 10 分钟内用手机连上自己的 claude；第 12 节的最终验收场景全部通过。
 
+**实施状态（2026-11-15）**：M7 代码、自动化用例与发布准备文档已实现，整体完成标准仍待主人真机验收；没有实际安装服务或发布。
+
+- 按 Profile 浏览 Claude 全部项目最近记录 / 对应 CODEX_HOME 最近 rollout，支持可选 cwd、files 独立 home、只读有限扫描与标题脱敏；手机醒目提示先退出外部终端，再使用记录 cwd/ID 恢复。manager 按实际记录目录和 ID 阻止活跃/并发重复恢复。
+- `service install|uninstall|status` 与 doctor 检查已加入：Windows InteractiveToken 登录任务、macOS 用户 LaunchAgent、Linux systemd --user。安装下次登录启动，dry-run 不执行/读写系统配置，三平台生成器及执行层使用 mock 验证。
+- npm 包保持 0.1.0，协议作为打包开发依赖；web、relay、README、MIT LICENSE 随包。package.json 提供唯一版本；网页版本差异只显示手动刷新，保留草稿。手动 release workflow 默认仅准备 tarball，显式开启且经环境审批才发布。
+- 新增 profiles/security/releasing、CONTRIBUTING、gitleaks 配置与 CI；完善 README/remote-access。来源合规仍需人工审阅，扫描不能证明无 EA 来源。
+- 主控实际验收：完整 `pnpm test` 137/137、`pnpm test:e2e` 21/21、三包类型检查、独立 tarball smoke 均通过；全部 18 个 Git 提交与交付源码 gitleaks 扫描无泄露。收尾修复 Claude 目录 env 覆盖优先级后，仅追加定向回归 19/19（含 5 个新增用例），重建包并通过独立 smoke，不重复广泛测试。阶段性 CIM 权限失败、最终证据及真机待验项见 [M7 验收记录](acceptance/m7.md)。
+
 ### 里程碑依赖与排期
 
 ```
@@ -653,7 +661,7 @@ M0 ─► M1 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
 
 ## 11. 回滚与卸载
 
-- 零侵入（4.2 节）：卸载 = `<app> service uninstall` → 停止程序 → 删除 `~/.<app>/`。用户的 claude 和 codex 配置不需要恢复，因为从来没被改过。
+- 配置限界（4.2 节）：卸载 = `<app> service uninstall` → 停止程序 → 用户确认后删除 `~/.<app>/`。程序不直接修改 Agent 源配置；Agent 自身保存的登录/历史变化不由卸载自动回滚。
 - 版本回退：`npm i -g <app>@<旧版本>`。`state.json` 带版本号；旧版本读到新格式时只读不写，并给出提示。
 - 推送和设备：吊销全部设备 = 删除 `devices.json` 后重启程序。
 
@@ -662,6 +670,8 @@ M0 ─► M1 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
 ## 12. 最终验收场景
 
 在主人的公司电脑和手机上，依次通过：
+
+> M7 本次没有执行下面的真机场景，全部保持待验收。mock、生成器、dry-run 和 E2E 枚举不能替代真实账号、重启自启、HTTPS 手机配对及锁屏推送证据。详见 `docs/acceptance/m7.md`。
 
 1. 电脑上执行 `<app> service install`，重启电脑后程序自动运行，`<app> doctor` 全部通过。
 2. 手机通过所选的远程方案打开 PWA，扫码配对，添加到主屏幕。

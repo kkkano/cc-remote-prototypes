@@ -1,0 +1,23 @@
+title = "ccremote 密钥扫描"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "忽略重建产物与依赖缓存，源码与历史仍使用默认扫描规则"
+paths = ['(?:^|/)node_modules/', '(?:^|/)\.(?:artifacts|pnpm-store|dev-home)/', '(?:^|/)packages/(?:web|daemon)/dist/', '(?:^|/)packages/daemon/web/']
+
+# 只允许测试目录内明确的合成常量；不排除整个测试目录，也不允许真实凭据。
+[[allowlists]]
+description = "脱敏测试中的固定假密钥与假令牌"
+condition = "AND"
+paths = ['^packages/daemon/test/', '^fixtures/fake-agent/', '^e2e/env\.ts$']
+regexTarget = "match"
+regexes = [
+  '''sk-(?:base|copy|sub)-[ABC]{24,32}''',
+  '''sk-ant-oat01-A{16}''',
+  '''sk-(?:fakefakefakefakefake|secretvalue123456|fake-secret)''',
+  '''cr_0123456789abcdef0123''',
+  '''abc\.def\.ghi1234''',
+  '''(?:test|e2e)-token-0123456789abcdef0123456789''',
+]

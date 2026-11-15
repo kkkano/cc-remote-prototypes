@@ -119,9 +119,11 @@ export interface DirListing {
   dirs: { name: string; path: string }[];
 }
 
-/** 某个文件夹下已有的 claude 对话（GET /api/conversations） */
+/** Profile 下的最近记录；cwd 查询参数可选，API 不返回记录文件路径或正文。 */
 export interface ConversationSummary {
   id: string;
+  agent: 'claude' | 'codex';
+  cwd: string;
   /** 最后修改时间，Unix 毫秒 */
   updatedAt: number;
   title: string;
@@ -166,7 +168,7 @@ export const ClientMessage = z.discriminatedUnion('t', [
       model: z.string().max(128).optional(),
       skipPermissions: z.boolean().optional(),
       debug: z.boolean().optional(),
-      /** 接着某个已有的 claude 对话（--resume），id 来自 /api/conversations */
+      /** 恢复 Claude / Codex 记录，id 来自 /api/conversations */
       resume: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
     }),
   }),
