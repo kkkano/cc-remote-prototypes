@@ -69,6 +69,15 @@
 2. 用户在手机上点「取消」时，要往 PTY 写 Esc，同时取消官方的自动继续。
 3. 时区来自 claude 进程的 `TZ`（主人的 settings.json 设成了 `America/Los_Angeles`）。解析文本只是兜底，优先用 statusLine 的 `resets_at`。
 
+### M5 补测：额度续跑（真实 claude + 429 假 API）
+
+`node spikes/fakesrv.mjs 18766 ratelimit 75` + `node --import tsx spikes/m5-real.mts 200 auto|cancel`：
+
+- 官方的自动继续会触发 `UserPromptSubmit`（屏幕上 "running UserPromptSubmit hook"），可以用它判断"已经续上了"。
+- 官方在恢复时间之后约 50 秒才继续（提示里只到分钟："continuing automatically at 5:24am"），之后变成 "Continuing shortly"，大约每分钟重试一次。宽限期默认 2 分钟。
+- Esc 取消后提示 "Automatic continue cancelled · /rate-limit-options to re-arm"，官方不会再自己继续。
+- 5 小时窗口过了恢复时间后，statusLine 的 `rate_limits` 里就没有 `five_hour` 了，只剩 `seven_day`：不能拿 7 天的恢复时间顶上。
+
 ### `/effort` 会写成默认值
 
 `/effort high` 的回显是「saved as your default for new sessions」。手机上拖动 effort 条的效果和电脑上手动执行完全一样，会影响该 `config_dir` 之后新开的会话。界面上要提示这一点；只想影响本次会话时，新会话面板用 `--effort` 启动参数（不会写入默认值）。

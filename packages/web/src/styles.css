@@ -207,8 +207,16 @@ a { color: var(--blue); }
 .effort-head .pending { margin-left: 8px; font: 12px var(--sans); color: var(--ov2); }
 
 /* 额度用尽时的续跑条 */
-.limit { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 13px; background: var(--base); border-bottom: 1px solid color-mix(in srgb, var(--peach) 50%, transparent); }
-.limit .cd { font-family: var(--mono); color: var(--peach); }
+.limit { flex: none; display: grid; gap: 4px; padding: 8px 12px 10px; font-size: 13px; background: var(--base); border-bottom: 1px solid color-mix(in srgb, var(--peach) 50%, transparent); }
+.limit-line { display: flex; align-items: baseline; gap: 8px; }
+.limit .cd { font-family: var(--mono); font-size: 16px; color: var(--peach); }
+.limit-plan { color: var(--sub0); font-size: 12px; line-height: 1.45; }
+.limit-acts { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+.limit .seg { display: flex; flex: 1; min-width: 0; border: 1px solid var(--s1); border-radius: 9px; overflow: hidden; }
+.limit .seg button { flex: 1; min-width: 0; border: 0; background: none; padding: 6px 4px; font-size: 12px; color: var(--sub0); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.limit .seg button + button { border-left: 1px solid var(--s1); }
+.limit .seg button[aria-checked="true"] { background: color-mix(in srgb, var(--peach) 18%, transparent); color: var(--peach); }
+.limit-cancel { flex: none; border: 1px solid var(--s1); background: none; border-radius: 9px; padding: 6px 12px; font-size: 12px; color: var(--text); }
 
 .composer { flex: none; padding: 4px 10px calc(10px + env(safe-area-inset-bottom)); background: var(--mantle); }
 .composer .box { border: 1px solid var(--s1); border-radius: 18px; background: var(--crust); padding: 8px 8px 6px 14px; }

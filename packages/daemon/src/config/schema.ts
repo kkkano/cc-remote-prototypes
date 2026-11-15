@@ -13,8 +13,12 @@ export const OnLimit = z
     fallback: z.string().optional(),
     resume_prompt: z.string().default('继续'),
     max_retries: z.number().int().min(0).max(20).default(3),
+    /** 额度恢复后先等 claude 自己自动继续这么多秒，没等到才由后台程序发 resume_prompt */
+    grace_seconds: z.number().int().min(0).max(3600).default(120),
   })
   .strict();
+
+export type OnLimit = z.infer<typeof OnLimit>;
 
 export const Profile = z
   .object({

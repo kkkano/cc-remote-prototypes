@@ -9,7 +9,8 @@
 //   其他 /命令        回显 [slash] <命令>，不触发 hook
 //   含 TOOL          触发 PreToolUse(Bash) → PostToolUse
 //   含 ASK           触发 Notification(permission_prompt)，等待 y/n
-//   含 LIMIT         触发 StopFailure(error=rate_limit)
+//   含 LIMIT         触发 StopFailure(error=rate_limit)，5 秒后额度恢复（statusLine 的 resets_at）
+//   含 LIMIT 和 AUTO  额度恢复时像官方一样自动继续（UserPromptSubmit → 回复 → Stop）；期间按 Esc 取消
 //   含 SLOW          PreToolUse(Bash sleep) 后等 20 秒；Esc 打断时和真实 claude 一样只打印提示、不触发 Stop
 //   其他             UserPromptSubmit → 回复 "● echo: <文本>" → Stop
 // 设置 FAKE_CLAUDE_INPUT_LOG=<文件> 时，把收到的原始输入追加到文件（E2E 用来断言写入的字节）。
@@ -104,6 +105,7 @@ let waitingConfirm = null;
 let busy = false;
 let overlay = false;
 let cancelSlow = null;
+let cancelAuto = null;
 
 async function submit(text) {
   out('\r\n');
@@ -167,6 +169,14 @@ async function submit(text) {
     out("  ⎿  You've hit your 5-hour limit · resets soon\r\n");
     await fire('StopFailure', { error: 'rate_limit', last_assistant_message: "You've hit your 5-hour limit · resets 2:40am (UTC)" });
     refreshStatus();
+    if (text.includes('AUTO')) {
+      out('● Usage limit reached · continuing automatically soon · esc to cancel\r\n');
+      const t = setTimeout(() => {
+        cancelAuto = null;
+        void submit('continue (auto)');
+      }, resets * 1000 - Date.now());
+      cancelAuto = () => clearTimeout(t);
+    }
   } else {
     if (text.includes('TOOL')) {
       await fire('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'echo fake-tool', description: 'fake' } }, 'Bash');
@@ -209,6 +219,7 @@ function onKey(s) {
     if (pasting) { input += ch === '\r' ? '\n' : ch; out(ch === '\r' || ch === '\n' ? '\r\n  ' : ch); continue; }
     if (ch === '\x1b') {
       if (overlay) { overlay = false; out('\r\n[btw closed]\r\n❯ ' + input); }
+      else if (cancelAuto) { cancelAuto(); cancelAuto = null; out('\r\n[auto-continue cancelled]\r\n❯ ' + input); }
       else if (cancelSlow) { out('\r\n  ⎿  Interrupted · What should Claude do instead?\r\n❯ '); cancelSlow(); }
       else out('\r\n[esc]\r\n❯ ' + input);
       continue;

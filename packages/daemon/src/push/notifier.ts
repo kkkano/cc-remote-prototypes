@@ -4,7 +4,7 @@ import type { SessionInfo, SessionState } from '@ccremote/protocol';
 import type { Logger } from '../log.ts';
 import type { SessionManager } from '../session/manager.ts';
 
-export type NotifyKind = 'confirm' | 'done' | 'limited' | 'error' | 'exited' | 'test' | 'login';
+export type NotifyKind = 'confirm' | 'done' | 'limited' | 'resumed' | 'error' | 'exited' | 'test' | 'login';
 
 export interface PushMessage {
   kind: NotifyKind;
@@ -44,8 +44,12 @@ export function decide(prev: SessionState | undefined, info: SessionInfo, runnin
     return { kind: 'done', title: `任务完成：${name}`, body: `跑了 ${minutes(now - runningSince)}，等你回复` };
   }
   if (s === 'limited') {
-    const left = info.limit?.resetsAt ? info.limit.resetsAt * 1000 - now : null;
-    return { kind: 'limited', title: `额度用尽：${name}`, body: left && left > 0 ? `约 ${minutes(left)}后恢复` : '额度恢复时间未知' };
+    const l = info.limit;
+    const left = l?.resetsAt ? l.resetsAt * 1000 - now : null;
+    const when = left && left > 0 ? `约 ${minutes(left)}后恢复` : '额度恢复时间未知';
+    const plan =
+      l?.resumeAt == null ? (l?.reason ? `，${l.reason}` : '') : l.strategy === 'fallback' ? `，${minutes(l.resumeAt * 1000 - now)}后换 ${l.fallback} 接着跑` : '，到时自动继续';
+    return { kind: 'limited', title: `额度用尽：${name}`, body: when + plan };
   }
   if (s === 'error') return { kind: 'error', title: `出错：${name}`, body: info.activity ?? '会话出错了，打开看看' };
   return null;
@@ -87,6 +91,11 @@ export class Notifier {
   /** 用户自己打断的任务，回到等你回复时不推"任务完成" */
   interrupted(sid: string): void {
     this.runningSince.delete(sid);
+  }
+
+  /** 其他模块的推送（如额度续跑结果），同样受静音和节流约束 */
+  event(info: SessionInfo, kind: NotifyKind, title: string, body: string, now = Date.now()): void {
+    this.push(info, { kind, title, body }, now);
   }
 
   /** 接到会话管理器的事件上 */

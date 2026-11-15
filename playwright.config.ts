@@ -6,6 +6,8 @@ import { E2E_PORT } from './e2e/env.ts';
 export default defineConfig({
   testDir: 'e2e',
   timeout: 60_000,
+  // CI 上整体超时：卡住时 Playwright 自己结束并报出卡在哪个测试，失败产物也能上传
+  globalTimeout: process.env.CI ? 10 * 60_000 : 0,
   workers: 1,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {

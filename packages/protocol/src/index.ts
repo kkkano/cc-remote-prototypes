@@ -7,11 +7,24 @@ export type AgentKind = 'claude' | 'codex';
 
 export type SessionState = 'starting' | 'idle' | 'running' | 'needs_confirm' | 'limited' | 'error' | 'exited';
 
+export type LimitStrategy = 'wait' | 'fallback' | 'notify';
+
 export interface LimitInfo {
   type: 'five_hour' | 'seven_day' | 'unknown';
   resetsAt: number | null; // Unix 秒
-  strategy: 'wait' | 'fallback' | 'notify';
+  strategy: LimitStrategy;
+  /** 这一轮任务里，续跑之后又撞到额度的次数（每次多等 5 分钟，超过 max_retries 改为只通知） */
   retries: number;
+  /** 撞到额度的时间，Unix 毫秒 */
+  since?: number;
+  /** 后台程序打算在这个时间（Unix 秒）续跑；null 表示不会自动续跑 */
+  resumeAt?: number | null;
+  /** 不会自动续跑的原因（显示给用户） */
+  reason?: string | null;
+  /** 用户在手机上取消了自动续跑 */
+  cancelled?: boolean;
+  /** 可以切换的备用 Profile（配置了且 config_dir 相同才有） */
+  fallback?: string | null;
 }
 
 export interface SessionInfo {
@@ -164,6 +177,10 @@ export const ClientMessage = z.discriminatedUnion('t', [
   z.object({ v: z.literal(1), t: z.literal('dismiss'), data: z.object({ sid }) }),
   /** 静音 / 取消静音某个会话的推送 */
   z.object({ v: z.literal(1), t: z.literal('mute'), data: z.object({ sid, muted: z.boolean() }) }),
+  /** 额度用尽时改续跑策略；同时撤销"取消" */
+  z.object({ v: z.literal(1), t: z.literal('limit.policy'), id: z.string().max(64).optional(), data: z.object({ sid, strategy: z.enum(['wait', 'fallback', 'notify']) }) }),
+  /** 取消自动续跑：后台计时器作废，并按 Esc 取消 claude 自己的自动继续 */
+  z.object({ v: z.literal(1), t: z.literal('limit.cancel'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
   /** 心跳：手机网络卡住时连接看起来还开着，发出去的东西却在路上堆着；收不到 pong 就重连 */
   z.object({ v: z.literal(1), t: z.literal('ping'), data: z.object({}).optional() }),
 ]);

@@ -1,5 +1,5 @@
 // M0 用的本地假服务：记录 http 类型 hook 的请求；/v1/messages 按模式返回 429 额度用尽或 500。
-// 用法：node fakesrv.mjs <port> <mode: ratelimit|error>
+// 用法：node fakesrv.mjs <port> <mode: ratelimit|error> [额度几秒后恢复，默认 2 小时 17 分]
 // 只记录路径和请求体，不记录任何请求头（避免把凭据写进日志）。
 import { createServer } from 'node:http';
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const port = Number(process.argv[2] ?? 18766);
 const mode = process.argv[3] ?? 'ratelimit';
+const resetAt = process.argv[4] ? Math.floor(Date.now() / 1000) + Number(process.argv[4]) : null;
 const outDir = join(dirname(fileURLToPath(import.meta.url)), 'out');
 mkdirSync(outDir, { recursive: true });
 const log = (o) => appendFileSync(join(outDir, 'fakesrv.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n');
@@ -25,7 +26,7 @@ createServer((req, res) => {
     }
     log({ kind: 'api', method: req.method, url, bodyBytes: body.length });
     if (url.startsWith('/v1/messages') && req.method === 'POST' && !url.includes('count_tokens')) {
-      const reset = Math.floor(Date.now() / 1000) + 2 * 3600 + 17 * 60;
+      const reset = resetAt ?? Math.floor(Date.now() / 1000) + 2 * 3600 + 17 * 60;
       if (mode === 'ratelimit') {
         res.writeHead(429, {
           'content-type': 'application/json',

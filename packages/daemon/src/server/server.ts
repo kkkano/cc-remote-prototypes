@@ -10,6 +10,7 @@ import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type D
 import { DeviceStore, LOCAL_DEVICE_ID, PAIR_ERRORS, type Device } from '../auth/devices.ts';
 import type { PasswordLogin } from '../auth/password.ts';
 import type { Notifier } from '../push/notifier.ts';
+import type { LimitScheduler } from '../sched/limits.ts';
 import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
@@ -24,6 +25,8 @@ export interface ServerOptions {
   /** 设备登记；不传则只认本机令牌（测试） */
   devices?: DeviceStore;
   notifier?: Notifier;
+  /** 额度续跑；不传则手机上改策略、取消会报错 */
+  limits?: LimitScheduler;
   /** 可选的密码登录；不传则只能配对 */
   passwordLogin?: PasswordLogin;
   /** VAPID 公钥；没有则不提供 Web Push */
@@ -184,6 +187,11 @@ export class AppServer {
   }
 
   /** 同一会话的命令按到达顺序一条条执行 */
+  private limits(): LimitScheduler {
+    if (!this.o.limits) throw new Error('额度续跑没有启用');
+    return this.o.limits;
+  }
+
   private inOrder(sid: string, step: () => unknown): Promise<void> {
     const run = (this.queues.get(sid) ?? Promise.resolve()).then(async () => void (await step()));
     const tail = run.catch(() => undefined);
@@ -548,6 +556,14 @@ export class AppServer {
         return;
       case 'mute':
         mgr.setMuted(m.data.sid, m.data.muted);
+        return;
+      case 'limit.policy':
+        this.limits().setStrategy(m.data.sid, m.data.strategy);
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: m.data.sid }));
+        return;
+      case 'limit.cancel':
+        this.limits().cancel(m.data.sid);
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: m.data.sid }));
         return;
     }
   }

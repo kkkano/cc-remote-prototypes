@@ -180,6 +180,13 @@ describe('状态机', () => {
     expect(patch).toMatchObject({ model: 'claude-haiku-5-5', effort: 'high', ctx: 42, cacheExpiresAt: 1794734498 });
     expect(patch.limit?.resetsAt).toBe(1794739213);
     expect(quota).toEqual({ group: 'g', fiveHour: { usedPercentage: 100, resetsAt: 1794739213 }, sevenDay: { usedPercentage: 42, resetsAt: 1795084813 }, updatedAt: 5 });
+    // 5 小时窗口过了恢复时间后 statusLine 里没有它：不能拿 7 天窗口的恢复时间顶上
+    const after = applyStatusLine({ ...cur, limit: { ...cur.limit!, resetsAt: 1794739213 } }, { rate_limits: { seven_day: { used_percentage: 42, resets_at: 1795084813 } } }, 6);
+    expect(after.patch.limit).toBeUndefined();
+    // 类型不明时取用满了的那个窗口
+    const unknown = session({ state: 'limited', limit: { type: 'unknown', resetsAt: null, strategy: 'wait', retries: 0 } });
+    const u = applyStatusLine(unknown, { rate_limits: { five_hour: { used_percentage: 30, resets_at: 1 }, seven_day: { used_percentage: 100, resets_at: 1795084813 } } }, 7);
+    expect(u.patch.limit?.resetsAt).toBe(1795084813);
     // 中转线路没有 rate_limits
     expect(applyStatusLine(session(), { context_window: { used_percentage: null } }, 1).quota).toBeNull();
   });

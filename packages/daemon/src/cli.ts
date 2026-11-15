@@ -19,6 +19,8 @@ import { createLogger } from './log.ts';
 import { appHome, paths } from './paths.ts';
 import { FeishuChannel, WebPushChannel, loadVapid } from './push/channels.ts';
 import { Notifier, type Channel } from './push/notifier.ts';
+import { KeepAwake } from './sched/awake.ts';
+import { LimitScheduler } from './sched/limits.ts';
 import { AppServer } from './server/server.ts';
 import { SessionManager } from './session/manager.ts';
 import { VERSION } from './version.ts';
@@ -111,8 +113,18 @@ async function cmdStart(argv: string[]): Promise<void> {
   const devices = new DeviceStore({ file: paths.devices(), localToken: token, idleDays: cfg.device_idle_days });
   const { channels, vapidKey } = pushChannels(cfg, devices);
   const notifier = new Notifier({ channels, longTaskMs: cfg.notify.long_task_seconds * 1000, throttleMs: cfg.notify.throttle_seconds * 1000, log });
+  const awake = new KeepAwake(log);
+  // 先于 notifier 接到会话事件：额度用尽的推送里要带上续跑计划
+  const limits = new LimitScheduler({
+    manager,
+    log,
+    notify: (info, title, body) => notifier.event(info, 'resumed', title, body),
+    keepAwake: (on) => awake.set(on),
+  });
+  limits.start();
   notifier.attach(manager);
   const server = new AppServer({
+    limits,
     host,
     port,
     token,
@@ -147,6 +159,7 @@ async function cmdStart(argv: string[]): Promise<void> {
     if (stopping) return;
     stopping = true;
     log.info('daemon.stop');
+    limits.stop();
     manager.shutdown();
     await server.close();
     release();
@@ -158,6 +171,7 @@ async function cmdStart(argv: string[]): Promise<void> {
   // 未捕获的异常也先结束托管的会话，避免留下孤儿进程
   process.on('uncaughtException', (e) => {
     log.error('daemon.crash', { err: String(e?.stack ?? e) });
+    awake.release();
     manager.shutdown();
     release();
     process.exit(1);

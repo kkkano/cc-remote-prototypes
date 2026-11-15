@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）（2026-11-15）；之后：M5 |
+| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）；M5 已完成（2026-11-15）；之后：M6 |
 | 依据 | 需求讨论（2026-11-14）、原型 `E:/cc-remote-prototypes/`（主人选定：C 做首页，B 做会话详情） |
 | 项目名 | 工作名 `ccremote`（配置目录 `~/.ccremote/`、命令 `ccremote start`、环境变量前缀 `CCREMOTE_`）；下文仍用 `<app>` 代指，正式定名后全局替换。不用 `ccr`：与 claude-code-router 的命令重名 |
 | 计划位置 | 仓库 `kkkano/cc-remote-prototypes` 的 `docs/plan.md`（本地 `E:/ccremote`） |
@@ -184,7 +184,7 @@
 | `files` | codex | `{config, auth}`，整份文件模式，会生成独立 CODEX_HOME |
 | `before` | 全部 | 启动前执行的命令（如主人的 `sync-memory.ps1`），有超时限制 |
 | `quota_group` | 全部 | 额度按这个分组汇总；默认由 config_dir + 密钥来源推导 |
-| `on_limit` | 全部 | `{five_hour: wait, seven_day: notify, fallback: <profile>, resume_prompt: "继续", max_retries: 3}` |
+| `on_limit` | 全部 | `{five_hour: wait, seven_day: notify, fallback: <profile>, resume_prompt: "继续", max_retries: 3, grace_seconds: 120}`；`grace_seconds` 是额度恢复后先等 claude 自己继续的时间 |
 | `cwd_presets` | 全部 | 新会话面板里常用的项目目录 |
 
 校验规则：`env` 里出现明文的 `sk-…`、`cr_…`、`eyJ…` 时，`profiles check` 报警告，并建议改成 `secret` 引用。
@@ -469,6 +469,25 @@
 
 **完成标准**：额度续跑在模拟和真实环境下各成功一次；不会和官方的自动继续重复发送。
 
+**完成记录（2026-11-15）**
+
+- `sched/limits.ts`：撞额度时按 Profile 的 `on_limit` 定策略（5 小时默认 wait，7 天默认 notify），续跑时间写进 `SessionInfo.limit`（`since`、`resumeAt`、`reason`、`cancelled`、`fallback`），随 state.json 持久化。每 15 秒检查一次到点的续跑，所以后台程序重启、电脑唤醒后已过期的计时器会在下一次检查时补跑（第一次检查放在启动一个周期之后，先让遗留进程被清理）。
+  - wait：恢复时间 + `grace_seconds`（新增配置，默认 120）。到点时会话仍是"额度用尽"才写入 `resume_prompt`；已退出（后台程序重启时被中断）就先 `--resume` 再写。官方自己继续会触发 `UserPromptSubmit`，续跑计划随之清掉，不会重复发。
+  - 再次撞到额度（不管是官方还是后台续的）：每次多等 5 分钟；连着撞超过 `max_retries` 次后台不再续跑，只通知。回到"等你回复"时清零。
+  - fallback：撞上 30 秒后结束原会话，用备用 Profile `--resume` 同一个会话记录（新 Profile 用自己的模型，沿用 effort 和静音），再写 `resume_prompt`。只允许同类 agent、`config_dir` 相同的 Profile（R11）；`profiles check` 会提示备用线路是否可用。
+- 恢复时间：优先 statusLine 的 `resets_at`；StopFailure 时先从提示文字解析（`resets 2:40am (America/Los_Angeles)`、`resets Nov 20, 3pm (…)`，按括号里的时区算，含夏令时和跨年）。
+- 防休眠（`sched/awake.ts`）：有待执行的续跑时启动辅助进程，没有时释放。Windows 用 PowerShell 调 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)`，macOS `caffeinate -i -w`，Linux `systemd-inhibit`。辅助进程读到标准输入结束就退出，后台程序崩溃也不会一直挡着休眠。
+- 手机：详情页续跑条显示倒计时（过了恢复时间改为"额度已在 … 恢复"）、接下来会怎样、策略切换（等恢复后继续 / 换备用线路 / 只通知）和"取消"；取消会按 Esc 取消官方的自动继续，再选一个策略即恢复。首页卡片显示同样的计划；被中断的会话显示"… 会自动恢复并继续"。推送：额度用尽的推送带上计划；新增"已自动续跑""已换线路继续""自动续跑失败"。
+- 协议：`limit.policy`、`limit.cancel`（带 id 时回 ack）。
+- 顺带修复：会话补丁在监听者里又被修改时（续跑计划随状态补全），发给手机的顺序会颠倒，手机上留下旧值。`SessionManager` 改为把嵌套的补丁排在当前事件之后发出。
+- 自动化：新增 `limits.test.ts` 18 个（文字解析含时区/夏令时/跨年、续跑时间、退避与上限、7 天默认只通知、备用线路校验、防休眠命令和 Windows 实拿实放；fake-claude 实跑：官方自己继续时不补发不推送、官方没继续时宽限期后补发并推送、手机看到的计划和电脑一致、取消按 Esc 后不续跑再恢复、fallback 换线路 `--resume` 同一记录、后台程序重启后补跑）；statusLine 只认撞上的窗口的单测；1 个 E2E（续跑条改策略、取消发 Esc）。合计 95 个单元和集成测试、17 个 E2E。
+- 真机（真实 claude 2.1.322 + 返回 429 的假 API，`spikes/m5-real.mts`）：
+  - 官方自动继续确实触发 `UserPromptSubmit`；它在恢复时间后约 50 秒才继续（两次实测 50、51 秒），默认 2 分钟宽限期够用，20 秒会重复发。
+  - 发现并修复：5 小时窗口过了恢复时间后 statusLine 里没有它，原来退回去用 7 天窗口的恢复时间，续跑时间被推到 4 天后。
+  - 手机取消 → Esc → claude 显示"Automatic continue cancelled"；恢复时间 + 2 分钟后台写入"继续"，claude 收到并重新请求，推送"已自动续跑"。
+  - 连着撞额度：官方每分钟左右重试一次，第 3 次后后台改为只通知。
+- 未做：真实账号等一次 5 小时额度用尽（用假 API 模拟代替）；fallback 只用 fake-claude 验证过。
+
 ### M6 Codex 接入（3 到 4 天）
 
 **依赖**：M1 到 M5；M0 的 S10、S11。
@@ -601,8 +620,8 @@ M0 ─► M1 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
 | R9 | 远程执行入口被滥用 | 低 | 极高 | 8.1 节全部措施（已做：配对只能电脑发起、令牌只存哈希、Origin 校验、吊销即断、闲置过期、审计日志）；文档写明威胁模型 | M4 |
 | R10 | 后台程序崩溃，托管的会话随之结束；或者反过来，claude 进程变成孤儿继续运行（M2：已做登记表持久化、启动时按命令行清理遗留进程、--resume 恢复） | 中 | 中 | 登记表持久化；用 `--resume` 恢复；计划任务自动拉起 | M2、M7 |
 | R11 | 备用线路续跑：`--resume` 只能在同一个 `config_dir` 下找到会话 | 确定 | 中 | v1 限定在 `config_dir` 相同的 Profile 之间切换；跨目录复制会话记录留到以后（还要解决 thinking 签名的问题） | M5 |
-| R12 | 和官方的自动继续重复发送"继续"（M0：已确认官方会自动继续，改为先等官方、宽限期后补发） | 中 | 低 | 用 UserPromptSubmit 去重 | M5 |
-| R13 | 电脑休眠，或被公司策略强制关机 | 中 | 中 | 有计时器时阻止休眠；唤醒后补跑；关机属于不可控情况，只推送通知 | M5 |
+| R12 | 和官方的自动继续重复发送"继续"（M0：已确认官方会自动继续，改为先等官方、宽限期后补发；M5：已做，UserPromptSubmit 清掉续跑计划） | 中 | 低 | 用 UserPromptSubmit 去重 | M5 |
+| R13 | 电脑休眠，或被公司策略强制关机（M5：已做防休眠和补跑；Windows 实测拿到 SetThreadExecutionState） | 中 | 中 | 有计时器时阻止休眠；唤醒后补跑；关机属于不可控情况，只推送通知 | M5 |
 | R14 | Codex 的 rollout 文件定位不准 | 中 | 中 | 按 cwd 加时间窗口匹配；匹配不到时状态降级为只看进程是否存活 | M0 S10、M6 |
 | R15 | 多个 CODEX_HOME 共用 sessions 目录时 sqlite 冲突 | 中 | 中 | 改为不共用，接受历史记录分开 | M0 S11 |
 | R16 | 混入公司 EA 的代码，或泄露密钥 | 低 | 极高 | 只借设计；gitleaks 扫描；fixtures 全部脱敏 | M7 |

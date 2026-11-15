@@ -3,6 +3,7 @@ import { useState } from 'react';
 import type { SessionInfo } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import { STATE_LABEL } from '../lib/labels.ts';
+import { limitPlanText } from '../lib/limit.ts';
 import { clock, heat, hms, mmss } from '../lib/time.ts';
 
 /** 进程有输出但 5 秒内没收到 SessionStart：多半停在工作区信任提示上（plan 6.6） */
@@ -36,16 +37,24 @@ function Activity({ s, now }: { s: SessionInfo; now: number }) {
       return <div className="act err-text">{s.activity ?? '出错了'}</div>;
     case 'limited': {
       const at = s.limit?.resetsAt;
-      return at ? (
-        <div className="wait">
-          <span className="cd">{hms(at - now / 1000)}</span>
-          <span>后额度恢复（{clock(at)}），官方会自动继续</span>
-        </div>
-      ) : (
-        <div className="act warn-text">额度用尽，等待恢复时间</div>
+      return (
+        <>
+          {at && at <= now / 1000 ? (
+            <div className="act">额度已在 {clock(at)} 恢复</div>
+          ) : at ? (
+            <div className="wait">
+              <span className="cd">{hms(at - now / 1000)}</span>
+              <span>后额度恢复（{clock(at)}）</span>
+            </div>
+          ) : (
+            <div className="act warn-text">额度用尽，还不知道什么时候恢复</div>
+          )}
+          <div className="act">{limitPlanText(s.limit, now)}</div>
+        </>
       );
     }
     case 'exited':
+      if (s.interrupted && s.limit?.resumeAt != null) return <div className="act">后台程序重启时中断了；{clock(s.limit.resumeAt)} 会自动恢复并继续</div>;
       return <div className="act">{s.interrupted ? '后台程序重启时中断了' : s.exitCode ? `已退出（退出码 ${s.exitCode}）` : '已退出'}</div>;
   }
 }

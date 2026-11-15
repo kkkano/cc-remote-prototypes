@@ -5,6 +5,7 @@ import { which } from '../launch/resolve.ts';
 import { preferNativeClaude } from '../launch/claude.ts';
 import { dirExists } from '../launch/resolve.ts';
 import { expandHome } from '../paths.ts';
+import { fallbackFor } from '../sched/limits.ts';
 
 export interface CheckItem {
   profile: string;
@@ -41,6 +42,10 @@ export function checkProfiles(profiles: Profile[], env: NodeJS.ProcessEnv = proc
     if (p.config_dir && !dirExists(expandHome(p.config_dir))) add('warn', `config_dir 不存在：${p.config_dir}`);
     for (const c of p.cwd_presets) if (!dirExists(expandHome(c))) add('warn', `常用目录不存在：${c}`);
     if (p.on_limit?.fallback && !names.has(p.on_limit.fallback)) add('error', `on_limit.fallback 指向不存在的 Profile：${p.on_limit.fallback}`);
+    else if (p.on_limit?.fallback) {
+      const fb = fallbackFor(p, profiles);
+      add(fb.name ? 'ok' : 'warn', fb.name ? `额度用尽时可以换 ${fb.name} 接着跑` : `${fb.problem}；额度用尽时只能等恢复`);
+    }
     if (p.agent === 'codex') add('warn', 'Codex 会话在 M6 支持，当前版本只校验结构');
   }
   return out;

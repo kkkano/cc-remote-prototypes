@@ -4,7 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { CommandCount, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
+import type { CommandCount, LimitInfo, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
@@ -117,6 +117,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   private readonly entries = new Map<string, Entry>();
   private readonly quotas = new Map<string, QuotaSnapshot>();
   private readonly writer: StateWriter | null;
+  private readonly outbox: { sid: string; patch: Partial<SessionInfo> }[] = [];
+  private emitting = false;
   commands: CommandCount[] = [];
   profiles: Profile[];
 
@@ -296,27 +298,63 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return info;
   }
 
-  /** 用 --resume 重新打开已退出的会话；成功后旧卡片被新会话替换。 */
-  async resume(sid: string): Promise<SessionInfo> {
+  /**
+   * 用 --resume 重新打开已退出的会话；成功后旧卡片被新会话替换。
+   * 传 profile 时换成另一个 Profile 接着跑（额度续跑的备用线路）：还在运行的会话先结束。
+   */
+  async resume(sid: string, opts: { profile?: string } = {}): Promise<SessionInfo> {
     const old = this.entries.get(sid)?.info;
     if (!old) throw new Error(`会话 ${sid} 不存在`);
-    if (old.state !== 'exited') throw new Error('会话还在运行，不需要恢复');
     if (!old.agentSessionId) throw new Error('这个会话还没有产生会话记录，没法恢复；请新开一个');
-    const next = await this.launch(old.profile, {
+    if (old.state !== 'exited') {
+      if (!opts.profile) throw new Error('会话还在运行，不需要恢复');
+      // 两个进程同时写同一份会话记录会出问题：先等旧的退出
+      await this.stopAndWait(sid);
+    }
+    const switching = !!opts.profile && opts.profile !== old.profile;
+    const next = await this.launch(opts.profile ?? old.profile, {
       cwd: old.cwd,
       resume: old.agentSessionId,
-      ...(old.model ? { model: old.model } : {}),
+      // 换线路时模型名不一定通用，用新 Profile 自己的
+      ...(old.model && !switching ? { model: old.model } : {}),
       ...(old.effort ? { effort: old.effort } : {}),
     });
+    if (old.muted) this.setMuted(next.sid, true);
     this.remove(sid);
     return next;
+  }
+
+  private stopAndWait(sid: string, timeoutMs = 8000): Promise<void> {
+    const e = this.entries.get(sid);
+    const p = e?.pty;
+    if (!e || !p?.alive) return Promise.resolve();
+    e.stopRequested = true;
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, timeoutMs);
+      p.once('exit', () => {
+        clearTimeout(t);
+        resolve();
+      });
+      p.kill();
+    });
   }
 
   private patch(sid: string, patch: Partial<SessionInfo>): void {
     const e = this.entries.get(sid);
     if (!e || !Object.keys(patch).length) return;
     Object.assign(e.info, patch);
-    this.emit('session', { sid, patch });
+    // 监听者在事件里又改了会话（如续跑计划随状态补全）时，排在当前事件之后发出，
+    // 否则后面的监听者（发给手机的）会先发新补丁、再发旧补丁，手机上留下旧值
+    this.outbox.push({ sid, patch });
+    if (!this.emitting) {
+      this.emitting = true;
+      try {
+        for (let m = this.outbox.shift(); m; m = this.outbox.shift()) this.emit('session', m);
+      } finally {
+        this.emitting = false;
+        this.outbox.length = 0;
+      }
+    }
     this.save();
   }
 
@@ -356,6 +394,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const e = this.entries.get(sid);
     if (e) e.stopRequested = true;
     this.pty(sid)?.kill();
+  }
+
+  /** 额度续跑计划（sched/limits 写入） */
+  setLimit(sid: string, limit: LimitInfo | null): void {
+    if (this.entries.has(sid)) this.patch(sid, { limit });
   }
 
   setMuted(sid: string, muted: boolean): void {

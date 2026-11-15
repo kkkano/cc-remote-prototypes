@@ -8,9 +8,10 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import type { NamedKey, SessionInfo } from '@ccremote/protocol';
+import type { LimitInfo, LimitStrategy, NamedKey, SessionInfo } from '@ccremote/protocol';
 import { conn, useConn } from '../lib/conn.ts';
 import { contentEnd, findInputFrame } from '../lib/frame.ts';
+import { limitPlanText } from '../lib/limit.ts';
 import { STATE_LABEL } from '../lib/labels.ts';
 import { clock, hms, useNow } from '../lib/time.ts';
 import { setViewPrefs, useViewPrefs, type DockMode, type KeysMode } from '../lib/viewPrefs.ts';
@@ -407,19 +408,65 @@ function SessionMenu({ session, onClose }: { session: SessionInfo; onClose: () =
   );
 }
 
+const STRATEGIES: { id: LimitStrategy; label: (l: LimitInfo) => string }[] = [
+  { id: 'wait', label: () => '等恢复后继续' },
+  { id: 'fallback', label: (l) => `换 ${l.fallback} 继续` },
+  { id: 'notify', label: () => '只通知' },
+];
+
+/** 额度用尽：倒计时 + 接下来会怎样 + 改策略 / 取消 */
 function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
-  if (session.state !== 'limited') return null;
-  const at = session.limit?.resetsAt;
+  const [busy, setBusy] = useState(false);
+  const l = session.limit;
+  if (session.state !== 'limited' || !l) return null;
+  const at = l.resetsAt;
+  const call = async (t: 'limit.policy' | 'limit.cancel', data: object) => {
+    setBusy(true);
+    try {
+      await conn.request(t, { sid: session.sid, ...data }, 10_000);
+    } catch (e) {
+      conn.notify('error', (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const options = STRATEGIES.filter((s) => s.id !== 'fallback' || l.fallback);
   return (
     <div className="limit" role="status">
-      {at ? (
-        <>
-          <span className="cd">{hms(at - now / 1000)}</span>
-          <span>后额度恢复（{clock(at)}），官方会自动继续</span>
-        </>
-      ) : (
-        <span>额度用尽，等待恢复时间</span>
-      )}
+      <div className="limit-line">
+        {at && at > now / 1000 ? (
+          <>
+            <span className="cd">{hms(at - now / 1000)}</span>
+            <span>后额度恢复（{clock(at)}）</span>
+          </>
+        ) : at ? (
+          <span>额度已在 {clock(at)} 恢复</span>
+        ) : (
+          <span>额度用尽，还不知道什么时候恢复</span>
+        )}
+      </div>
+      <div className="limit-plan">{limitPlanText(l, now)}</div>
+      <div className="limit-acts">
+        <div className="seg" role="radiogroup" aria-label="额度用尽时">
+          {options.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              role="radio"
+              aria-checked={!l.cancelled && l.strategy === s.id}
+              disabled={busy}
+              onClick={() => void call('limit.policy', { strategy: s.id })}
+            >
+              {s.label(l)}
+            </button>
+          ))}
+        </div>
+        {!l.cancelled && (
+          <button type="button" className="limit-cancel" disabled={busy} onClick={() => void call('limit.cancel', {})}>
+            取消
+          </button>
+        )}
+      </div>
     </div>
   );
 }

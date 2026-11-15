@@ -190,3 +190,29 @@ test('默认布局：顶栏显示模型和上下文；按键行平时不显示�
   // 恢复默认，免得影响后面的测试
   await page.evaluate(() => localStorage.removeItem('ccremote.view'));
 });
+
+test('额度用尽：续跑条显示倒计时和计划，可以改策略、取消（取消时按 Esc）', async ({ page }) => {
+  await openSession(page);
+  await page.getByLabel('提示词', { exact: true }).fill('go LIMIT');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect(state(page)).toHaveText('额度用尽');
+  const bar = page.locator('.limit');
+  await expect(bar.locator('.cd')).toBeVisible();
+  await expect(bar.locator('.limit-plan')).toContainText('由电脑发');
+  await expect(bar.getByRole('radio', { name: '等恢复后继续' })).toHaveAttribute('aria-checked', 'true');
+  // 没配备用线路：没有"换 … 继续"
+  await expect(bar.getByRole('radio')).toHaveCount(2);
+
+  await bar.getByRole('radio', { name: '只通知' }).click();
+  await expect(bar.locator('.limit-plan')).toHaveText('只通知，不自动续跑');
+
+  const escBefore = (inputLog().match(/\x1b(?!\[)/g) ?? []).length;
+  await bar.getByRole('button', { name: '取消' }).click();
+  await expect(bar.locator('.limit-plan')).toHaveText('已取消自动续跑');
+  await expect(bar.getByRole('button', { name: '取消' })).toHaveCount(0);
+  await expect.poll(() => (inputLog().match(/\x1b(?!\[)/g) ?? []).length).toBe(escBefore + 1);
+
+  // 恢复：重新选一个策略
+  await bar.getByRole('radio', { name: '等恢复后继续' }).click();
+  await expect(bar.locator('.limit-plan')).toContainText('由电脑发');
+});

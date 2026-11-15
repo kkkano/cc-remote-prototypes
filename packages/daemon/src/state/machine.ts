@@ -1,5 +1,6 @@
 // 会话状态机与 statusLine 解析（纯函数，便于单测）。见 docs/plan.md 6.2、6.3 节。
 import type { QuotaSnapshot, SessionInfo, SessionState } from '@ccremote/protocol';
+import { parseResetText } from '../sched/reset.ts';
 
 export interface HookPayload {
   hook_event_name?: string;
@@ -103,7 +104,14 @@ export function applyHook(cur: SessionInfo, h: HookPayload, now: number): Partia
     case 'StopFailure':
       if (h.error === 'rate_limit') {
         to('limited');
-        patch.limit = { type: limitTypeFromText(h.last_assistant_message), resetsAt: null, strategy: 'wait', retries: cur.limit?.retries ?? 0 };
+        // 策略、重试次数和续跑时间由 sched/limits 按 Profile 补全；恢复时间先从文字里解析，statusLine 来了再校正
+        patch.limit = {
+          type: limitTypeFromText(h.last_assistant_message),
+          resetsAt: parseResetText(h.last_assistant_message, now),
+          strategy: 'wait',
+          retries: 0,
+          since: now,
+        };
       } else {
         to('error');
         patch.activity = truncate(h.error ?? 'error');
@@ -153,9 +161,12 @@ export function applyStatusLine(cur: SessionInfo, s: StatusLineInput, now: numbe
     const win = (w?: { used_percentage?: number; resets_at?: number | null }) =>
       w && typeof w.used_percentage === 'number' ? { usedPercentage: w.used_percentage, resetsAt: w.resets_at ?? null } : null;
     quota = { group: cur.quotaGroup, fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day), updatedAt: now };
-    // 额度用尽时补上恢复时间
+    // 额度用尽时补上恢复时间。只认撞上的那个窗口：5 小时窗口过了恢复时间后 statusLine 里就没有它了，
+    // 这时不能退回去用 7 天窗口的恢复时间（M5 真机：续跑时间被推到 4 天后）
     if (cur.state === 'limited' && cur.limit) {
-      const w = cur.limit.type === 'seven_day' ? quota.sevenDay : quota.fiveHour ?? quota.sevenDay;
+      const t = cur.limit.type;
+      const full = (x: QuotaSnapshot['fiveHour']) => (x && x.usedPercentage >= 100 ? x : null);
+      const w = t === 'seven_day' ? quota.sevenDay : t === 'five_hour' ? quota.fiveHour : (full(quota.fiveHour) ?? full(quota.sevenDay));
       if (w?.resetsAt && w.resetsAt !== cur.limit.resetsAt) patch.limit = { ...cur.limit, resetsAt: w.resetsAt };
     }
   }

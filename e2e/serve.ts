@@ -6,6 +6,7 @@ import { DeviceStore } from '../packages/daemon/src/auth/devices.ts';
 import { PasswordLogin } from '../packages/daemon/src/auth/password.ts';
 import { loadVapid } from '../packages/daemon/src/push/channels.ts';
 import { Notifier } from '../packages/daemon/src/push/notifier.ts';
+import { LimitScheduler } from '../packages/daemon/src/sched/limits.ts';
 import { silentLogger } from '../packages/daemon/src/log.ts';
 import { AppServer } from '../packages/daemon/src/server/server.ts';
 import { SessionManager } from '../packages/daemon/src/session/manager.ts';
@@ -33,13 +34,17 @@ const notifier = new Notifier({
   throttleMs: 0,
   log: silentLogger,
 });
+// 不传 keepAwake：E2E 不去阻止电脑休眠
+const limits = new LimitScheduler({ manager, log: silentLogger, notify: (info, title, body) => notifier.event(info, 'resumed', title, body) });
+limits.start();
 notifier.attach(manager);
 const vapidKey = loadVapid(join(E2E_HOME, 'vapid.json')).publicKey;
-const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, devices, notifier, passwordLogin: new PasswordLogin(E2E_PASSWORD_FILE), vapidKey, manager, log: silentLogger, version: 'e2e', webRoot: root });
+const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, devices, notifier, limits, passwordLogin: new PasswordLogin(E2E_PASSWORD_FILE), vapidKey, manager, log: silentLogger, version: 'e2e', webRoot: root });
 await server.listen();
 console.log(`e2e server on ${E2E_PORT}, web ${root}`);
 
 const stop = () => {
+  limits.stop();
   manager.shutdown();
   void server.close().then(() => process.exit(0));
 };
