@@ -166,6 +166,15 @@ export function SessionView({ session }: { session: SessionInfo }) {
           </span>
         </div>
         <div className="font">
+          <button
+            type="button"
+            className={session.muted ? 'mute on' : 'mute'}
+            aria-pressed={!!session.muted}
+            aria-label={session.muted ? '这个会话的通知已静音，点一下恢复' : '静音这个会话的通知'}
+            onClick={() => conn.send('mute', { sid, muted: !session.muted })}
+          >
+            {session.muted ? '已静音' : '通知'}
+          </button>
           <button type="button" aria-label="缩小字号" onClick={() => setFontSize((f) => Math.max(9, f - 1))}>
             A-
           </button>

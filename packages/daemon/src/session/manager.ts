@@ -26,6 +26,8 @@ interface Entry {
   pid: number | null;
   runDir: string;
   watch: InterruptWatch;
+  /** 用户要求结束（stop），退出不算意外 */
+  stopRequested?: boolean;
 }
 
 export interface ManagerEvents {
@@ -36,6 +38,10 @@ export interface ManagerEvents {
   commands: [CommandCount[]];
   frame: [string, Frame];
   notice: [{ level: 'info' | 'warn' | 'error'; text: string }];
+  /** 进程退出；unexpected = 不是用户结束、不是 claude 自己正常退出、退出码非 0 */
+  exit: [{ info: SessionInfo; unexpected: boolean }];
+  /** 用户按 Esc / Ctrl+C 打断了任务（马上会有一个回到 idle 的 session 事件） */
+  interrupted: [string];
 }
 
 export interface ManagerOptions {
@@ -273,6 +279,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       if (entry.watch.armed && entry.watch.feed(f.data, now) && (entry.info.state === 'running' || entry.info.state === 'needs_confirm')) {
         // 打断不触发 Stop hook，靠终端提示回到"等你回复"
         this.opts.log.info('session.interrupted', { sid });
+        this.emit('interrupted', sid);
         this.patch(sid, { state: 'idle', activity: null, lastEventAt: now });
       }
     });
@@ -281,6 +288,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
       const already = this.entries.get(sid)?.info.state === 'exited';
       this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
+      this.emit('exit', { info: entry.info, unexpected: !entry.stopRequested && !already && e.exitCode !== 0 });
     });
     this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display, resume: !!req.resume });
     this.emit('added', info);
@@ -345,7 +353,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   }
 
   stop(sid: string): void {
+    const e = this.entries.get(sid);
+    if (e) e.stopRequested = true;
     this.pty(sid)?.kill();
+  }
+
+  setMuted(sid: string, muted: boolean): void {
+    if (this.entries.has(sid)) this.patch(sid, { muted });
   }
 
   /** 从列表里移除会话（运行中的先结束）。 */

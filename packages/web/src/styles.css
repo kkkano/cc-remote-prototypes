@@ -200,3 +200,41 @@ a { color: var(--blue); }
 .toast-warn { border-color: var(--peach); }
 
 @media (prefers-reduced-motion: reduce) { .key, .gauge .arc { transition: none; } .sheet, .backdrop { animation: none; } }
+
+/* ---------- 配对页 ---------- */
+.pair { flex: 1; overflow: auto; width: 100%; max-width: 460px; margin: 0 auto; padding: 28px 22px calc(28px + env(safe-area-inset-bottom)); }
+.pair h1 { margin: 0 0 10px; font-size: 26px; font-weight: 750; line-height: 1.25; }
+.pair-lead { color: var(--sub0); margin: 0 0 16px; }
+.pair code, .settings code { font-family: var(--mono); font-size: .92em; background: var(--s0); border-radius: 6px; padding: 1px 6px; color: var(--text); }
+.pair-hint { background: var(--base); border-left: 3px solid var(--blue); border-radius: 0 12px 12px 0; padding: 10px 14px; margin: 0 0 16px; font-size: 14px; }
+.pair-alert { background: var(--base); border-left: 3px solid var(--peach); border-radius: 0 12px 12px 0; padding: 10px 14px; margin: 0 0 16px; font-size: 14px; color: var(--peach); }
+.pair-form { display: grid; gap: 16px; }
+.pair-form label { display: grid; gap: 6px; font-size: 14px; color: var(--sub0); }
+.pair-form input { background: var(--mantle); border: 1px solid var(--s1); border-radius: 12px; padding: 12px 14px; font-size: 16px; color: var(--text); }
+.pair-form input.code { font-size: 24px; letter-spacing: .16em; text-transform: uppercase; }
+.field-note { font-size: 12px; color: var(--ov2); }
+.pair-error { margin: 0; color: var(--red); font-size: 14px; }
+.pair-go { border: 0; border-radius: 14px; padding: 13px; background: var(--mauve); color: var(--crust); font-weight: 700; font-size: 16px; }
+.pair-foot { margin: 22px 0 0; font-size: 13px; color: var(--ov2); }
+
+/* ---------- 设置页 ---------- */
+.head-actions { display: flex; align-items: center; gap: 10px; flex: none; }
+.gear { color: var(--sub0); text-decoration: none; font-size: 14px; padding: 10px 4px; }
+.settings .bar-top { position: sticky; top: 0; background: var(--crust); z-index: 1; }
+.panel { margin: 0 16px; padding: 12px 14px; background: var(--mantle); border-radius: 14px; display: grid; gap: 10px; }
+.panel-text { margin: 0; font-size: 14px; color: var(--sub0); }
+.panel-text.muted { font-size: 13px; color: var(--ov2); }
+.panel-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.cmd.primary { background: var(--mauve); border-color: var(--mauve); color: var(--crust); font-weight: 650; }
+.cmd.danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); background: none; }
+.devices { list-style: none; margin: 0 8px; padding: 0; }
+.devices .row { cursor: default; }
+.tag { margin-left: 8px; font-size: 11px; font-weight: 600; color: var(--crust); background: var(--teal); border-radius: 6px; padding: 1px 6px; vertical-align: 2px; }
+.pair-qr { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.pair-qr img { background: #fff; border-radius: 10px; padding: 6px; width: 200px; height: 200px; }
+.pair-qr > div { flex: 1; min-width: 180px; display: grid; gap: 8px; }
+.pair-code { margin: 0; font-size: 28px; letter-spacing: .14em; color: var(--text); }
+.settings-foot { margin: 18px 20px 0; font-size: 13px; color: var(--ov2); }
+
+/* 详情页：会话通知静音 */
+.bar-top .font button.mute.on { color: var(--peach); border-color: color-mix(in srgb, var(--peach) 50%, transparent); }

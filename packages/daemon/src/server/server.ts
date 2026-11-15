@@ -1,10 +1,14 @@
 // HTTP + WebSocket 服务。只监听 127.0.0.1；外网入口交给 HTTPS 反向代理（plan 8.1）。
+// 认证：电脑本机用本机令牌，手机用配对得到的设备令牌；吊销设备时立即断开它的连接。
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
+import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type ServerMessage } from '@ccremote/protocol';
+import { z } from 'zod';
+import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type DeviceSummary, type ServerMessage } from '@ccremote/protocol';
+import { DeviceStore, LOCAL_DEVICE_ID, PAIR_ERRORS, type Device } from '../auth/devices.ts';
+import type { Notifier } from '../push/notifier.ts';
 import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
@@ -13,13 +17,19 @@ import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
 export interface ServerOptions {
   host: string;
   port: number;
+  /** 本机令牌（电脑上的浏览器、CLI 用） */
   token: string;
+  /** 设备登记；不传则只认本机令牌（测试） */
+  devices?: DeviceStore;
+  notifier?: Notifier;
+  /** VAPID 公钥；没有则不提供 Web Push */
+  vapidKey?: string;
   manager: SessionManager;
   log: Logger;
   version: string;
   webRoot: string | null;
-  /** 允许的浏览器 Origin（除了本机地址以外） */
-  allowedOrigins?: string[];
+  /** 手机访问用的 HTTPS 地址；它的 Origin 被允许，配对链接也用它 */
+  publicOrigin?: string;
   /** 提示词粘贴后多久再发回车（毫秒） */
   submitDelayMs?: number;
 }
@@ -75,15 +85,29 @@ function json(res: ServerResponse, code: number, body: unknown): void {
   res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
+/** 浏览器 Origin 是否允许：本机地址，或配置的 public_origin。没有 Origin 的是非浏览器客户端，仍然要令牌。 */
+export function originAllowed(origin: string | undefined, publicOrigin: string | undefined): boolean {
+  if (!origin) return true;
+  let u: URL;
+  try {
+    u = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return true;
+  return !!publicOrigin && u.origin === new URL(publicOrigin).origin;
 }
+
+const PairBody = z.object({ code: z.string().min(1).max(32), name: z.string().max(80).default('') });
+const PushBody = z.object({
+  endpoint: z.string().url().startsWith('https://').max(2048),
+  keys: z.object({ p256dh: z.string().min(1).max(256), auth: z.string().min(1).max(256) }),
+});
 
 interface Client {
   ws: WebSocket;
   authed: boolean;
+  deviceId: string | null;
   subs: Set<string>;
   /** 积压过多时暂停增量，恢复后补发快照 */
   stale: Set<string>;
@@ -94,9 +118,12 @@ export class AppServer {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<Client>();
   private readonly o: ServerOptions;
+  readonly devices: DeviceStore;
+  private readonly warnedOrigins = new Set<string>();
 
   constructor(o: ServerOptions) {
     this.o = o;
+    this.devices = o.devices ?? new DeviceStore({ file: null, localToken: o.token, idleDays: 0 });
     this.http = createServer((req, res) => {
       this.handle(req, res).catch((e) => {
         o.log.error('http.error', { url: req.url, err: String(e) });
@@ -138,14 +165,29 @@ export class AppServer {
 
   private originAllowed(req: IncomingMessage): boolean {
     const origin = req.headers.origin;
-    if (!origin) return true; // 非浏览器客户端（测试、CLI）；令牌认证仍然必需
-    try {
-      const u = new URL(origin);
-      if (['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return true;
-    } catch {
-      return false;
+    const ok = originAllowed(origin, this.o.publicOrigin);
+    if (!ok && origin && !this.warnedOrigins.has(origin)) {
+      this.warnedOrigins.add(origin);
+      this.o.log.warn('origin.rejected', { origin, hint: this.o.publicOrigin ? `只允许 ${this.o.publicOrigin}` : '没有配置 public_origin；手机通过 HTTPS 访问时要在 config.yaml 里写上这个地址' });
     }
-    return (this.o.allowedOrigins ?? []).includes(origin);
+    return ok;
+  }
+
+  /** Authorization: Bearer <令牌> → 设备 */
+  private bearer(req: IncomingMessage): Device | null {
+    const m = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+    const d = m ? this.devices.verify(m[1]!) : null;
+    if (d) this.devices.touch(d.id);
+    return d;
+  }
+
+  /** 吊销设备：立即断开它的所有连接 */
+  private disconnectDevice(id: string): void {
+    for (const c of this.clients) if (c.deviceId === id) c.ws.close(4003, 'revoked');
+  }
+
+  private pairUrl(code: string): string {
+    return `${this.o.publicOrigin ? new URL(this.o.publicOrigin).origin : `http://127.0.0.1:${this.port}`}/#pair=${code}`;
   }
 
   // ---------------- HTTP ----------------
@@ -174,19 +216,94 @@ export class AppServer {
       return json(res, 200, {});
     }
 
+    if (p.startsWith('/api/') && !this.originAllowed(req)) return json(res, 403, { error: '这个网址不在允许的来源里（检查 config.yaml 的 public_origin）' });
+    if (p === '/api/pair' && req.method === 'POST') return this.pair(req, res);
     if (p === '/api/uploads') return this.upload(req, res, url);
+    if (p.startsWith('/api/')) {
+      const dev = this.bearer(req);
+      if (!dev) return json(res, 401, { error: '令牌无效，请重新配对' });
+      if (p === '/api/pair/code' && req.method === 'POST') return this.pairCode(res, dev);
+      if (p === '/api/devices' && req.method === 'GET') return json(res, 200, { list: this.deviceList(dev) });
+      const del = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})$/.exec(p);
+      if (del && req.method === 'DELETE') return this.revoke(res, dev, del[1]!);
+      if (p === '/api/push/subscribe') return this.pushSubscribe(req, res, dev);
+      if (p === '/api/push/test' && req.method === 'POST') return this.pushTest(res, dev);
+    }
 
     if (p.startsWith('/api/') || p.startsWith('/internal/')) return json(res, 404, { error: 'not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
     return this.serveStatic(p, res);
   }
 
+  private async readJson(req: IncomingMessage, max = 8 * 1024): Promise<unknown> {
+    try {
+      return JSON.parse((await readBody(req, max)).toString('utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** POST /api/pair {code, name}：用一次性配对码换设备令牌 */
+  private async pair(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = PairBody.safeParse(await this.readJson(req));
+    if (!body.success) return json(res, 400, { error: '请求格式不对' });
+    const r = this.devices.pair(body.data.code, body.data.name);
+    if (!r.ok) {
+      this.o.log.warn('pair.failed', { reason: r.reason });
+      return json(res, r.reason === 'wrong' ? 403 : 410, { error: PAIR_ERRORS[r.reason], reason: r.reason });
+    }
+    this.o.log.info('pair.ok', { device: r.device.id, name: r.device.name });
+    this.broadcast(msg('notice', { level: 'info', text: `新设备已配对：${r.device.name}` }));
+    return json(res, 200, { token: r.token, device: { id: r.device.id, name: r.device.name } });
+  }
+
+  /** POST /api/pair/code：只有电脑本机能发起配对 */
+  private async pairCode(res: ServerResponse, dev: Device): Promise<void> {
+    if (dev.id !== LOCAL_DEVICE_ID) return json(res, 403, { error: '只能在电脑上发起配对' });
+    const { code, expiresAt } = this.devices.createCode();
+    const url = this.pairUrl(code);
+    const qr = await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
+    this.o.log.info('pair.code_created', { expiresAt });
+    return json(res, 200, { code, expiresAt, url, qr, publicOrigin: this.o.publicOrigin ?? null });
+  }
+
+  private deviceList(current: Device): DeviceSummary[] {
+    return this.devices.list().map((d) => ({ id: d.id, name: d.name, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, push: !!d.push, local: d.id === LOCAL_DEVICE_ID, current: d.id === current.id }));
+  }
+
+  private revoke(res: ServerResponse, by: Device, id: string): void {
+    if (id === LOCAL_DEVICE_ID) return json(res, 400, { error: '不能吊销这台电脑' });
+    if (!this.devices.revoke(id)) return json(res, 404, { error: '没有这台设备' });
+    this.o.log.info('device.revoked', { device: id, by: by.id });
+    this.disconnectDevice(id);
+    return json(res, 200, {});
+  }
+
+  private async pushSubscribe(req: IncomingMessage, res: ServerResponse, dev: Device): Promise<void> {
+    if (req.method === 'DELETE') {
+      this.devices.setPush(dev.id, null);
+      return json(res, 200, {});
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'method' });
+    if (!this.o.vapidKey) return json(res, 503, { error: '推送没有启用' });
+    const body = PushBody.safeParse(await this.readJson(req));
+    if (!body.success) return json(res, 400, { error: '订阅信息格式不对' });
+    this.devices.setPush(dev.id, body.data);
+    this.o.log.info('push.subscribed', { device: dev.id, host: new URL(body.data.endpoint).host });
+    return json(res, 200, {});
+  }
+
+  private async pushTest(res: ServerResponse, dev: Device): Promise<void> {
+    const n = this.o.notifier;
+    if (!n || !n.channelNames.length) return json(res, 503, { error: '没有配置任何推送渠道' });
+    const results = await n.send({ kind: 'test', sid: '', title: 'ccremote 测试通知', body: `来自「${dev.name}」的测试，点开回到首页`, path: '/#/' });
+    return json(res, 200, { results });
+  }
+
   /** POST /api/uploads?sid=…，请求体是图片原始字节，Authorization: Bearer <令牌>。 */
   private async upload(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'POST') return json(res, 405, { error: 'method' });
-    if (!this.originAllowed(req)) return json(res, 403, { error: 'forbidden' });
-    const auth = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
-    if (!auth || !safeEqual(auth[1]!, this.o.token)) return json(res, 401, { error: '令牌无效' });
+    if (!this.bearer(req)) return json(res, 401, { error: '令牌无效' });
     const sid = url.searchParams.get('sid') ?? '';
     const s = this.o.manager.get(sid);
     if (!s || s.state === 'exited') return json(res, 404, { error: '会话不存在或已结束' });
@@ -247,7 +364,7 @@ export class AppServer {
   }
 
   private onConnection(ws: WebSocket): void {
-    const c: Client = { ws, authed: false, subs: new Set(), stale: new Set() };
+    const c: Client = { ws, authed: false, deviceId: null, subs: new Set(), stale: new Set() };
     this.clients.add(c);
     const authTimer = setTimeout(() => {
       if (!c.authed) ws.close(4001, 'auth timeout');
@@ -274,14 +391,26 @@ export class AppServer {
   private async onMessage(c: Client, m: ClientMessage, authTimer: NodeJS.Timeout): Promise<void> {
     const mgr = this.o.manager;
     if (m.t === 'auth') {
-      if (!safeEqual(m.data.token, this.o.token)) {
+      const dev = this.devices.verify(m.data.token);
+      if (!dev) {
         this.o.log.warn('ws.auth_failed');
         c.ws.close(4003, 'bad token');
         return;
       }
+      this.devices.touch(dev.id);
       c.authed = true;
+      c.deviceId = dev.id;
       clearTimeout(authTimer);
-      this.send(c, msg('hello', { serverVersion: this.o.version, profiles: mgr.profiles.map(summarizeProfile), quotaGroups: mgr.quotaGroups() }));
+      this.send(
+        c,
+        msg('hello', {
+          serverVersion: this.o.version,
+          profiles: mgr.profiles.map(summarizeProfile),
+          quotaGroups: mgr.quotaGroups(),
+          device: { id: dev.id, name: dev.name, local: dev.id === LOCAL_DEVICE_ID, push: !!dev.push },
+          push: { vapidKey: this.o.vapidKey ?? '', channels: this.o.notifier?.channelNames ?? [] },
+        }),
+      );
       this.send(c, msg('sessions', { list: mgr.list() }));
       for (const q of mgr.quotaList()) this.send(c, msg('quota', q));
       if (mgr.commands.length) this.send(c, msg('commands', { list: mgr.commands }));
@@ -290,6 +419,11 @@ export class AppServer {
     if (!c.authed) {
       c.ws.close(4001, 'auth required');
       return;
+    }
+    // 审计：记录哪台设备对哪个会话做了什么（不记提示词正文和按键内容）
+    if (m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'term.resize' && m.t !== 'term.input') {
+      const d = m.data as { sid?: string; kind?: string; key?: string };
+      this.o.log.info('audit', { device: c.deviceId, type: m.t, sid: d.sid, kind: d.kind, key: d.key });
     }
     switch (m.t) {
       case 'sub': {
@@ -336,6 +470,9 @@ export class AppServer {
       }
       case 'dismiss':
         mgr.dismiss(m.data.sid);
+        return;
+      case 'mute':
+        mgr.setMuted(m.data.sid, m.data.muted);
         return;
     }
   }

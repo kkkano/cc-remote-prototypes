@@ -13,6 +13,8 @@ export const paths = {
   run: (sid: string) => join(appHome(), 'run', sid),
   uploads: (sid: string) => join(appHome(), 'uploads', sid),
   lock: () => join(appHome(), 'daemon.lock'),
+  devices: () => join(appHome(), 'devices.json'),
+  vapid: () => join(appHome(), 'vapid.json'),
   logs: () => join(appHome(), 'logs'),
 };
 

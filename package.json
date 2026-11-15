@@ -7,9 +7,9 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "pnpm --filter @ccremote/daemon dev",
+    "dev": "pnpm --filter cc-remote dev",
     "dev:web": "pnpm --filter @ccremote/web dev",
-    "build": "pnpm --filter @ccremote/web build && pnpm --filter ccremote build",
+    "build": "pnpm --filter @ccremote/web build && pnpm --filter cc-remote build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",

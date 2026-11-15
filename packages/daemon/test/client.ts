@@ -12,8 +12,9 @@ export class Client {
   readonly seq = new Map<string, number>();
   closed: { code: number } | null = null;
 
-  constructor(port: number) {
-    this.ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  constructor(port: number, origin?: string) {
+    this.ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, origin ? { headers: { origin } } : {});
+    this.ws.on('error', () => {}); // 被拒绝的握手由 closed / unexpected-response 断言
     this.ws.on('message', (raw) => {
       const m = JSON.parse(String(raw)) as ServerMessage;
       this.msgs.push(m);

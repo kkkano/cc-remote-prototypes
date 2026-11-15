@@ -37,9 +37,14 @@ export function loadState(file: string): PersistedState {
 }
 
 export function saveState(file: string, state: PersistedState): void {
+  writeFileAtomic(file, JSON.stringify(state, null, 1));
+}
+
+/** 原子写入：临时文件 + 重命名。mode 只在新建文件时生效（Windows 上忽略）。 */
+export function writeFileAtomic(file: string, text: string, mode?: number): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 1));
+  writeFileSync(tmp, text, mode !== undefined ? { mode } : undefined);
   // Windows 上杀毒软件偶尔短暂占用目标文件，重试几次
   for (let i = 0; ; i++) {
     try {

@@ -34,6 +34,8 @@ export interface SessionInfo {
   exitCode: number | null;
   /** 后台程序重启时还在运行、被强制结束的会话；只能"恢复"或"移除"，没有终端可看 */
   interrupted?: boolean;
+  /** 不推送这个会话的通知 */
+  muted?: boolean;
 }
 
 export interface QuotaWindow {
@@ -67,6 +69,34 @@ export interface QuotaGroupInfo {
 }
 
 /** 斜杠命令使用次数（只有命令名，来自各 config_dir 的 history.jsonl） */
+/** 当前连接的设备，和推送渠道的情况 */
+export interface DeviceHello {
+  id: string;
+  name: string;
+  /** 用本机令牌连接（电脑上的浏览器）：可以发起配对 */
+  local: boolean;
+  /** 这台设备是否已开启 Web Push */
+  push: boolean;
+}
+
+export interface PushHello {
+  /** VAPID 公钥（base64url） */
+  vapidKey: string;
+  /** 已配置的推送渠道 */
+  channels: string[];
+}
+
+/** 设置页的设备列表 */
+export interface DeviceSummary {
+  id: string;
+  name: string;
+  createdAt: number;
+  lastSeenAt: number;
+  push: boolean;
+  local: boolean;
+  current: boolean;
+}
+
 export interface CommandCount {
   name: string;
   count: number;
@@ -113,13 +143,15 @@ export const ClientMessage = z.discriminatedUnion('t', [
   z.object({ v: z.literal(1), t: z.literal('resume'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
   /** 从列表里移除已退出的会话 */
   z.object({ v: z.literal(1), t: z.literal('dismiss'), data: z.object({ sid }) }),
+  /** 静音 / 取消静音某个会话的推送 */
+  z.object({ v: z.literal(1), t: z.literal('mute'), data: z.object({ sid, muted: z.boolean() }) }),
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
 // ---------- 服务端 → 客户端 ----------
 
 export type ServerMessage =
-  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[] } }
+  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[]; device: DeviceHello; push: PushHello } }
   | { v: 1; t: 'commands'; data: { list: CommandCount[] } }
   | { v: 1; t: 'sessions'; data: { list: SessionInfo[] } }
   | { v: 1; t: 'session'; data: { sid: string; patch: Partial<SessionInfo> } }

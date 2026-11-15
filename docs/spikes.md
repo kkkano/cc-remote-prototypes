@@ -20,7 +20,7 @@
 | S6 | ✅ bracketed paste 的两行提示词停在输入框里，`\r` 后只提交一次；空闲时写入 `/effort high\r` 立即生效，statusLine 的 `effort.level` 随之变化 | M3 补测：运行中写入 `/effort medium` 也立即生效（2 秒内 statusLine 回报）；斜杠命令不触发任何 hook |
 | S7 | ✅ 提示词里写电脑上的图片路径（正斜杠），claude 用 Read 工具读取并正确描述图片 | 上传到 `uploads/<sid>/` 后把路径插进输入框；粘贴含图片路径时回车要晚发（见 M3 补测） |
 | S8 | ✅ `pwsh -NoLogo -Command ccc` 在 ConPTY 中 3 秒内进入 claude 界面（含 profile 加载和 `sync-memory.ps1`） | shell 兜底可行 |
-| S9 | ⏸ 需要主人的手机和远程方案 | M4 前由主人实测 |
+| S9 | ◐ 电脑端已通：Chrome 经 FCM 收到测试通知和真实 claude 的"需要确认"通知；这台电脑直连 FCM、Apple 推送服务都通；本机已装 Tailscale 1.102.2 并登录 | 手机实测由主人做（步骤见 `docs/remote-access.md`） |
 | S10 | ✅ 一条 `-c 'model_providers.x={name=…,base_url=…,env_key=…,wire_api="responses"}'` 加 `-c model_provider=x` 即可定义完整 provider，请求打到了假服务的 `/v1/responses`；rollout 位于 `CODEX_HOME/sessions/YYYY/MM/DD/rollout-<本地时间>-<uuid>.jsonl` | 叠加方案成立 |
 | S11 | ⏸ 未测（30 分钟并发） | M6 开工前做 |
 
@@ -91,6 +91,12 @@
 - **会话中途 /model**：终端先弹"Switch model?"（需要重新读一遍历史），按 ⏎ 确认后才切换。所以模型的乐观更新给 20 秒确认时间，面板上写明要按 ⏎。
 - **/model、/effort 都会写成该 config_dir 新会话的默认值**（`settings.json` 的 `model`、`modelSettings.<模型>.effortLevel`）。手机上点一下和电脑上敲命令效果一样，界面已提示。验收测试时改动了主人的默认值，测试结束已改回（model=opus，haiku 的 effortLevel=high）。
 - **粘贴含图片路径后，80 毫秒后的回车会丢**：claude 会先异步检查这个文件，回车被吞掉，提示词停在输入框里。实测 80 毫秒丢失、300 和 600 毫秒正常。后台程序对含图片路径的粘贴改为 600 毫秒后回车。
+
+## M4 补测（2026-11-15）
+
+- **主人账号默认是 bypassPermissions**：真实 claude 不会出现权限确认，"需要确认"推送在主人日常使用中只会因 AskUserQuestion 之类的交互触发。实测时在会话里按 ⇧Tab 切到 manual mode（只影响当前会话，`settings.json` 未变），之后 Bash 命令会弹确认，Notification hook 正常触发。⇧Tab 的循环顺序是 bypass → auto → manual → accept edits → plan。
+- **iOS 主屏幕应用和 Safari 不共享存储**：所以配对页在 iPhone 的 Safari 里提示"先添加到主屏幕、从图标打开后再输入配对码"，配对码 5 分钟有效足够完成这几步。
+- **web-push 4.x 是纯 ESM，没有默认导出**：要 `import * as webpush from 'web-push'`。
 
 ## 复现
 

@@ -55,3 +55,12 @@ export function heat(p: number | null | undefined): 'ok' | 'warm' | 'hot' {
   if (p == null) return 'ok';
   return p >= 80 ? 'hot' : p >= 60 ? 'warm' : 'ok';
 }
+
+/** 「刚刚」「3 分钟前」「2 天前」 */
+export function ago(ms: number, nowMs: number): string {
+  const s = (nowMs - ms) / 1000;
+  if (s < 60) return '刚刚';
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}

@@ -2,7 +2,7 @@
 
 用手机遥控电脑上的 Claude Code 和 Codex。电脑上跑一个后台程序托管原生的 `claude` / `codex` 终端，手机通过 PWA 查看所有会话和各账号额度，点进会话就是原样的终端。
 
-> 状态：开发中（M0 到 M3 已完成，下一步 M4）。项目名 `ccremote` 是工作名。目前只能在本机浏览器里用，手机远程访问在 M4。
+> 状态：开发中（M0 到 M3 已完成，M4 远程访问、配对、PWA、推送的代码已完成，待手机实测）。命令叫 `ccremote`，npm 包名 `cc-remote`。
 
 ## 开发
 
@@ -13,7 +13,10 @@ pnpm test                  # 单元测试 + fake-claude 集成测试
 pnpm build && pnpm test:e2e   # 手机视口 E2E（用本机已装的 Chrome）
 node packages/daemon/dist/cli.js doctor
 node packages/daemon/dist/cli.js start      # 打印本机访问地址（含令牌）
+node packages/daemon/dist/cli.js pair       # 配对一台手机（二维码 + 配对码）
 ```
+
+手机远程访问（Tailscale Serve / frp + Caddy / Cloudflare Tunnel）、配对、安装成应用和通知，见 [远程访问](docs/remote-access.md)。
 
 启动配置写在 `~/.ccremote/profiles.yaml`（没有时默认运行 PATH 里的 `claude`）。例子：
 
@@ -37,6 +40,7 @@ profiles:
 ## 文档
 
 - [实施计划](docs/plan.md)
+- [远程访问、配对和通知](docs/remote-access.md)
 - [M0 技术验证记录](docs/spikes.md)
 - [交互原型](prototypes/index.html)（直接用浏览器打开）
 

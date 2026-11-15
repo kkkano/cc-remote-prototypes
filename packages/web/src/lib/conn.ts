@@ -1,6 +1,6 @@
 // WebSocket 连接：认证、断线重连（带 lastSeq 补发）、会话与额度状态。
 import { useSyncExternalStore } from 'react';
-import type { CommandCount, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -15,11 +15,14 @@ export interface ConnState {
   sessions: SessionInfo[];
   quotas: Record<string, QuotaSnapshot>;
   notices: { id: number; level: string; text: string }[];
+  /** 当前设备（hello 里下发） */
+  device: DeviceHello | null;
+  push: PushHello | null;
 }
 
 type TermSink = { snapshot(data: string, cols: number, rows: number): void; data(data: string): void };
 
-/** 从地址栏 #token=… 读取令牌并保存，然后从地址里去掉 */
+/** 电脑本机：从地址栏 #token=… 读取本机令牌并保存，然后从地址里去掉。手机走 #pair= 配对。 */
 export function captureToken(): string | null {
   const m = /^#token=([A-Za-z0-9_-]{16,})/.exec(location.hash);
   if (m) {
@@ -39,9 +42,40 @@ class Conn {
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
   private retry = 0;
   private reqId = 0;
-  state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [] };
+  state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [], device: null, push: null };
 
-  constructor(readonly token: string | null) {}
+  constructor(private _token: string | null) {}
+
+  get token(): string | null {
+    return this._token;
+  }
+
+  /** 配对成功后换上新令牌并重连；null 表示清除 */
+  setToken(t: string | null): void {
+    this._token = t;
+    if (t) localStorage.setItem(TOKEN_KEY, t);
+    else localStorage.removeItem(TOKEN_KEY);
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+    }
+    this.retry = 0;
+    this.start();
+  }
+
+  /** 调用后台程序的 REST 接口（带设备令牌）；失败时抛出带中文说明的错误 */
+  async api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+    const res = await fetch(path, {
+      method: init.method ?? 'GET',
+      headers: { authorization: `Bearer ${this._token ?? ''}`, ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    const body = (await res.json().catch(() => ({}))) as T & { error?: string };
+    if (!res.ok) throw new Error(body.error ?? `请求失败（${res.status}）`);
+    return body;
+  }
 
   private set(patch: Partial<ConnState>): void {
     this.state = { ...this.state, ...patch };
@@ -54,18 +88,23 @@ class Conn {
   };
 
   start(): void {
-    if (!this.token) return this.set({ status: 'no-token' });
+    if (!this._token) return this.set({ status: 'no-token' });
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     this.ws = ws;
     this.set({ status: 'connecting' });
-    ws.onopen = () => ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this.token } }));
+    ws.onopen = () => ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token } }));
     ws.onmessage = (ev) => this.onMessage(JSON.parse(String(ev.data)) as ServerMessage);
     ws.onclose = (ev) => {
       this.ws = null;
       for (const p of this.pending.values()) p.reject(new Error('连接已断开'));
       this.pending.clear();
-      if (ev.code === 4003) return this.set({ status: 'unauthorized' });
+      if (ev.code === 4003) {
+        // 令牌失效或设备被吊销：清掉，回到配对页
+        this._token = null;
+        localStorage.removeItem(TOKEN_KEY);
+        return this.set({ status: 'unauthorized', device: null });
+      }
       this.set({ status: 'closed' });
       const delay = Math.min(10000, 500 * 2 ** this.retry++);
       setTimeout(() => this.start(), delay);
@@ -74,7 +113,7 @@ class Conn {
 
   /** 手机切回前台时立即重连，不等退避计时 */
   wake(): void {
-    if (!this.ws && this.token) {
+    if (!this.ws && this._token) {
       this.retry = 0;
       this.start();
     }
@@ -84,7 +123,7 @@ class Conn {
     switch (m.t) {
       case 'hello':
         this.retry = 0;
-        this.set({ status: 'open', serverVersion: m.data.serverVersion, profiles: m.data.profiles, quotaGroups: m.data.quotaGroups });
+        this.set({ status: 'open', serverVersion: m.data.serverVersion, profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
         // 重连后恢复终端订阅，只补增量
         for (const sid of this.sinks.keys()) this.sendSub(sid);
         return;
@@ -151,6 +190,11 @@ class Conn {
 
   send(t: string, data: unknown): boolean {
     return this.raw(t, data);
+  }
+
+  /** 本地更新当前设备的信息（开关推送之后） */
+  patchDevice(patch: Partial<DeviceHello>): void {
+    if (this.state.device) this.set({ device: { ...this.state.device, ...patch } });
   }
 
   private sendSub(sid: string): void {

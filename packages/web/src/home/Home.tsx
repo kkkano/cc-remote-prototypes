@@ -37,9 +37,14 @@ export function Home() {
           <h1>{live.length ? `${live.length} 个会话` : '没有运行中的会话'}</h1>
           <p>{summary(live) || (st.status === 'open' ? '点“新会话”开始' : '')}</p>
         </div>
-        <button type="button" className="new" onClick={() => setSheet(true)} disabled={st.status !== 'open' || !st.profiles.length}>
-          <span aria-hidden="true">＋</span>新会话
-        </button>
+        <div className="head-actions">
+          <a className="gear" href="#/settings" aria-label="设置：通知和设备">
+            设置
+          </a>
+          <button type="button" className="new" onClick={() => setSheet(true)} disabled={st.status !== 'open' || !st.profiles.length}>
+            <span aria-hidden="true">＋</span>新会话
+          </button>
+        </div>
       </header>
 
       {groups.length > 0 && (

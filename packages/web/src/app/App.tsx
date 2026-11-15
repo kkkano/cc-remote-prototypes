@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Home } from '../home/Home.tsx';
+import { PairView, codeFromHash } from '../pair/PairView.tsx';
+import { Settings } from '../settings/Settings.tsx';
 import { SessionView } from '../session/SessionView.tsx';
 import { useConn } from '../lib/conn.ts';
 
@@ -16,8 +18,8 @@ function useHashRoute(): string {
 const STATUS_TEXT = {
   connecting: '正在连接电脑…',
   closed: '和电脑的连接断开了，正在重连',
-  unauthorized: '令牌无效。在电脑上运行 ccremote token，用输出的地址重新打开。',
-  'no-token': '缺少访问令牌。在电脑上运行 ccremote token，用输出的地址打开这个页面。',
+  unauthorized: '',
+  'no-token': '',
   open: '',
 } as const;
 
@@ -31,11 +33,28 @@ export function App() {
     if (session?.interrupted) location.hash = '#/';
   }, [session?.interrupted]);
   const banner = STATUS_TEXT[st.status];
+  const needPair = codeFromHash(hash) !== null || st.status === 'no-token' || st.status === 'unauthorized';
+
+  const page = needPair ? (
+    <PairView revoked={st.status === 'unauthorized'} />
+  ) : hash.startsWith('#/settings') ? (
+    <Settings />
+  ) : m ? (
+    session ? (
+      <SessionView key={session.sid} session={session} />
+    ) : st.status === 'open' ? (
+      <p className="empty">
+        这个会话不存在了。<a href="#/">返回会话列表</a>
+      </p>
+    ) : null
+  ) : (
+    <Home />
+  );
 
   return (
     <div className="app">
       {banner && <div className={`conn conn-${st.status}`}>{banner}</div>}
-      {m ? session ? <SessionView key={session.sid} session={session} /> : st.status === 'open' ? <p className="empty">这个会话不存在了。<a href="#/">返回会话列表</a></p> : null : <Home />}
+      {page}
       <div className="toasts" aria-live="polite">
         {st.notices.map((n) => (
           <div key={n.id} className={`toast toast-${n.level}`}>

@@ -1,11 +1,15 @@
 // E2E 用的后台程序：fake-claude 启动配置、构建好的网页、固定令牌。由 playwright.config.ts 的 webServer 启动。
-import { mkdirSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { webRoot } from '../packages/daemon/src/assets.ts';
+import { DeviceStore } from '../packages/daemon/src/auth/devices.ts';
+import { loadVapid } from '../packages/daemon/src/push/channels.ts';
+import { Notifier } from '../packages/daemon/src/push/notifier.ts';
 import { silentLogger } from '../packages/daemon/src/log.ts';
 import { AppServer } from '../packages/daemon/src/server/server.ts';
 import { SessionManager } from '../packages/daemon/src/session/manager.ts';
 import { fakeProfile } from '../packages/daemon/test/helpers.ts';
-import { E2E_HOME, E2E_INPUT_LOG, E2E_PORT, E2E_TOKEN, E2E_WORK } from './env.ts';
+import { E2E_HOME, E2E_INPUT_LOG, E2E_PORT, E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
 
 rmSync(E2E_HOME, { recursive: true, force: true });
 mkdirSync(E2E_WORK, { recursive: true });
@@ -20,7 +24,17 @@ const manager = new SessionManager({
   profiles: [fakeProfile('fake', { config_dir: E2E_HOME, cwd_presets: [E2E_WORK] })],
   log: silentLogger,
 });
-const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, manager, log: silentLogger, version: 'e2e', webRoot: root });
+const devices = new DeviceStore({ file: join(E2E_HOME, 'devices.json'), localToken: E2E_TOKEN, idleDays: 30 });
+// 推送写进文件，测试里断言（不连真实的推送服务）
+const notifier = new Notifier({
+  channels: [{ name: 'webpush', send: async (m) => appendFileSync(E2E_PUSH_LOG, `${JSON.stringify(m)}\n`) }],
+  longTaskMs: 0,
+  throttleMs: 0,
+  log: silentLogger,
+});
+notifier.attach(manager);
+const vapidKey = loadVapid(join(E2E_HOME, 'vapid.json')).publicKey;
+const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, devices, notifier, vapidKey, manager, log: silentLogger, version: 'e2e', webRoot: root });
 await server.listen();
 console.log(`e2e server on ${E2E_PORT}, web ${root}`);
 

@@ -1,17 +1,22 @@
 #!/usr/bin/env node
-// ccremote 命令行：start / token / doctor / profiles (list|check|import)
+// ccremote 命令行：start / token / pair / devices / doctor / profiles (list|check|import)
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { parseArgs } from 'node:util';
+import QRCode from 'qrcode';
 import { stringify } from 'yaml';
 import { webRoot } from './assets.ts';
+import { DeviceStore } from './auth/devices.ts';
 import { checkProfiles } from './config/check.ts';
 import { importLaunchScript } from './config/importer.ts';
 import { ConfigError, loadAppConfig, loadProfiles } from './config/load.ts';
-import { storeKeychainSecret } from './config/secrets.ts';
+import type { AppConfig, EnvValue } from './config/schema.ts';
+import { resolveSecret, storeKeychainSecret } from './config/secrets.ts';
 import { createLogger } from './log.ts';
 import { appHome, paths } from './paths.ts';
+import { FeishuChannel, WebPushChannel, loadVapid } from './push/channels.ts';
+import { Notifier, type Channel } from './push/notifier.ts';
 import { AppServer } from './server/server.ts';
 import { SessionManager } from './session/manager.ts';
 import { VERSION } from './version.ts';
@@ -20,7 +25,9 @@ const HELP = `ccremote ${VERSION}
 
 用法：
   ccremote start [--port <端口>] [--host <地址>]   启动后台程序
-  ccremote token                                   显示本机访问地址（含临时令牌）
+  ccremote token                                   显示本机访问地址（含本机令牌）
+  ccremote pair                                    配对一台手机（显示二维码和配对码）
+  ccremote devices [revoke <设备 id>]              列出已配对的设备 / 吊销一台
   ccremote doctor                                  检查运行环境
   ccremote profiles list                           列出启动配置
   ccremote profiles check                          校验启动配置（不显示密钥）
@@ -33,7 +40,7 @@ function tokenFile(): string {
   return `${appHome()}/local-token`;
 }
 
-/** M1 的临时令牌：首次启动生成并保存；M4 换成设备配对。 */
+/** 本机令牌：首次启动生成并保存，只给电脑本机的浏览器和命令行用；手机用配对得到的设备令牌。 */
 function ensureToken(): string {
   const f = tokenFile();
   if (existsSync(f)) {
@@ -76,6 +83,18 @@ function acquireLock(): () => void {
   };
 }
 
+function envValue(v: EnvValue): string {
+  return typeof v === 'string' ? v : resolveSecret(v.secret);
+}
+
+function pushChannels(cfg: AppConfig, devices: DeviceStore): { channels: Channel[]; vapidKey: string } {
+  const vapid = loadVapid(paths.vapid());
+  const channels: Channel[] = [new WebPushChannel({ devices, vapid, contact: cfg.notify.contact, proxy: cfg.notify.proxy })];
+  const f = cfg.notify.feishu;
+  if (f) channels.push(new FeishuChannel({ webhook: envValue(f.webhook), secret: f.secret ? envValue(f.secret) : undefined, origin: cfg.public_origin }));
+  return { channels, vapidKey: vapid.publicKey };
+}
+
 async function cmdStart(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { port: { type: 'string' }, host: { type: 'string' } } });
   const cfg = loadAppConfig();
@@ -86,22 +105,35 @@ async function cmdStart(argv: string[]): Promise<void> {
   const token = ensureToken();
   const manager = new SessionManager({ port, profiles: loadProfiles(), log, stateFile: paths.state() });
   const orphans = manager.restore();
+  const devices = new DeviceStore({ file: paths.devices(), localToken: token, idleDays: cfg.device_idle_days });
+  const { channels, vapidKey } = pushChannels(cfg, devices);
+  const notifier = new Notifier({ channels, longTaskMs: cfg.notify.long_task_seconds * 1000, throttleMs: cfg.notify.throttle_seconds * 1000, log });
+  notifier.attach(manager);
   const server = new AppServer({
     host,
     port,
     token,
+    devices,
+    notifier,
+    vapidKey,
     manager,
     log,
     version: VERSION,
     webRoot: webRoot(),
-    allowedOrigins: cfg.public_origin ? [new URL(cfg.public_origin).origin] : [],
+    ...(cfg.public_origin ? { publicOrigin: cfg.public_origin } : {}),
   });
   await server.listen();
   log.info('daemon.start', { host, port, version: VERSION, profiles: manager.profiles.length });
   if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
     process.stderr.write(`\n警告：正在监听 ${host}，局域网内的其他设备可以访问。建议只监听 127.0.0.1，外网入口交给 HTTPS 反向代理。\n`);
   }
-  process.stdout.write(`\nccremote ${VERSION} 已启动\n本机打开：${localUrl(port, token)}\n\n`);
+  process.stdout.write(`\nccremote ${VERSION} 已启动\n本机打开：${localUrl(port, token)}\n`);
+  process.stdout.write(
+    cfg.public_origin
+      ? `手机访问：${cfg.public_origin}（没配对过的手机先运行 ccremote pair）\n\n`
+      : `手机访问：还没有配置 public_origin，见 docs/remote-access.md\n\n`,
+  );
+  if (cfg.public_origin) process.stdout.write('提醒：远程访问公司电脑前，请先确认所在单位的远程访问政策。\n\n');
   void manager.cleanupOrphans(orphans);
   void manager.refreshCommands();
   setInterval(() => void manager.refreshCommands(), 30 * 60 * 1000).unref();
@@ -131,6 +163,43 @@ async function cmdStart(argv: string[]): Promise<void> {
 function cmdToken(): void {
   const cfg = loadAppConfig();
   process.stdout.write(localUrl(cfg.port, ensureToken()) + '\n');
+}
+
+/** 调用正在运行的后台程序（用本机令牌） */
+async function daemonApi<T>(method: string, path: string): Promise<T> {
+  const cfg = loadAppConfig();
+  const host = ['0.0.0.0', '::', ''].includes(cfg.host) ? '127.0.0.1' : cfg.host.includes(':') ? `[${cfg.host}]` : cfg.host;
+  let res: Response;
+  try {
+    res = await fetch(`http://${host}:${cfg.port}${path}`, { method, headers: { authorization: `Bearer ${ensureToken()}` } });
+  } catch {
+    throw new Error('后台程序没有运行，先运行 ccremote start');
+  }
+  const body = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) throw new Error(body.error ?? `后台程序返回 ${res.status}`);
+  return body;
+}
+
+async function cmdPair(): Promise<void> {
+  const r = await daemonApi<{ code: string; expiresAt: number; url: string; publicOrigin: string | null }>('POST', '/api/pair/code');
+  const qr = await QRCode.toString(r.url, { type: 'terminal', small: true, errorCorrectionLevel: 'M' });
+  const code = `${r.code.slice(0, 4)}-${r.code.slice(4)}`;
+  process.stdout.write(`\n${qr}\n用手机扫码，或打开 ${r.url}\n配对码：${code}（5 分钟内有效，只能用一次）\n\n`);
+  process.stdout.write('iPhone：先在 Safari 里点“分享 → 添加到主屏幕”，从主屏幕图标打开后再输入配对码（主屏幕应用和 Safari 不共享登录）。\n');
+  if (!r.publicOrigin) process.stdout.write('\n注意：没有配置 public_origin，上面的地址只能在这台电脑上打开。手机远程访问见 docs/remote-access.md\n');
+}
+
+async function cmdDevices(argv: string[]): Promise<number> {
+  const [sub, id] = argv;
+  if (sub === 'revoke') {
+    if (!id) throw new Error('用法：ccremote devices revoke <设备 id>');
+    await daemonApi('DELETE', `/api/devices/${encodeURIComponent(id)}`);
+    process.stdout.write(`已吊销 ${id}，它的连接已断开\n`);
+    return 0;
+  }
+  const { list } = await daemonApi<{ list: { id: string; name: string; lastSeenAt: number; push: boolean; local: boolean }[] }>('GET', '/api/devices');
+  for (const d of list) process.stdout.write(`${d.id}\t${d.name}\t最近使用 ${new Date(d.lastSeenAt).toLocaleString()}\t${d.push ? '推送已开' : '推送未开'}${d.local ? '\t（本机）' : ''}\n`);
+  return 0;
 }
 
 function portFree(port: number, host: string): Promise<boolean> {
@@ -218,6 +287,11 @@ async function main(): Promise<void> {
         return await cmdStart(rest);
       case 'token':
         return cmdToken();
+      case 'pair':
+        return await cmdPair();
+      case 'devices':
+        process.exitCode = await cmdDevices(rest);
+        return;
       case 'doctor':
         process.exitCode = await cmdDoctor();
         return;
