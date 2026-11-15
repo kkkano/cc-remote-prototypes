@@ -89,7 +89,8 @@ test('需要确认时推送；静音的会话不推', async ({ page }) => {
   const ask = async () => {
     await page.getByLabel('提示词', { exact: true }).fill('please ASK');
     await page.getByRole('button', { name: '发送' }).click();
-    await expect(state).toHaveText('需要确认');
+    // Windows CI 上 fake-claude 偶尔超过默认的 5 秒才回报
+    await expect(state).toHaveText('需要确认', { timeout: 20_000 });
   };
   const approve = async () => {
     await page.locator('.keys button', { hasText: '⏎' }).click();
