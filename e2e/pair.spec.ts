@@ -81,7 +81,8 @@ test('需要确认时推送；静音的会话不推', async ({ page }) => {
   await expect(page).toHaveURL(/#\/s\//);
   const sid = /#\/s\/([^/?]+)/.exec(page.url())![1]!;
   const state = page.locator('.bar-top .st');
-  await expect(state).toHaveText('等你回复');
+  // 启动要等 SessionStart（command hook 起一个 node 进程），Windows CI 上会超过默认的 5 秒
+  await expect(state).toHaveText('等你回复', { timeout: 20_000 });
   const confirms = () => pushes().filter((p) => p.sid === sid && p.kind === 'confirm').length;
 
   const ask = async () => {
