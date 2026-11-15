@@ -12,3 +12,5 @@ export const E2E_INPUT_LOG = join(E2E_HOME, 'input.log');
 export const E2E_WORK = join(E2E_HOME, 'work').replace(/\\/g, '/');
 /** 推送记录（内存渠道写到这里，每行一条 JSON） */
 export const E2E_PUSH_LOG = join(E2E_HOME, 'push.log');
+/** 密码登录的哈希文件（测试里临时开启） */
+export const E2E_PASSWORD_FILE = join(E2E_HOME, 'password.json');

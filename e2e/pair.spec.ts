@@ -1,7 +1,8 @@
 // 配对、吊销、设置页、会话静音 E2E（plan M4 的验证项）。
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
+import { setPassword } from '../packages/daemon/src/auth/password.ts';
+import { E2E_PASSWORD_FILE, E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
 
 const local = { authorization: `Bearer ${E2E_TOKEN}` };
 const pushes = () => (existsSync(E2E_PUSH_LOG) ? readFileSync(E2E_PUSH_LOG, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { kind: string; sid: string }) : []);
@@ -104,4 +105,37 @@ test('需要确认时推送；静音的会话不推', async ({ page }) => {
   await ask();
   await page.waitForTimeout(500);
   expect(confirms()).toBe(1);
+});
+
+test('密码登录：电脑上开启后手机默认显示密码登录，输对即可用，并通知已有设备', async ({ page, request }) => {
+  await setPassword(E2E_PASSWORD_FILE, 'e2e long password');
+  try {
+    await page.goto('/');
+    await expect(page.getByRole('tab', { name: '用密码登录' })).toHaveAttribute('aria-selected', 'true');
+    await page.getByLabel('密码').fill('wrong password!');
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('alert')).toContainText('密码不对');
+
+    // 切到配对码再切回来，错误提示清掉
+    await page.getByRole('tab', { name: '用配对码' }).click();
+    await expect(page.getByLabel('配对码')).toBeVisible();
+    await page.getByRole('tab', { name: '用密码登录' }).click();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+
+    await page.getByLabel('密码').fill('e2e long password');
+    await page.getByLabel('这台设备叫什么').fill('密码手机');
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.getByRole('link', { name: /设置/ })).toBeVisible();
+    await expect.poll(() => pushes().some((p) => p.kind === 'login')).toBe(true);
+
+    const list = (await (await request.get('/api/devices', { headers: local })).json()) as { list: { id: string; name: string }[] };
+    expect(list.list.some((d) => d.name === '密码手机')).toBe(true);
+  } finally {
+    rmSync(E2E_PASSWORD_FILE, { force: true });
+  }
+  // 关掉之后配对页不再显示密码登录
+  await page.evaluate(() => localStorage.clear());
+  await page.goto('/');
+  await expect(page.getByLabel('配对码')).toBeVisible();
+  await expect(page.getByRole('tab', { name: '用密码登录' })).toHaveCount(0);
 });

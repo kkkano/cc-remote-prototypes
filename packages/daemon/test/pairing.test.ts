@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SessionInfo } from '@ccremote/protocol';
 import { DeviceStore, PAIR_CODE_TTL_MS, PAIR_MAX_FAILS, hashToken, normalizeCode } from '../src/auth/devices.ts';
+import { LOGIN_LOCK_MS, LOGIN_MAX_FAILS, PasswordLogin, passwordProblem, removePassword, setPassword } from '../src/auth/password.ts';
 import { silentLogger } from '../src/log.ts';
 import { FeishuChannel, WebPushChannel, feishuSign, loadVapid } from '../src/push/channels.ts';
 import { Notifier, decide, type Channel, type PushMessage } from '../src/push/notifier.ts';
@@ -245,5 +246,81 @@ describe('配对与吊销（服务端）', () => {
     await until(() => phone.closed, 3000, 'phone disconnected');
     expect(phone.closed!.code).toBe(4003);
     expect((await api('/api/devices', { token })).status).toBe(401);
+  }, 20000);
+});
+
+describe('密码登录', () => {
+  it('只存哈希；输错 5 次锁 15 分钟；换密码解锁；关掉后不能登录', async () => {
+    const file = join(tmp(), 'password.json');
+    const pl = new PasswordLogin(file);
+    expect(pl.enabled()).toBe(false);
+    expect(await pl.attempt('whatever')).toEqual({ ok: false, reason: 'off' });
+
+    await expect(setPassword(file, 'short')).rejects.toThrow('至少 12 位');
+    expect(passwordProblem(' leading-space-pw')).toBeTruthy();
+    await setPassword(file, '猫猫 correct horse');
+    expect(pl.enabled()).toBe(true);
+    const saved = readFileSync(file, 'utf8');
+    expect(saved).not.toContain('correct horse');
+    expect(JSON.parse(saved)).toMatchObject({ algo: 'scrypt', N: 32768 });
+
+    expect(await pl.attempt('猫猫 correct horse', 0)).toEqual({ ok: true });
+    for (let i = 1; i < LOGIN_MAX_FAILS; i++) expect(await pl.attempt('nope', 0)).toEqual({ ok: false, reason: 'wrong', left: LOGIN_MAX_FAILS - i });
+    expect(await pl.attempt('nope', 0)).toEqual({ ok: false, reason: 'locked', until: LOGIN_LOCK_MS });
+    // 锁定期间对的密码也不行
+    expect(await pl.attempt('猫猫 correct horse', 1000)).toMatchObject({ ok: false, reason: 'locked' });
+    expect(await pl.attempt('猫猫 correct horse', LOGIN_LOCK_MS)).toEqual({ ok: true });
+
+    // 并发猜也逐个计数
+    const burst = await Promise.all(Array.from({ length: LOGIN_MAX_FAILS + 2 }, () => pl.attempt('nope', LOGIN_LOCK_MS)));
+    expect(burst.filter((r) => !r.ok && r.reason === 'wrong')).toHaveLength(LOGIN_MAX_FAILS - 1);
+    expect(burst.filter((r) => !r.ok && r.reason === 'locked')).toHaveLength(3);
+
+    // 换了密码，锁定清零
+    await setPassword(file, 'another long password');
+    expect(await pl.attempt('another long password', LOGIN_LOCK_MS + 1)).toEqual({ ok: true });
+
+    expect(removePassword(file)).toBe(true);
+    expect(await pl.attempt('another long password')).toEqual({ ok: false, reason: 'off' });
+  }, 20000);
+
+  it('服务端：没开时 404；登录得到可吊销的设备令牌，并通知已有设备', async () => {
+    process.env.CCREMOTE_HOME = tmp();
+    const port = await freePort();
+    const file = join(tmp(), 'password.json');
+    const manager = new SessionManager({ port, profiles: [fakeProfile('fake', { config_dir: tmp() })], log: silentLogger });
+    const sent: PushMessage[] = [];
+    const notifier = new Notifier({ channels: [{ name: 'mem', send: async (m) => void sent.push(m) }], longTaskMs: 0, throttleMs: 0, log: silentLogger });
+    const ORIGIN = 'https://pc.tail1234.ts.net';
+    const server = new AppServer({ host: '127.0.0.1', port, token: TOKEN, passwordLogin: new PasswordLogin(file), notifier, manager, log: silentLogger, version: 'test', webRoot: null, publicOrigin: ORIGIN });
+    await server.listen();
+    const post = (body: unknown, origin = ORIGIN) =>
+      fetch(`http://127.0.0.1:${port}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify(body) });
+    try {
+      expect(await (await fetch(`http://127.0.0.1:${port}/api/login`)).json()).toEqual({ password: false });
+      expect((await post({ password: 'x' })).status).toBe(404);
+
+      await setPassword(file, 'a very long password');
+      expect(await (await fetch(`http://127.0.0.1:${port}/api/login`)).json()).toEqual({ password: true });
+      expect((await post({ password: 'a very long password' }, 'https://evil.example')).status).toBe(403);
+      const wrong = await post({ password: 'guess' });
+      expect(wrong.status).toBe(403);
+      expect(((await wrong.json()) as { error: string }).error).toContain('再错 4 次');
+
+      const ok = await post({ password: 'a very long password', name: '借来的手机' });
+      expect(ok.status).toBe(200);
+      const { token, device } = (await ok.json()) as { token: string; device: { id: string } };
+      expect(server.devices.verify(token)?.name).toBe('借来的手机');
+      await until(() => sent.find((m) => m.kind === 'login'), 3000, 'login push');
+      expect(sent[0]).toMatchObject({ kind: 'login', path: '/#/settings' });
+      expect(sent[0]!.body).toContain('借来的手机');
+      expect(JSON.stringify(sent)).not.toContain('a very long password');
+
+      expect(server.devices.revoke(device.id)).toBe(true);
+      expect(server.devices.verify(token)).toBeNull();
+    } finally {
+      manager.shutdown();
+      await server.close();
+    }
   }, 20000);
 });

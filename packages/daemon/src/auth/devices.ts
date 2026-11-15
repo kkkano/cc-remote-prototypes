@@ -129,11 +129,16 @@ export class DeviceStore {
       return { ok: false, reason: 'wrong' };
     }
     this.pairing = null;
+    return { ok: true, ...this.add(name, now) };
+  }
+
+  /** 登记一台新设备，返回它的令牌（只在这里出现一次） */
+  add(name: string, now = Date.now()): { token: string; device: Device } {
     const token = randomBytes(32).toString('base64url');
     const device: Device = { id: randomUUID().slice(0, 8), name: name.trim().slice(0, 40) || '手机', hash: hashToken(token), createdAt: now, lastSeenAt: now, push: null };
     this.devices.push(device);
     this.save();
-    return { ok: true, token, device };
+    return { token, device };
   }
 
   /** 令牌 → 设备；闲置太久的设备在这里删除 */

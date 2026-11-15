@@ -14,6 +14,7 @@ pnpm build && pnpm test:e2e   # 手机视口 E2E（用本机已装的 Chrome）
 node packages/daemon/dist/cli.js doctor
 node packages/daemon/dist/cli.js start      # 打印本机访问地址（含令牌）
 node packages/daemon/dist/cli.js pair       # 配对一台手机（二维码 + 配对码）
+node packages/daemon/dist/cli.js password set   # 可选：开启手机上的密码登录
 ```
 
 手机远程访问（Tailscale Serve / frp + Caddy / Cloudflare Tunnel）、配对、安装成应用和通知，见 [远程访问](docs/remote-access.md)。

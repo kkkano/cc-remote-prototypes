@@ -4,7 +4,7 @@ import type { SessionInfo, SessionState } from '@ccremote/protocol';
 import type { Logger } from '../log.ts';
 import type { SessionManager } from '../session/manager.ts';
 
-export type NotifyKind = 'confirm' | 'done' | 'limited' | 'error' | 'exited' | 'test';
+export type NotifyKind = 'confirm' | 'done' | 'limited' | 'error' | 'exited' | 'test' | 'login';
 
 export interface PushMessage {
   kind: NotifyKind;

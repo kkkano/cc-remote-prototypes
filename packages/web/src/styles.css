@@ -209,6 +209,9 @@ a { color: var(--blue); }
 .pair-hint { background: var(--base); border-left: 3px solid var(--blue); border-radius: 0 12px 12px 0; padding: 10px 14px; margin: 0 0 16px; font-size: 14px; }
 .pair-alert { background: var(--base); border-left: 3px solid var(--peach); border-radius: 0 12px 12px 0; padding: 10px 14px; margin: 0 0 16px; font-size: 14px; color: var(--peach); }
 .pair-form { display: grid; gap: 16px; }
+.pair-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; margin: 0 0 16px; background: var(--mantle); border: 1px solid var(--s0); border-radius: 14px; }
+.pair-modes button { border: 0; border-radius: 10px; padding: 9px 0; background: transparent; color: var(--sub0); font-size: 15px; }
+.pair-modes button[aria-selected='true'] { background: var(--s0); color: var(--text); font-weight: 650; }
 .pair-form label { display: grid; gap: 6px; font-size: 14px; color: var(--sub0); }
 .pair-form input { background: var(--mantle); border: 1px solid var(--s1); border-radius: 12px; padding: 12px 14px; font-size: 16px; color: var(--text); }
 .pair-form input.code { font-size: 24px; letter-spacing: .16em; text-transform: uppercase; }

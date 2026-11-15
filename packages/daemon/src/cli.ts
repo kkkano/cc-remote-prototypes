@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// ccremote 命令行：start / token / pair / devices / doctor / profiles (list|check|import)
+// ccremote 命令行：start / token / pair / devices / password / doctor / profiles (list|check|import)
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
 import { stringify } from 'yaml';
 import { webRoot } from './assets.ts';
 import { DeviceStore } from './auth/devices.ts';
+import { PASSWORD_MIN_LENGTH, PasswordLogin, passwordProblem, readPassword, removePassword, setPassword } from './auth/password.ts';
 import { checkProfiles } from './config/check.ts';
 import { importLaunchScript } from './config/importer.ts';
 import { ConfigError, loadAppConfig, loadProfiles } from './config/load.ts';
@@ -28,6 +30,7 @@ const HELP = `ccremote ${VERSION}
   ccremote token                                   显示本机访问地址（含本机令牌）
   ccremote pair                                    配对一台手机（显示二维码和配对码）
   ccremote devices [revoke <设备 id>]              列出已配对的设备 / 吊销一台
+  ccremote password set|off|status                 手机上的密码登录：设置 / 关闭 / 查看（可选，默认只能配对）
   ccremote doctor                                  检查运行环境
   ccremote profiles list                           列出启动配置
   ccremote profiles check                          校验启动配置（不显示密钥）
@@ -115,6 +118,7 @@ async function cmdStart(argv: string[]): Promise<void> {
     token,
     devices,
     notifier,
+    passwordLogin: new PasswordLogin(paths.password()),
     vapidKey,
     manager,
     log,
@@ -200,6 +204,70 @@ async function cmdDevices(argv: string[]): Promise<number> {
   const { list } = await daemonApi<{ list: { id: string; name: string; lastSeenAt: number; push: boolean; local: boolean }[] }>('GET', '/api/devices');
   for (const d of list) process.stdout.write(`${d.id}\t${d.name}\t最近使用 ${new Date(d.lastSeenAt).toLocaleString()}\t${d.push ? '推送已开' : '推送未开'}${d.local ? '\t（本机）' : ''}\n`);
   return 0;
+}
+
+/** 管道输入：多次提问共用一个 readline */
+let pipedLines: AsyncIterator<string> | null = null;
+
+/** 终端里不回显地读一行；不是终端时（管道）直接读一行 */
+function askHidden(prompt: string): Promise<string> {
+  const stdin = process.stdin;
+  process.stdout.write(prompt);
+  if (!stdin.isTTY) {
+    pipedLines ??= createInterface({ input: stdin, terminal: false, crlfDelay: Infinity })[Symbol.asyncIterator]();
+    return pipedLines.next().then((r) => {
+      process.stdout.write('\n');
+      return r.done ? '' : r.value;
+    });
+  }
+  return new Promise((resolve, reject) => {
+    let s = '';
+    stdin.setRawMode(true);
+    stdin.resume();
+    const done = (fn: () => void) => {
+      stdin.off('data', onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stdout.write('\n');
+      fn();
+    };
+    const onData = (b: Buffer) => {
+      for (const ch of b.toString('utf8')) {
+        if (ch === '\r' || ch === '\n') return done(() => resolve(s));
+        if (ch === '\u0003') return done(() => reject(new Error('已取消')));
+        if (ch === '\u007f' || ch === '\b') s = [...s].slice(0, -1).join('');
+        else if (ch >= ' ') s += ch;
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+async function cmdPassword(argv: string[]): Promise<number> {
+  const file = paths.password();
+  const sub = argv[0];
+  if (sub === 'set') {
+    process.stdout.write(`设置手机上的登录密码（至少 ${PASSWORD_MIN_LENGTH} 位）。地址公网可访问时任何人都能对着它猜，请用一个别处没用过的长密码。\n`);
+    const pw = await askHidden('新密码：');
+    const problem = passwordProblem(pw);
+    if (problem) throw new Error(problem);
+    if ((await askHidden('再输一次：')) !== pw) throw new Error('两次输入不一样，没有修改');
+    mkdirSync(appHome(), { recursive: true });
+    await setPassword(file, pw);
+    process.stdout.write('已设置，立即生效（不用重启后台程序）。手机打开配对页，选“用密码登录”。\n已经登录的设备不受影响；要让它们重新登录，用 ccremote devices revoke <id>。\n');
+    return 0;
+  }
+  if (sub === 'off') {
+    process.stdout.write(removePassword(file) ? '已关闭密码登录。已经登录的设备不受影响。\n' : '密码登录本来就没开。\n');
+    return 0;
+  }
+  if (sub === 'status' || !sub) {
+    const rec = readPassword(file);
+    process.stdout.write(rec ? `密码登录：已开启（${new Date(rec.updatedAt).toLocaleString()} 设置）\n` : '密码登录：未开启（只能用配对码）。开启：ccremote password set\n');
+    return 0;
+  }
+  process.stdout.write('用法：ccremote password set|off|status\n');
+  return 1;
 }
 
 function portFree(port: number, host: string): Promise<boolean> {
@@ -291,6 +359,9 @@ async function main(): Promise<void> {
         return await cmdPair();
       case 'devices':
         process.exitCode = await cmdDevices(rest);
+        return;
+      case 'password':
+        process.exitCode = await cmdPassword(rest);
         return;
       case 'doctor':
         process.exitCode = await cmdDoctor();

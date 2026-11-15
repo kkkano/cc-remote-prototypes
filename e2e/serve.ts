@@ -3,13 +3,14 @@ import { appendFileSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { webRoot } from '../packages/daemon/src/assets.ts';
 import { DeviceStore } from '../packages/daemon/src/auth/devices.ts';
+import { PasswordLogin } from '../packages/daemon/src/auth/password.ts';
 import { loadVapid } from '../packages/daemon/src/push/channels.ts';
 import { Notifier } from '../packages/daemon/src/push/notifier.ts';
 import { silentLogger } from '../packages/daemon/src/log.ts';
 import { AppServer } from '../packages/daemon/src/server/server.ts';
 import { SessionManager } from '../packages/daemon/src/session/manager.ts';
 import { fakeProfile } from '../packages/daemon/test/helpers.ts';
-import { E2E_HOME, E2E_INPUT_LOG, E2E_PORT, E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
+import { E2E_HOME, E2E_INPUT_LOG, E2E_PASSWORD_FILE, E2E_PORT, E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
 
 rmSync(E2E_HOME, { recursive: true, force: true });
 mkdirSync(E2E_WORK, { recursive: true });
@@ -34,7 +35,7 @@ const notifier = new Notifier({
 });
 notifier.attach(manager);
 const vapidKey = loadVapid(join(E2E_HOME, 'vapid.json')).publicKey;
-const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, devices, notifier, vapidKey, manager, log: silentLogger, version: 'e2e', webRoot: root });
+const server = new AppServer({ host: '127.0.0.1', port: E2E_PORT, token: E2E_TOKEN, devices, notifier, passwordLogin: new PasswordLogin(E2E_PASSWORD_FILE), vapidKey, manager, log: silentLogger, version: 'e2e', webRoot: root });
 await server.listen();
 console.log(`e2e server on ${E2E_PORT}, web ${root}`);
 

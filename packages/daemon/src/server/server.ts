@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type DeviceSummary, type ServerMessage } from '@ccremote/protocol';
 import { DeviceStore, LOCAL_DEVICE_ID, PAIR_ERRORS, type Device } from '../auth/devices.ts';
+import type { PasswordLogin } from '../auth/password.ts';
 import type { Notifier } from '../push/notifier.ts';
 import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
@@ -22,6 +23,8 @@ export interface ServerOptions {
   /** 设备登记；不传则只认本机令牌（测试） */
   devices?: DeviceStore;
   notifier?: Notifier;
+  /** 可选的密码登录；不传则只能配对 */
+  passwordLogin?: PasswordLogin;
   /** VAPID 公钥；没有则不提供 Web Push */
   vapidKey?: string;
   manager: SessionManager;
@@ -99,6 +102,7 @@ export function originAllowed(origin: string | undefined, publicOrigin: string |
 }
 
 const PairBody = z.object({ code: z.string().min(1).max(32), name: z.string().max(80).default('') });
+const LoginBody = z.object({ password: z.string().min(1).max(1024), name: z.string().max(80).default('') });
 const PushBody = z.object({
   endpoint: z.string().url().startsWith('https://').max(2048),
   keys: z.object({ p256dh: z.string().min(1).max(256), auth: z.string().min(1).max(256) }),
@@ -218,6 +222,8 @@ export class AppServer {
 
     if (p.startsWith('/api/') && !this.originAllowed(req)) return json(res, 403, { error: '这个网址不在允许的来源里（检查 config.yaml 的 public_origin）' });
     if (p === '/api/pair' && req.method === 'POST') return this.pair(req, res);
+    if (p === '/api/login' && req.method === 'GET') return json(res, 200, { password: !!this.o.passwordLogin?.enabled() });
+    if (p === '/api/login' && req.method === 'POST') return this.login(req, res);
     if (p === '/api/uploads') return this.upload(req, res, url);
     if (p.startsWith('/api/')) {
       const dev = this.bearer(req);
@@ -255,6 +261,28 @@ export class AppServer {
     this.o.log.info('pair.ok', { device: r.device.id, name: r.device.name });
     this.broadcast(msg('notice', { level: 'info', text: `新设备已配对：${r.device.name}` }));
     return json(res, 200, { token: r.token, device: { id: r.device.id, name: r.device.name } });
+  }
+
+  /** POST /api/login {password, name}：用主人设的密码换设备令牌。成功后通知已有设备，被人猜中也能马上发现并吊销。 */
+  private async login(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = LoginBody.safeParse(await this.readJson(req));
+    if (!body.success) return json(res, 400, { error: '请求格式不对' });
+    const pl = this.o.passwordLogin;
+    const r = pl ? await pl.attempt(body.data.password) : ({ ok: false, reason: 'off' } as const);
+    if (!r.ok) {
+      this.o.log.warn('login.failed', { reason: r.reason });
+      if (r.reason === 'off') return json(res, 404, { error: '电脑上没有开启密码登录（ccremote password set）', reason: r.reason });
+      if (r.reason === 'locked') {
+        const min = Math.max(1, Math.ceil((r.until - Date.now()) / 60_000));
+        return json(res, 429, { error: `密码输错太多次，密码登录锁定 ${min} 分钟。配对码不受影响`, reason: r.reason });
+      }
+      return json(res, 403, { error: `密码不对，再错 ${r.left} 次锁定 15 分钟`, reason: r.reason });
+    }
+    const { token, device } = this.devices.add(body.data.name);
+    this.o.log.info('login.ok', { device: device.id, name: device.name });
+    this.broadcast(msg('notice', { level: 'warn', text: `新设备用密码登录：${device.name}` }));
+    void this.o.notifier?.send({ kind: 'login', sid: '', title: '新设备用密码登录', body: `「${device.name}」刚用密码登录。不是你的话，打开设置吊销它并改密码`, path: '/#/settings' });
+    return json(res, 200, { token, device: { id: device.id, name: device.name } });
   }
 
   /** POST /api/pair/code：只有电脑本机能发起配对 */

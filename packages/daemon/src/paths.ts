@@ -15,6 +15,7 @@ export const paths = {
   lock: () => join(appHome(), 'daemon.lock'),
   devices: () => join(appHome(), 'devices.json'),
   vapid: () => join(appHome(), 'vapid.json'),
+  password: () => join(appHome(), 'password.json'),
   logs: () => join(appHome(), 'logs'),
 };
 
