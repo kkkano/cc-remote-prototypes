@@ -1,6 +1,9 @@
 // 一个 PTY 会话：ConPTY 进程 + headless xterm 屏幕镜像 + 合帧 + 序列号环形缓冲。
 // 断线重连：last_seq 还在缓冲里就补发增量，否则发屏幕快照（plan 6.4）。
 import { EventEmitter } from 'node:events';
+import { chmodSync, existsSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import pty from 'node-pty';
 import xtermHeadless from '@xterm/headless';
 import serializePkg from '@xterm/addon-serialize';
@@ -8,6 +11,26 @@ import type { SpawnTarget } from '../launch/resolve.ts';
 
 const { Terminal } = xtermHeadless;
 const { SerializeAddon } = serializePkg;
+
+let helperChecked = false;
+/**
+ * node-pty 在 macOS/Linux 上通过 spawn-helper 启动子进程；用 pnpm 等方式安装时
+ * 预编译包里的 spawn-helper 可能丢掉执行权限，导致 posix_spawnp failed。启动前补上。
+ */
+function ensureSpawnHelperExecutable(): void {
+  if (helperChecked || process.platform === 'win32') return;
+  helperChecked = true;
+  try {
+    const root = dirname(createRequire(import.meta.url).resolve('node-pty/package.json'));
+    for (const p of [join(root, 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper'), join(root, 'build', 'Release', 'spawn-helper')]) {
+      if (!existsSync(p)) continue;
+      const mode = statSync(p).mode;
+      if ((mode & 0o111) !== 0o111) chmodSync(p, mode | 0o755);
+    }
+  } catch {
+    // 没有权限修改时交给 spawn 报错
+  }
+}
 
 export interface Frame {
   seq: number;
@@ -73,6 +96,7 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
     this.term = new Terminal({ cols: this.cols, rows: this.rows, scrollback: opts.scrollback ?? 3000, allowProposedApi: true });
     this.ser = new SerializeAddon();
     this.term.loadAddon(this.ser);
+    ensureSpawnHelperExecutable();
     this.proc = pty.spawn(opts.target.file, opts.target.args, {
       name: 'xterm-256color',
       cols: this.cols,

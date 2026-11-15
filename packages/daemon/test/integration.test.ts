@@ -117,8 +117,9 @@ describe('fake-claude 端到端', () => {
     expect(JSON.stringify(c.find('hello'))).not.toContain('fake-claude.mjs');
 
     c.send('launch', { profile: 'fake', cwd: home }, 'L1');
-    const ack = await until(() => c.find('ack', (m) => m.data.id === 'L1'), 10000, 'launch ack');
-    const sid = ack.data.sid!;
+    await until(() => c.find('ack', (m) => m.data.id === 'L1') || c.find('error', (m) => m.data.id === 'L1'), 10000, 'launch ack');
+    expect(c.find('error', (m) => m.data.id === 'L1')?.data.text).toBeUndefined();
+    const sid = c.find('ack', (m) => m.data.id === 'L1')!.data.sid!;
     c.send('sub', { sid });
 
     // SessionStart → idle；屏幕上有横幅
