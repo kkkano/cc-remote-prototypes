@@ -97,6 +97,23 @@ export interface DeviceSummary {
   current: boolean;
 }
 
+/** 新会话面板：电脑上的文件夹列表（GET /api/fs） */
+export interface DirListing {
+  /** 空字符串表示盘符列表（Windows） */
+  path: string;
+  parent: string | null;
+  home: string;
+  dirs: { name: string; path: string }[];
+}
+
+/** 某个文件夹下已有的 claude 对话（GET /api/conversations） */
+export interface ConversationSummary {
+  id: string;
+  /** 最后修改时间，Unix 毫秒 */
+  updatedAt: number;
+  title: string;
+}
+
 export interface CommandCount {
   name: string;
   count: number;
@@ -104,7 +121,7 @@ export interface CommandCount {
 
 // ---------- 客户端 → 服务端 ----------
 
-export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Ctrl+C', 'Backspace'] as const;
+export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Ctrl+C', 'Ctrl+V', 'Backspace'] as const;
 export type NamedKey = (typeof NAMED_KEYS)[number];
 
 const sid = z.string().min(1).max(64);
@@ -136,6 +153,8 @@ export const ClientMessage = z.discriminatedUnion('t', [
       model: z.string().max(128).optional(),
       skipPermissions: z.boolean().optional(),
       debug: z.boolean().optional(),
+      /** 接着某个已有的 claude 对话（--resume），id 来自 /api/conversations */
+      resume: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
     }),
   }),
   z.object({ v: z.literal(1), t: z.literal('stop'), data: z.object({ sid }) }),
@@ -181,6 +200,8 @@ export const KEY_BYTES: Record<NamedKey, string> = {
   Left: '\x1b[D',
   Enter: '\r',
   'Ctrl+C': '\x03',
+  // claude 用 Ctrl+V 粘贴电脑剪贴板里的图片
+  'Ctrl+V': '\x16',
   Backspace: '\x7f',
 };
 

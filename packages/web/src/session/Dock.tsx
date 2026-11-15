@@ -1,10 +1,12 @@
-// 命令坞：压缩、effort 拖拽条、模型、/usage、/rewind、更多。
+// 命令坞：压缩、effort 拖拽条、模型、/usage、/rewind、更多，以及用户自定义的按钮（可在"按钮…"里隐藏或添加）。
 // effort 和模型先乐观显示，再以 statusLine 回报为准；超时没确认就回滚并提示。
 import { useEffect, useState } from 'react';
 import type { CommandCount, ProfileSummary, SessionInfo } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import { effortCmd, modelCmd, modelMatches, rankCommands } from '../lib/commands.ts';
 import { useOptimistic } from '../lib/optimistic.ts';
+import { buttonId, useButtonPrefs, type CustomButton, type DockId } from '../lib/buttons.ts';
+import { ButtonsEditor } from '../settings/ButtonsEditor.tsx';
 import { EffortSlider } from '../ui/EffortSlider.tsx';
 import { Sheet } from '../ui/Sheet.tsx';
 
@@ -20,7 +22,9 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
   const sid = session.sid;
   const alive = session.state !== 'exited';
   const [effortOpen, setEffortOpen] = useState(false);
-  const [sheet, setSheet] = useState<'model' | 'more' | null>(null);
+  const [sheet, setSheet] = useState<'model' | 'more' | 'buttons' | null>(null);
+  const prefs = useButtonPrefs();
+  const show = (id: DockId) => !prefs.hidden.includes(buttonId.dock(id));
 
   const slash = (value: string): boolean => {
     if (conn.send('cmd', { kind: 'slash', sid, value })) return true;
@@ -52,6 +56,11 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
     if (slash(modelCmd(m))) setModel(m.trim());
   };
 
+  const custom = (b: CustomButton) => {
+    if (b.value.startsWith('/')) return void slash(b.value);
+    if (!conn.send('cmd', { kind: 'paste', sid, value: b.value, submit: true })) conn.notify('error', '未连接，没有发出');
+  };
+
   const hotCtx = (session.ctx ?? 0) >= 80;
 
   return (
@@ -63,25 +72,50 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
         </div>
       )}
       <div className="dock" aria-label="常用命令">
-        <button type="button" className={`cmd${hotCtx ? ' hot' : ''}`} disabled={!alive} onClick={() => slash('/compact')}>
-          压缩 <span className="v">{session.ctx != null ? `${session.ctx}%` : ''}</span>
-        </button>
-        <button type="button" className="cmd" disabled={!alive} aria-expanded={effortOpen} aria-controls="effort-pop" onClick={() => setEffortOpen((o) => !o)}>
-          effort <span className={`v${effortPending ? ' wait' : ''}`}>{effort ?? ''}</span>
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('model')}>
-          模型 <span className={`v${modelPending ? ' wait' : ''}`}>{short(model)}</span>
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/usage')}>
-          /usage
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/rewind')}>
-          /rewind
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('more')}>
-          更多
+        {show('compact') && (
+          <button type="button" className={`cmd${hotCtx ? ' hot' : ''}`} disabled={!alive} onClick={() => slash('/compact')}>
+            压缩 <span className="v">{session.ctx != null ? `${session.ctx}%` : ''}</span>
+          </button>
+        )}
+        {show('effort') && (
+          <button type="button" className="cmd" disabled={!alive} aria-expanded={effortOpen} aria-controls="effort-pop" onClick={() => setEffortOpen((o) => !o)}>
+            effort <span className={`v${effortPending ? ' wait' : ''}`}>{effort ?? ''}</span>
+          </button>
+        )}
+        {show('model') && (
+          <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('model')}>
+            模型 <span className={`v${modelPending ? ' wait' : ''}`}>{short(model)}</span>
+          </button>
+        )}
+        {show('usage') && (
+          <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/usage')}>
+            /usage
+          </button>
+        )}
+        {show('rewind') && (
+          <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/rewind')}>
+            /rewind
+          </button>
+        )}
+        {show('more') && (
+          <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('more')}>
+            更多
+          </button>
+        )}
+        {prefs.custom.map((b) => (
+          <button key={b.id} type="button" className="cmd" disabled={!alive} title={b.value} onClick={() => custom(b)}>
+            {b.label}
+          </button>
+        ))}
+        <button type="button" className="cmd ghost" onClick={() => setSheet('buttons')} aria-label="设置快捷按钮">
+          按钮…
         </button>
       </div>
+      {sheet === 'buttons' && (
+        <Sheet title="快捷按钮" note="选择要显示的按钮，或添加自己的按钮" onClose={() => setSheet(null)}>
+          <ButtonsEditor />
+        </Sheet>
+      )}
       {sheet === 'model' && <ModelSheet current={model} profile={profile} onPick={pickModel} onClose={() => setSheet(null)} />}
       {sheet === 'more' && (
         <MoreSheet

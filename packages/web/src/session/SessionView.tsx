@@ -1,4 +1,5 @@
 // 会话详情（原型 B）：原样终端 + 额度条 + 命令坞 + 按键行 + 输入框；长按终端复制一屏文字。
+// 底部操作区可以收起，让终端多几行；按钮显示哪些在"按钮…"里设置。
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -8,18 +9,9 @@ import { conn, useConn } from '../lib/conn.ts';
 import { STATE_LABEL } from '../lib/labels.ts';
 import { clock, hms, useNow } from '../lib/time.ts';
 import { Sheet } from '../ui/Sheet.tsx';
+import { KEY_BUTTONS, buttonId, useButtonPrefs } from '../lib/buttons.ts';
 import { Composer } from './Composer.tsx';
 import { Dock } from './Dock.tsx';
-
-const KEYS: { key: NamedKey; label: string; cls?: string }[] = [
-  { key: 'Esc', label: 'Esc', cls: 'esc' },
-  { key: 'Shift+Tab', label: '⇧Tab' },
-  { key: 'Tab', label: 'Tab' },
-  { key: 'Up', label: '↑' },
-  { key: 'Down', label: '↓' },
-  { key: 'Enter', label: '⏎' },
-  { key: 'Ctrl+C', label: '^C' },
-];
 
 const THEME = {
   background: '#11111b',
@@ -45,7 +37,16 @@ const THEME = {
 };
 
 const FONT_KEY = 'ccremote.fontSize';
+const COLLAPSED_KEY = 'ccremote.controlsCollapsed';
 const LONG_PRESS_MS = 550;
+/**
+ * 终端尺寸稳定这么久才通知电脑端。claude 每次收到尺寸变化都会清屏、从开头的 logo 起整段重画，
+ * 软键盘弹出动画、输入框变高这类连续变化如果每次都转发，画面就会一直闪。
+ */
+const PTY_RESIZE_SETTLE_MS = 400;
+/** DEC 2026 同步输出：包在中间的内容画完才一次性显示，替换快照时不会先闪一下空屏 */
+const SYNC_BEGIN = '\x1b[?2026h';
+const SYNC_END = '\x1b[?2026l';
 
 export function SessionView({ session }: { session: SessionInfo }) {
   const host = useRef<HTMLDivElement>(null);
@@ -53,6 +54,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
   const now = useNow();
   const [copy, setCopy] = useState<string | null>(null);
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem(FONT_KEY)) || 12);
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSED_KEY) === '1');
+  const prefs = useButtonPrefs();
+  const keys = KEY_BUTTONS.filter((k) => !prefs.hidden.includes(buttonId.key(k.key)));
   const termRef = useRef<{ term: Terminal; fit: FitAddon } | null>(null);
   const sid = session.sid;
   const alive = session.state !== 'exited';
@@ -75,17 +79,24 @@ export function SessionView({ session }: { session: SessionInfo }) {
     termRef.current = { term, fit };
 
     let lastSize = '';
-    const refit = () => {
-      try {
-        fit.fit();
-      } catch {
-        return;
-      }
+    let settle: number | undefined;
+    const sendSize = () => {
       const size = `${term.cols}x${term.rows}`;
       if (size !== lastSize && term.cols >= 20 && term.rows >= 5) {
         lastSize = size;
         conn.send('term.resize', { sid, cols: term.cols, rows: term.rows });
       }
+    };
+    // 本地马上贴合容器；电脑端等尺寸稳定了再改，避免连续触发 claude 整屏重画
+    const refit = (now = false) => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      clearTimeout(settle);
+      if (now) sendSize();
+      else settle = window.setTimeout(sendSize, PTY_RESIZE_SETTLE_MS);
     };
     let t: number | undefined;
     const ro = new ResizeObserver(() => {
@@ -93,14 +104,14 @@ export function SessionView({ session }: { session: SessionInfo }) {
       t = window.setTimeout(refit, 80);
     });
     ro.observe(el);
-    refit();
+    refit(true);
 
     const input = term.onData((d) => conn.send('term.input', { sid, data: d }));
     const detach = conn.attach(sid, {
       snapshot: (data) => {
-        term.reset();
-        term.write(data, () => term.scrollToBottom());
-        refit();
+        // 清屏（RIS）和重放放在同一个同步块里，解析完才显示，不会闪一下空屏
+        term.write(`\x1bc${SYNC_BEGIN}${data}${SYNC_END}`, () => term.scrollToBottom());
+        refit(true);
       },
       data: (d) => term.write(d),
     });
@@ -109,6 +120,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
       input.dispose();
       ro.disconnect();
       clearTimeout(t);
+      clearTimeout(settle);
       term.dispose();
       termRef.current = null;
     };
@@ -151,6 +163,11 @@ export function SessionView({ session }: { session: SessionInfo }) {
   };
 
   const key = (k: NamedKey) => conn.send('cmd', { kind: 'key', sid, key: k });
+  const toggleControls = () =>
+    setCollapsed((c) => {
+      localStorage.setItem(COLLAPSED_KEY, c ? '0' : '1');
+      return !c;
+    });
 
   return (
     <div className="session">
@@ -175,6 +192,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
           >
             {session.muted ? '已静音' : '通知'}
           </button>
+          <button type="button" aria-pressed={collapsed} aria-label={collapsed ? '展开底部操作区' : '收起底部操作区，终端显示更多行'} onClick={toggleControls}>
+            {collapsed ? '展开' : '收起'}
+          </button>
           <button type="button" aria-label="缩小字号" onClick={() => setFontSize((f) => Math.max(9, f - 1))}>
             A-
           </button>
@@ -185,15 +205,25 @@ export function SessionView({ session }: { session: SessionInfo }) {
       </header>
       <LimitBar session={session} now={now} />
       <main className="term" ref={host} onPointerDownCapture={onPointerDown} onPointerMoveCapture={onPointerMove} onPointerUpCapture={cancelPress} onPointerCancelCapture={cancelPress} onContextMenu={(e) => press.current && e.preventDefault()} />
-      <Dock session={session} profile={st.profiles.find((p) => p.name === session.profile)} commands={st.commands} />
-      <div className="keys" aria-label="按键">
-        {KEYS.map((k) => (
-          <button key={k.key} type="button" className={`key ${k.cls ?? ''}`} disabled={!alive} onClick={() => key(k.key)}>
-            {k.label}
-          </button>
-        ))}
-      </div>
-      <Composer session={session} />
+      {collapsed ? (
+        <button type="button" className="controls-peek" onClick={toggleControls} aria-label="展开底部操作区">
+          ︿ 展开操作区
+        </button>
+      ) : (
+        <div className="controls">
+          <Dock session={session} profile={st.profiles.find((p) => p.name === session.profile)} commands={st.commands} />
+          {!!keys.length && (
+            <div className="keys" aria-label="按键" style={{ gridTemplateColumns: `repeat(${Math.min(keys.length, 8)}, 1fr)` }}>
+              {keys.map((k) => (
+                <button key={k.key} type="button" className={`key ${k.cls ?? ''}`} disabled={!alive} title={k.hint} onClick={() => key(k.key)}>
+                  {k.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <Composer session={session} />
+        </div>
+      )}
       {copy !== null && <CopySheet text={copy} onClose={() => setCopy(null)} />}
     </div>
   );

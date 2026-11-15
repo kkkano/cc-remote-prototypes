@@ -14,6 +14,7 @@ import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
 import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
+import { configDirOf, listConversations, listDirs } from '../ingest/browse.ts';
 
 export interface ServerOptions {
   host: string;
@@ -234,6 +235,8 @@ export class AppServer {
       if (del && req.method === 'DELETE') return this.revoke(res, dev, del[1]!);
       if (p === '/api/push/subscribe') return this.pushSubscribe(req, res, dev);
       if (p === '/api/push/test' && req.method === 'POST') return this.pushTest(res, dev);
+      if (p === '/api/fs' && req.method === 'GET') return this.browse(res, url);
+      if (p === '/api/conversations' && req.method === 'GET') return this.conversations(res, url);
     }
 
     if (p.startsWith('/api/') || p.startsWith('/internal/')) return json(res, 404, { error: 'not found' });
@@ -326,6 +329,28 @@ export class AppServer {
     if (!n || !n.channelNames.length) return json(res, 503, { error: '没有配置任何推送渠道' });
     const results = await n.send({ kind: 'test', sid: '', title: 'ccremote 测试通知', body: `来自「${dev.name}」的测试，点开回到首页`, path: '/#/' });
     return json(res, 200, { results });
+  }
+
+  /** GET /api/fs?path=… 列出电脑上的子文件夹（新会话选目录用；只列名字，不读文件内容） */
+  private browse(res: ServerResponse, url: URL): void {
+    try {
+      json(res, 200, listDirs(url.searchParams.get('path') ?? ''));
+    } catch (e) {
+      json(res, 400, { error: (e as NodeJS.ErrnoException).code === 'ENOENT' ? '文件夹不存在' : (e as Error).message });
+    }
+  }
+
+  /** GET /api/conversations?profile=…&cwd=… 这个文件夹下已有的 claude 对话，最近的在前 */
+  private async conversations(res: ServerResponse, url: URL): Promise<void> {
+    const profile = this.o.manager.profiles.find((p) => p.name === url.searchParams.get('profile'));
+    const cwd = url.searchParams.get('cwd') ?? '';
+    if (!profile || profile.agent !== 'claude' || !cwd.trim()) return json(res, 200, { list: [] });
+    try {
+      json(res, 200, { list: await listConversations(configDirOf(profile), cwd) });
+    } catch (e) {
+      this.o.log.warn('conversations.failed', { err: String(e) });
+      json(res, 200, { list: [] });
+    }
   }
 
   /** POST /api/uploads?sid=…，请求体是图片原始字节，Authorization: Bearer <令牌>。 */

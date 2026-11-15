@@ -4,6 +4,7 @@ import type { DeviceSummary } from '@ccremote/protocol';
 import { conn, useConn } from '../lib/conn.ts';
 import { disablePush, enablePush, pushSupport } from '../lib/pwa.ts';
 import { ago, useNow } from '../lib/time.ts';
+import { ButtonsEditor } from './ButtonsEditor.tsx';
 
 const CHANNEL_LABEL: Record<string, string> = { webpush: '网页推送', feishu: '飞书机器人' };
 
@@ -47,6 +48,11 @@ export function Settings() {
 
       <h2 className="sec">通知</h2>
       <PushPanel />
+
+      <h2 className="sec">会话页快捷按钮</h2>
+      <div className="panel-pad">
+        <ButtonsEditor />
+      </div>
 
       {st.device?.local && (
         <>

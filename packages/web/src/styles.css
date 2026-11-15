@@ -160,7 +160,35 @@ a { color: var(--blue); }
 .cmd[aria-expanded="true"] { border-color: var(--agent); }
 .cmd .v.wait { color: var(--ov2); }
 .cmd .v.wait::after { content: "…"; }
-.effort-pop { flex: none; padding: 10px 16px 4px; background: var(--mantle); border-top: 1px solid var(--s0); }
+/* 浮在操作区上方，打开时不挤压终端（终端改高度会让 claude 整屏重画） */
+.effort-pop { position: absolute; left: 0; right: 0; bottom: 100%; z-index: 5; padding: 10px 16px 4px; background: var(--mantle); border-top: 1px solid var(--s0); box-shadow: 0 -6px 16px rgb(0 0 0 / 0.35); }
+
+/* 底部操作区：命令坞 + 按键 + 输入框，可整体收起 */
+.controls { flex: none; position: relative; display: flex; flex-direction: column; }
+.controls-peek { flex: none; border: 0; border-top: 1px solid var(--s0); background: var(--mantle); color: var(--sub0); font-size: 13px; padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); }
+.cmd.ghost { background: none; color: var(--sub0); border-style: dashed; }
+.composer.pinned { position: relative; }
+.composer.pinned .box { position: absolute; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 4; }
+/* 没在输入时缩回一行，不挡按键行 */
+.composer.pinned textarea:not(:focus) { height: 28px !important; overflow: hidden; }
+
+/* 新会话：目录浏览、已有对话 */
+.cwd-row { display: flex; gap: 8px; }
+.cwd-row input { flex: 1; min-width: 0; }
+.convos { display: grid; gap: 2px; }
+.convos .row .t { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-weight: 500; }
+.dir-browser { display: grid; gap: 10px; }
+.dir-path { display: flex; align-items: center; gap: 8px; }
+.dir-path .mono { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-list { display: grid; gap: 2px; max-height: 45vh; overflow-y: auto; }
+.dir-actions { display: flex; gap: 8px; }
+.dir-actions .primary { flex: 1; }
+
+/* 快捷按钮设置 */
+.buttons-editor { display: grid; gap: 10px; }
+.sub-sec { margin: 8px 0 0; font-size: 13px; font-weight: 600; color: var(--ov2); }
+.custom-add { display: grid; grid-template-columns: 1fr 1.6fr auto; gap: 6px; }
+.custom-add input { min-width: 0; background: var(--crust); border: 1px solid var(--s1); border-radius: 10px; padding: 8px 10px; color: var(--text); font-size: 14px; }
 .pop-note { margin: 2px 0 4px; font-size: 12px; color: var(--ov2); }
 .effort-head .pending { margin-left: 8px; font: 12px var(--sans); color: var(--ov2); }
 
@@ -241,3 +269,4 @@ a { color: var(--blue); }
 
 /* 详情页：会话通知静音 */
 .bar-top .font button.mute.on { color: var(--peach); border-color: color-mix(in srgb, var(--peach) 50%, transparent); }
+.panel-pad { padding: 0 20px; }

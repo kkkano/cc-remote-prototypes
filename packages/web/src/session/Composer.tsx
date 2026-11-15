@@ -66,12 +66,16 @@ export function Composer({ session }: { session: SessionInfo }) {
     return () => clearTimeout(t);
   }, [text, sid]);
 
-  // 高度跟着内容走，最多约 6 行
+  // 高度跟着内容走，最多约 6 行。输入框占的位置固定在单行高度，多出来的行向上盖住按键行，
+  // 终端高度不变——否则每打一行都会让 claude 整屏重画、画面闪动。
+  const form = useRef<HTMLFormElement>(null);
+  const [baseH, setBaseH] = useState(0);
   useEffect(() => {
     const el = ta.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
+    if (el.scrollHeight < 40 && form.current) setBaseH(form.current.offsetHeight);
   }, [text]);
 
   const running = session.state === 'running';
@@ -137,7 +141,9 @@ export function Composer({ session }: { session: SessionInfo }) {
 
   return (
     <form
-      className={`composer${mode === 'btw' ? ' btw' : ''}`}
+      ref={form}
+      className={`composer${mode === 'btw' ? ' btw' : ''}${baseH ? ' pinned' : ''}`}
+      style={baseH ? { height: baseH } : undefined}
       onSubmit={(e) => {
         e.preventDefault();
         submit();
