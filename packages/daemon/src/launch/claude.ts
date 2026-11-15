@@ -13,6 +13,9 @@ export interface LaunchRequest {
   model?: string | undefined;
   effort?: string | undefined;
   skipPermissions?: boolean | undefined;
+  debug?: boolean | undefined;
+  /** claude 的会话 id；同一个 config_dir 下才能找到（风险 R11） */
+  resume?: string | undefined;
 }
 
 export interface LaunchContext {
@@ -124,7 +127,8 @@ export function buildClaudeLaunch(profile: Profile, req: LaunchRequest, ctx: Lau
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   if (req.skipPermissions ?? profile.flags.skip_permissions) args.push('--dangerously-skip-permissions');
-  if (profile.flags.debug) args.push('--debug');
+  if (req.debug ?? profile.flags.debug) args.push('--debug');
+  if (req.resume) args.push('--resume', req.resume);
 
   const envObj = env.toObject();
   let target: SpawnTarget;

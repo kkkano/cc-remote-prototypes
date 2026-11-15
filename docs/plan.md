@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | M0、M1 已完成（2026-11-15）；下一步：M2 |
+| 状态 | M0、M1、M2 已完成（2026-11-15）；下一步：M3 |
 | 依据 | 需求讨论（2026-11-14）、原型 `E:/cc-remote-prototypes/`（主人选定：C 做首页，B 做会话详情） |
 | 项目名 | 工作名 `ccremote`（配置目录 `~/.ccremote/`、命令 `ccremote start`、环境变量前缀 `CCREMOTE_`）；下文仍用 `<app>` 代指，正式定名后全局替换。不用 `ccr`：与 claude-code-router 的命令重名 |
 | 计划位置 | 仓库 `kkkano/cc-remote-prototypes` 的 `docs/plan.md`（本地 `E:/ccremote`） |
@@ -337,7 +337,7 @@
 - 验证：单元测试 21 项、集成测试 4 项（fake-claude 走真实 ConPTY）；Playwright 手机视口操作 fake 和真实 claude（haiku）各一次，主人的 fufu-statusline 经中转后照常显示，状态由 http hook 驱动。
 - 提前做了：状态机和 statusLine 解析（原属 M2），因为集成测试需要。
 - 未做 / 未验证：ESLint（暂用 tsc 严格模式代替）；`shell` 兜底和 `keychain:` 只有单元测试，没有经过 daemon 跑真实的 `ccc`；CI 还没在 GitHub 上跑过。
-- 新发现：daemon 被强制结束时，托管的 claude 进程不会随之退出（ConPTY 不负责清理）。M2 做持久化时一并处理：启动时按 `state.json` 里的 PID 清理孤儿进程，Windows 上考虑用 Job Object 绑定子进程（风险 R10）。
+- 新发现：daemon 被强制结束时，托管的 claude 进程不会随之退出（风险 R10）。M2 复测修正：M1 那次是 TaskStop 只结束了 npx 外壳，daemon 本身还活着；直接强制结束 daemon 时，Windows 上伪控制台关闭，claude 几秒内自行退出。M2 仍在启动时按命令行（`--settings …/run/<sid>/settings.json`，不按 PID，避免 PID 复用误杀）清理遗留进程，兜底 macOS/Linux 和异常情况。
 
 ### M2 数据采集、会话状态机、C 首页（3 到 4 天）
 
@@ -359,6 +359,14 @@
 - 手动：真实 claude 跑一个会触发工具调用的任务，首页卡片依次显示运行中 → 运行的命令 → 等你回复；额度数字和终端里的 fufu-statusline 一致。
 
 **完成标准**：在本机浏览器里，C 首页的所有信息都来自真实数据，和终端里显示的一致。
+
+**完成记录（2026-11-15）**
+
+- 自动化：35 个测试通过。新增 state.json 读写与恢复、孤儿进程匹配与真实结束、history 只输出命令名、额度分组不含密钥引用；集成测试断言完整状态序列 idle → running → idle → running → needs_confirm → running → idle → running → limited → exited；崩溃恢复测试覆盖“复制崩溃时的 state.json → 重启 → 标记中断 → 结束遗留进程 → --resume 恢复 → 移除”。
+- 手动（真实 claude haiku，手机视口）：卡片依次显示 运行中 → `Bash: ls -la && sleep 8` → 等你回复；上下文 2%、7d 11%（6 天后重置）、缓存倒计时与终端 fufu-statusline 一致。中转线路也提供 rate_limits；5h 窗口重置后 statusLine 不再带 five_hour，仪表随之只显示 7d。
+- 手动：强制结束后台程序后重启，卡片显示“后台程序重启时中断了”，点“恢复”用 --resume 接上原会话，claude 记得之前的命令。
+- 额度分组标识：用户写了 quota_group 就用它，否则对密钥引用或 config_dir 做哈希，不把引用路径发到手机。
+- 结束会话改用 taskkill /T（Windows）：结束整棵进程树（含 MCP、bash 子进程），并避开 node-pty kill() 打印 AttachConsole failed 的竞争。
 
 ### M3 B 详情页的完整控制（3 到 4 天）
 
@@ -566,7 +574,7 @@ M0 ─► M1 ─► M2 ─► M3 ─► M4 ─► M5 ─► M6 ─► M7
 | R7 | 国内网络下安卓 Chrome 的 Web Push 依赖 FCM，可能收不到 | 高 | 高 | 增加飞书 webhook 渠道；在主人手机上实测 | M0 S9、M4 |
 | R8 | 公司网络或 IT 政策禁止 Tailscale 或远程访问 | 中 | 高 | 改用 VPS 上的 frp；先向 IT 确认政策 | M0 S9 |
 | R9 | 远程执行入口被滥用 | 低 | 极高 | 8.1 节全部措施；文档写明威胁模型 | M4 |
-| R10 | 后台程序崩溃，托管的会话随之结束；或者反过来，claude 进程变成孤儿继续运行（M1 实测） | 中 | 中 | 登记表持久化；用 `--resume` 恢复；计划任务自动拉起 | M2、M7 |
+| R10 | 后台程序崩溃，托管的会话随之结束；或者反过来，claude 进程变成孤儿继续运行（M2：已做登记表持久化、启动时按命令行清理遗留进程、--resume 恢复） | 中 | 中 | 登记表持久化；用 `--resume` 恢复；计划任务自动拉起 | M2、M7 |
 | R11 | 备用线路续跑：`--resume` 只能在同一个 `config_dir` 下找到会话 | 确定 | 中 | v1 限定在 `config_dir` 相同的 Profile 之间切换；跨目录复制会话记录留到以后（还要解决 thinking 签名的问题） | M5 |
 | R12 | 和官方的自动继续重复发送"继续"（M0：已确认官方会自动继续，改为先等官方、宽限期后补发） | 中 | 低 | 用 UserPromptSubmit 去重 | M5 |
 | R13 | 电脑休眠，或被公司策略强制关机 | 中 | 中 | 有计时器时阻止休眠；唤醒后补跑；关机属于不可控情况，只推送通知 | M5 |

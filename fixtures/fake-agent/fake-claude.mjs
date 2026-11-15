@@ -19,7 +19,8 @@ const settingsArg = opt('--settings');
 const settings = settingsArg ? JSON.parse(settingsArg.trim().startsWith('{') ? settingsArg : readFileSync(settingsArg, 'utf8')) : {};
 let effort = opt('--effort') ?? 'xhigh';
 const model = opt('--model') ?? 'claude-fake-1';
-const sessionId = `fake-${process.pid}-${Date.now()}`;
+const resumed = opt('--resume');
+const sessionId = resumed ?? `fake-${process.pid}-${Date.now()}`;
 let ctx = 3;
 let rateLimits = null;
 
@@ -157,6 +158,6 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', onKey);
 
 out(`FAKE CLAUDE ${model} · effort ${effort}\r\n❯ `);
-await fire('SessionStart', { source: 'startup' });
+await fire('SessionStart', { source: resumed ? 'resume' : 'startup' });
 refreshStatus();
 setInterval(refreshStatus, (settings.statusLine?.refreshInterval ?? 5) * 200);

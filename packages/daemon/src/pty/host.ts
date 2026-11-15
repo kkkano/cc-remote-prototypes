@@ -1,5 +1,6 @@
 // 一个 PTY 会话：ConPTY 进程 + headless xterm 屏幕镜像 + 合帧 + 序列号环形缓冲。
 // 断线重连：last_seq 还在缓冲里就补发增量，否则发屏幕快照（plan 6.4）。
+import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -84,6 +85,7 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
   private timer: NodeJS.Timeout | null = null;
   private seqNo = 0;
   private exited = false;
+  private killing = false;
   cols: number;
   rows: number;
 
@@ -174,8 +176,22 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
     this.term.resize(cols, rows);
   }
 
+  /**
+   * 结束会话。Windows 上用 taskkill /T 结束整棵进程树（claude 拉起的 MCP、bash 等子进程一起结束），
+   * 也避开 node-pty kill() 的竞争：它一边 fork 子进程去附加控制台列进程，一边立即关闭伪控制台，
+   * 附加失败时会在 stderr 打印 "AttachConsole failed"。
+   */
   kill(): void {
-    if (this.exited) return;
+    if (this.exited || this.killing) return;
+    this.killing = true;
+    if (process.platform !== 'win32') return this.nativeKill();
+    execFile('taskkill', ['/PID', String(this.pid), '/T', '/F'], { windowsHide: true }, () => {});
+    setTimeout(() => {
+      if (!this.exited) this.nativeKill();
+    }, 3000).unref();
+  }
+
+  private nativeKill(): void {
     try {
       this.proc.kill();
     } catch {
@@ -183,8 +199,17 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
     }
   }
 
+  /** 同步结束并释放（后台程序退出时用）。 */
   dispose(): void {
-    this.kill();
+    if (!this.exited) {
+      if (process.platform === 'win32') {
+        try {
+          execFileSync('taskkill', ['/PID', String(this.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+        } catch {
+          this.nativeKill();
+        }
+      } else this.nativeKill();
+    }
     this.term.dispose();
     this.removeAllListeners();
   }

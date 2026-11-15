@@ -32,6 +32,8 @@ export interface SessionInfo {
   lastEventAt: number;
   limit: LimitInfo | null;
   exitCode: number | null;
+  /** 后台程序重启时还在运行、被强制结束的会话；只能"恢复"或"移除"，没有终端可看 */
+  interrupted?: boolean;
 }
 
 export interface QuotaWindow {
@@ -54,6 +56,20 @@ export interface ProfileSummary {
   effort: string | null;
   cwdPresets: string[];
   quotaGroup: string;
+  skipPermissions: boolean;
+}
+
+/** 首页额度仪表的一个账号：id 是不含密钥引用的稳定标识 */
+export interface QuotaGroupInfo {
+  id: string;
+  label: string;
+  profiles: string[];
+}
+
+/** 斜杠命令使用次数（只有命令名，来自各 config_dir 的 history.jsonl） */
+export interface CommandCount {
+  name: string;
+  count: number;
 }
 
 // ---------- 客户端 → 服务端 ----------
@@ -89,16 +105,22 @@ export const ClientMessage = z.discriminatedUnion('t', [
       effort: z.string().max(32).optional(),
       model: z.string().max(128).optional(),
       skipPermissions: z.boolean().optional(),
+      debug: z.boolean().optional(),
     }),
   }),
   z.object({ v: z.literal(1), t: z.literal('stop'), data: z.object({ sid }) }),
+  /** 用 --resume 重新打开一个已退出的会话，ack 里返回新会话的 sid */
+  z.object({ v: z.literal(1), t: z.literal('resume'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
+  /** 从列表里移除已退出的会话 */
+  z.object({ v: z.literal(1), t: z.literal('dismiss'), data: z.object({ sid }) }),
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
 // ---------- 服务端 → 客户端 ----------
 
 export type ServerMessage =
-  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[] } }
+  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[] } }
+  | { v: 1; t: 'commands'; data: { list: CommandCount[] } }
   | { v: 1; t: 'sessions'; data: { list: SessionInfo[] } }
   | { v: 1; t: 'session'; data: { sid: string; patch: Partial<SessionInfo> } }
   | { v: 1; t: 'session.removed'; data: { sid: string } }

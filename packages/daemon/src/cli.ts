@@ -84,7 +84,8 @@ async function cmdStart(argv: string[]): Promise<void> {
   const log = createLogger({ level: cfg.log_level });
   const release = acquireLock();
   const token = ensureToken();
-  const manager = new SessionManager({ port, profiles: loadProfiles(), log });
+  const manager = new SessionManager({ port, profiles: loadProfiles(), log, stateFile: paths.state() });
+  const orphans = manager.restore();
   const server = new AppServer({
     host,
     port,
@@ -101,14 +102,30 @@ async function cmdStart(argv: string[]): Promise<void> {
     process.stderr.write(`\n警告：正在监听 ${host}，局域网内的其他设备可以访问。建议只监听 127.0.0.1，外网入口交给 HTTPS 反向代理。\n`);
   }
   process.stdout.write(`\nccremote ${VERSION} 已启动\n本机打开：${localUrl(port, token)}\n\n`);
+  void manager.cleanupOrphans(orphans);
+  void manager.refreshCommands();
+  setInterval(() => void manager.refreshCommands(), 30 * 60 * 1000).unref();
+
+  let stopping = false;
   const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    log.info('daemon.stop');
     manager.shutdown();
     await server.close();
     release();
     process.exit(0);
   };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  if (process.platform === 'win32') signals.push('SIGBREAK');
+  for (const sig of signals) process.on(sig, () => void stop());
+  // 未捕获的异常也先结束托管的会话，避免留下孤儿进程
+  process.on('uncaughtException', (e) => {
+    log.error('daemon.crash', { err: String(e?.stack ?? e) });
+    manager.shutdown();
+    release();
+    process.exit(1);
+  });
 }
 
 function cmdToken(): void {

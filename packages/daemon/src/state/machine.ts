@@ -146,7 +146,10 @@ export function applyStatusLine(cur: SessionInfo, s: StatusLineInput, now: numbe
 
   let quota: QuotaSnapshot | null = null;
   const rl = s.rate_limits;
-  if (rl && (rl.five_hour || rl.seven_day)) {
+  if (!rl?.five_hour && !rl?.seven_day) {
+    // 已经有过 API 回复（上下文占用 > 0）却没有 rate_limits：这条线路不提供额度数据（中转常见）
+    if (typeof ctx === 'number' && ctx > 0) quota = { group: cur.quotaGroup, fiveHour: null, sevenDay: null, updatedAt: now };
+  } else if (rl) {
     const win = (w?: { used_percentage?: number; resets_at?: number | null }) =>
       w && typeof w.used_percentage === 'number' ? { usedPercentage: w.used_percentage, resetsAt: w.resets_at ?? null } : null;
     quota = { group: cur.quotaGroup, fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day), updatedAt: now };

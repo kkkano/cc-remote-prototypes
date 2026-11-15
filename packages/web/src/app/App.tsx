@@ -26,6 +26,10 @@ export function App() {
   const hash = useHashRoute();
   const m = /^#\/s\/([A-Za-z0-9_-]+)/.exec(hash);
   const session = m ? st.sessions.find((s) => s.sid === m[1]) : undefined;
+  // 后台程序重启时中断的会话没有终端可看，只能在首页恢复或移除
+  useEffect(() => {
+    if (session?.interrupted) location.hash = '#/';
+  }, [session?.interrupted]);
   const banner = STATUS_TEXT[st.status];
 
   return (

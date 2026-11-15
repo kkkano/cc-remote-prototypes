@@ -242,9 +242,10 @@ export class AppServer {
       }
       c.authed = true;
       clearTimeout(authTimer);
-      this.send(c, msg('hello', { serverVersion: this.o.version, profiles: mgr.profiles.map(summarizeProfile) }));
+      this.send(c, msg('hello', { serverVersion: this.o.version, profiles: mgr.profiles.map(summarizeProfile), quotaGroups: mgr.quotaGroups() }));
       this.send(c, msg('sessions', { list: mgr.list() }));
       for (const q of mgr.quotaList()) this.send(c, msg('quota', q));
+      if (mgr.commands.length) this.send(c, msg('commands', { list: mgr.commands }));
       return;
     }
     if (!c.authed) {
@@ -289,6 +290,14 @@ export class AppServer {
       case 'stop':
         mgr.stop(m.data.sid);
         return;
+      case 'resume': {
+        const info = await mgr.resume(m.data.sid);
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: info.sid }));
+        return;
+      }
+      case 'dismiss':
+        mgr.dismiss(m.data.sid);
+        return;
     }
   }
 
@@ -309,10 +318,11 @@ export class AppServer {
 
   private wireManager(): void {
     const mgr = this.o.manager;
-    mgr.on('added', (info) => this.broadcast(msg('sessions', { list: mgr.list() })));
+    mgr.on('added', () => this.broadcast(msg('sessions', { list: mgr.list() })));
     mgr.on('removed', (sid) => this.broadcast(msg('session.removed', { sid })));
     mgr.on('session', (e) => this.broadcast(msg('session', e)));
     mgr.on('quota', (q) => this.broadcast(msg('quota', q)));
+    mgr.on('commands', (list) => this.broadcast(msg('commands', { list })));
     mgr.on('notice', (n) => this.broadcast(msg('notice', n)));
     mgr.on('frame', (sid, f) => {
       for (const c of this.clients) {

@@ -1,6 +1,6 @@
 // WebSocket 连接：认证、断线重连（带 lastSeq 补发）、会话与额度状态。
 import { useSyncExternalStore } from 'react';
-import type { ProfileSummary, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { CommandCount, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -10,6 +10,8 @@ export interface ConnState {
   status: ConnStatus;
   serverVersion: string | null;
   profiles: ProfileSummary[];
+  quotaGroups: QuotaGroupInfo[];
+  commands: CommandCount[];
   sessions: SessionInfo[];
   quotas: Record<string, QuotaSnapshot>;
   notices: { id: number; level: string; text: string }[];
@@ -37,7 +39,7 @@ class Conn {
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
   private retry = 0;
   private reqId = 0;
-  state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], sessions: [], quotas: {}, notices: [] };
+  state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [] };
 
   constructor(private token: string | null) {}
 
@@ -82,12 +84,14 @@ class Conn {
     switch (m.t) {
       case 'hello':
         this.retry = 0;
-        this.set({ status: 'open', serverVersion: m.data.serverVersion, profiles: m.data.profiles });
+        this.set({ status: 'open', serverVersion: m.data.serverVersion, profiles: m.data.profiles, quotaGroups: m.data.quotaGroups });
         // 重连后恢复终端订阅，只补增量
         for (const sid of this.sinks.keys()) this.sendSub(sid);
         return;
       case 'sessions':
         return this.set({ sessions: m.data.list });
+      case 'commands':
+        return this.set({ commands: m.data.list });
       case 'session':
         return this.set({ sessions: this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s)) });
       case 'session.removed':

@@ -1,16 +1,19 @@
-// 会话登记表：启动、输入、状态更新、退出。持久化放在 M2。
+// 会话登记表：启动、输入、状态更新、退出、持久化与恢复。见 docs/plan.md 6.2、6.3 节。
 import { spawn } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { ProfileSummary, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
+import type { CommandCount, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
+import { countCommands, historyFiles } from '../ingest/history.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
 import { dirExists } from '../launch/resolve.ts';
-import { paths, expandHome } from '../paths.ts';
+import { appHome, paths, expandHome } from '../paths.ts';
 import { PtyHost, type Frame } from '../pty/host.ts';
 import { applyHook, applyStatusLine, type HookPayload, type StatusLineInput } from '../state/machine.ts';
+import { cleanupOrphans } from '../state/orphans.ts';
+import { StateWriter, loadState, restoreSessions, type PersistedState } from '../state/store.ts';
 import type { Logger } from '../log.ts';
 
 import { relayPath } from '../assets.ts';
@@ -19,6 +22,7 @@ interface Entry {
   info: SessionInfo;
   secret: string;
   pty: PtyHost | null;
+  pid: number | null;
   runDir: string;
 }
 
@@ -27,6 +31,7 @@ export interface ManagerEvents {
   added: [SessionInfo];
   removed: [string];
   quota: [QuotaSnapshot];
+  commands: [CommandCount[]];
   frame: [string, Frame];
   notice: [{ level: 'info' | 'warn' | 'error'; text: string }];
 }
@@ -37,19 +42,44 @@ export interface ManagerOptions {
   log: Logger;
   baseEnv?: NodeJS.ProcessEnv;
   relayPath?: string;
+  /** state.json 路径；不传则不持久化（测试） */
+  stateFile?: string;
   /** 测试注入：替换 Profile → 启动计划的构建 */
   buildPlan?: typeof buildClaudeLaunch;
 }
 
+/**
+ * 额度分组的标识。用户显式写了 quota_group 就用它；否则由密钥引用或 config_dir 推导，
+ * 推导结果做哈希，避免把密钥引用路径发到手机上。
+ */
 export function quotaGroupOf(p: Profile): string {
   if (p.quota_group) return p.quota_group;
-  if (p.auto_auth) return `${p.agent}:${p.auto_auth.secret}`;
-  if (p.config_dir) return `${p.agent}:${expandHome(p.config_dir)}`;
-  return `${p.agent}:${p.name}`;
+  const basis = p.auto_auth ? `secret:${p.auto_auth.secret}` : p.config_dir ? `dir:${expandHome(p.config_dir)}` : `profile:${p.name}`;
+  return `${p.agent}-${createHash('sha256').update(basis).digest('hex').slice(0, 10)}`;
+}
+
+/** 首页额度仪表：每个分组一块，名字取用户写的 quota_group，否则列出共用这个账号的 Profile。 */
+export function quotaGroupsOf(profiles: Profile[]): QuotaGroupInfo[] {
+  const map = new Map<string, QuotaGroupInfo>();
+  for (const p of profiles) {
+    const id = quotaGroupOf(p);
+    const g = map.get(id) ?? { id, label: p.quota_group ?? '', profiles: [] };
+    g.profiles.push(p.name);
+    map.set(id, g);
+  }
+  return [...map.values()].map((g) => ({ ...g, label: g.label || g.profiles.join('、') }));
 }
 
 export function summarizeProfile(p: Profile): ProfileSummary {
-  return { name: p.name, agent: p.agent, model: p.model ?? p.model_all ?? null, effort: p.effort ?? null, cwdPresets: p.cwd_presets.map(expandHome), quotaGroup: quotaGroupOf(p) };
+  return {
+    name: p.name,
+    agent: p.agent,
+    model: p.model ?? p.model_all ?? null,
+    effort: p.effort ?? null,
+    cwdPresets: p.cwd_presets.map(expandHome),
+    quotaGroup: quotaGroupOf(p),
+    skipPermissions: p.flags.skip_permissions ?? false,
+  };
 }
 
 function runBefore(run: string, env: Record<string, string>, cwd: string, timeoutMs: number): Promise<void> {
@@ -73,14 +103,21 @@ function runBefore(run: string, env: Record<string, string>, cwd: string, timeou
   });
 }
 
+const hasData = (q: QuotaSnapshot | undefined) => !!(q && (q.fiveHour || q.sevenDay));
+
 export class SessionManager extends EventEmitter<ManagerEvents> {
   private readonly entries = new Map<string, Entry>();
   private readonly quotas = new Map<string, QuotaSnapshot>();
+  private readonly writer: StateWriter | null;
+  commands: CommandCount[] = [];
   profiles: Profile[];
 
   constructor(private readonly opts: ManagerOptions) {
     super();
     this.profiles = opts.profiles;
+    this.writer = opts.stateFile
+      ? new StateWriter(opts.stateFile, () => this.persisted(), 500, (e) => opts.log.error('state.save_failed', { err: String(e) }))
+      : null;
   }
 
   list(): SessionInfo[] {
@@ -95,17 +132,81 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return [...this.quotas.values()];
   }
 
+  quotaGroups(): QuotaGroupInfo[] {
+    return quotaGroupsOf(this.profiles);
+  }
+
   pty(sid: string): PtyHost | null {
     return this.entries.get(sid)?.pty ?? null;
   }
 
   checkSecret(sid: string, given: string | undefined): boolean {
     const e = this.entries.get(sid);
-    if (!e || !given) return false;
+    if (!e?.secret || !given) return false;
     const a = Buffer.from(e.secret);
     const b = Buffer.from(given);
     return a.length === b.length && timingSafeEqual(a, b);
   }
+
+  // ---------------- 持久化 ----------------
+
+  private persisted(): PersistedState {
+    return {
+      version: 1,
+      sessions: [...this.entries.values()].map((e) => ({ info: e.info, pid: e.pid, runDir: e.runDir })),
+      quotas: this.quotaList(),
+    };
+  }
+
+  private save(): void {
+    this.writer?.schedule();
+  }
+
+  /**
+   * 读取上次的 state.json。上次还在运行的会话标记为 interrupted，返回它们的 sid，
+   * 调用方随后用 cleanupOrphans 结束遗留进程。
+   */
+  restore(now = Date.now()): string[] {
+    if (!this.opts.stateFile) return [];
+    const state = loadState(this.opts.stateFile);
+    for (const q of state.quotas) this.quotas.set(q.group, q);
+    const { sessions, orphans } = restoreSessions(state.sessions, now);
+    for (const s of sessions) this.entries.set(s.info.sid, { info: s.info, secret: '', pty: null, pid: null, runDir: s.runDir });
+    // 不再登记的会话目录（被裁掉的旧会话、崩溃前没来得及登记的）
+    const runRoot = join(appHome(), 'run');
+    if (existsSync(runRoot)) {
+      for (const d of readdirSync(runRoot)) if (!this.entries.has(d)) rmSync(join(runRoot, d), { recursive: true, force: true });
+    }
+    this.save();
+    return orphans.map((o) => o.info.sid);
+  }
+
+  /** 结束上次遗留的进程，完成后提示。 */
+  async cleanupOrphans(sids: string[], clean: typeof cleanupOrphans = cleanupOrphans): Promise<number> {
+    if (!sids.length) return 0;
+    try {
+      const n = await clean(sids);
+      this.opts.log.info('orphans.cleaned', { sessions: sids.length, processes: n });
+      if (n) this.emit('notice', { level: 'warn', text: `后台程序上次没有正常退出，已结束 ${n} 个遗留进程；对应会话可以从首页恢复` });
+      return n;
+    } catch (e) {
+      this.opts.log.warn('orphans.failed', { err: String(e) });
+      return 0;
+    }
+  }
+
+  async refreshCommands(files = historyFiles(this.profiles, this.opts.baseEnv ?? process.env)): Promise<void> {
+    try {
+      const list = await countCommands(files);
+      if (JSON.stringify(list) === JSON.stringify(this.commands)) return;
+      this.commands = list;
+      this.emit('commands', list);
+    } catch (e) {
+      this.opts.log.warn('history.failed', { err: String(e) });
+    }
+  }
+
+  // ---------------- 启动、恢复 ----------------
 
   async launch(profileName: string, req: LaunchRequest & { cols?: number; rows?: number }): Promise<SessionInfo> {
     const profile = this.profiles.find((p) => p.name === profileName);
@@ -134,7 +235,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     // 文件里只有 hook 地址和 statusLine 命令，没有密钥（密钥走环境变量插值）
     writeFileSync(settingsPath, JSON.stringify(plan.settings, null, 2));
 
-    if (plan.before) await runBefore(plan.before.run, plan.env, plan.cwd, plan.before.timeoutMs);
+    try {
+      if (plan.before) await runBefore(plan.before.run, plan.env, plan.cwd, plan.before.timeoutMs);
+    } catch (e) {
+      rmSync(runDir, { recursive: true, force: true });
+      throw e;
+    }
 
     const now = Date.now();
     const info: SessionInfo = {
@@ -145,7 +251,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       cwd,
       state: 'starting',
       activity: null,
-      agentSessionId: null,
+      agentSessionId: req.resume ?? null,
       model: req.model ?? profile.model ?? null,
       effort: req.effort ?? profile.effort ?? null,
       ctx: null,
@@ -157,16 +263,33 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       exitCode: null,
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
-    const entry: Entry = { info, secret, pty: host, runDir };
+    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir };
     this.entries.set(sid, entry);
     host.on('frame', (f) => this.emit('frame', sid, f));
     host.on('exit', (e) => {
       this.opts.log.info('session.exit', { sid, exitCode: e.exitCode });
       this.patch(sid, { state: 'exited', exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
     });
-    this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display });
+    this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display, resume: !!req.resume });
     this.emit('added', info);
+    this.save();
     return info;
+  }
+
+  /** 用 --resume 重新打开已退出的会话；成功后旧卡片被新会话替换。 */
+  async resume(sid: string): Promise<SessionInfo> {
+    const old = this.entries.get(sid)?.info;
+    if (!old) throw new Error(`会话 ${sid} 不存在`);
+    if (old.state !== 'exited') throw new Error('会话还在运行，不需要恢复');
+    if (!old.agentSessionId) throw new Error('这个会话还没有产生会话记录，没法恢复；请新开一个');
+    const next = await this.launch(old.profile, {
+      cwd: old.cwd,
+      resume: old.agentSessionId,
+      ...(old.model ? { model: old.model } : {}),
+      ...(old.effort ? { effort: old.effort } : {}),
+    });
+    this.remove(sid);
+    return next;
   }
 
   private patch(sid: string, patch: Partial<SessionInfo>): void {
@@ -174,6 +297,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (!e || !Object.keys(patch).length) return;
     Object.assign(e.info, patch);
     this.emit('session', { sid, patch });
+    this.save();
   }
 
   onHook(sid: string, payload: HookPayload): void {
@@ -190,10 +314,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (!e) return;
     const { patch, quota } = applyStatusLine(e.info, s, Date.now());
     this.patch(sid, patch);
-    if (quota) {
-      this.quotas.set(quota.group, quota);
-      this.emit('quota', quota);
-    }
+    if (!quota) return;
+    const prev = this.quotas.get(quota.group);
+    // "线路不提供额度"只在还没有真实数据时记录一次，不覆盖真实数据，也不每 5 秒重复推送
+    if (!hasData(quota) && prev) return;
+    this.quotas.set(quota.group, quota);
+    this.emit('quota', quota);
+    this.save();
   }
 
   write(sid: string, data: string): boolean {
@@ -207,7 +334,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.pty(sid)?.kill();
   }
 
-  /** 从列表里移除已退出的会话。 */
+  /** 从列表里移除会话（运行中的先结束）。 */
   remove(sid: string): void {
     const e = this.entries.get(sid);
     if (!e) return;
@@ -215,12 +342,29 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.entries.delete(sid);
     rmSync(e.runDir, { recursive: true, force: true });
     this.emit('removed', sid);
+    this.save();
   }
 
+  /** 只允许移除已退出的会话，避免手滑结束正在跑的任务。 */
+  dismiss(sid: string): void {
+    const e = this.entries.get(sid);
+    if (!e) return;
+    if (e.info.state !== 'exited') throw new Error('会话还在运行，先结束它再移除');
+    this.remove(sid);
+  }
+
+  /**
+   * 后台程序退出：结束所有会话，但保留登记（标记为 interrupted，下次启动可以恢复）。
+   * 同步写盘，保证进程退出前 state.json 已经落地。
+   */
   shutdown(): void {
-    for (const sid of [...this.entries.keys()]) {
-      this.entries.get(sid)?.pty?.kill();
-      this.remove(sid);
+    const now = Date.now();
+    for (const e of this.entries.values()) {
+      if (e.pty) e.pty.removeAllListeners('exit');
+      if (e.info.state !== 'exited') Object.assign(e.info, { state: 'exited', activity: null, interrupted: true, lastEventAt: now });
+      e.pty?.dispose();
+      e.pty = null;
     }
+    this.writer?.flush();
   }
 }
