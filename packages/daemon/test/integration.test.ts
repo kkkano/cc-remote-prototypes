@@ -182,6 +182,8 @@ describe('fake-claude 端到端', () => {
     c.send('cmd', { kind: 'slash', sid, value: '/exit' });
     await until(() => c.sessions.get(sid)?.state === 'exited', 10000, 'exited');
 
+    // 等 PTY 退出事件也到达（它在 SessionEnd 之后），确认不会重复推送 exited
+    await until(() => c.sessions.get(sid)?.exitCode !== null, 10000, 'pty exit');
     // WebSocket 收到的状态序列（plan M2 验证项）
     const seqStates = c.msgs.filter((m): m is Extract<ServerMessage, { t: 'session' }> => m.t === 'session' && m.data.sid === sid && !!m.data.patch.state).map((m) => m.data.patch.state);
     expect(seqStates).toEqual(['idle', 'running', 'idle', 'running', 'needs_confirm', 'running', 'idle', 'running', 'limited', 'exited']);

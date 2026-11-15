@@ -268,7 +268,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     host.on('frame', (f) => this.emit('frame', sid, f));
     host.on('exit', (e) => {
       this.opts.log.info('session.exit', { sid, exitCode: e.exitCode });
-      this.patch(sid, { state: 'exited', exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
+      // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
+      const already = this.entries.get(sid)?.info.state === 'exited';
+      this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
     });
     this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display, resume: !!req.resume });
     this.emit('added', info);
