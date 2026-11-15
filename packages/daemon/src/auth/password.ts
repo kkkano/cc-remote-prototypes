@@ -1,12 +1,12 @@
 // 可选的密码登录：主人在电脑上用 ccremote password set 设密码，手机输对后得到一个普通的设备令牌（和配对一样能单独吊销）。
-// 只存 scrypt 哈希。地址公开时任何人都能猜，所以：至少 12 位；连续输错 5 次锁 15 分钟（全局计数：
+// 只存 scrypt 哈希。地址公开时任何人都能猜，所以：至少 8 位；连续输错 5 次锁 15 分钟（全局计数：
 // 经过 Funnel、frp 时所有请求都来自 127.0.0.1，没法按 IP 计）；每次登录成功都推送给已有设备。
 // 每次登录都重新读文件，所以 password set / off 不用重启后台程序。
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { writeFileAtomic } from '../state/store.ts';
 
-export const PASSWORD_MIN_LENGTH = 12;
+export const PASSWORD_MIN_LENGTH = 8;
 export const LOGIN_MAX_FAILS = 5;
 export const LOGIN_LOCK_MS = 15 * 60_000;
 

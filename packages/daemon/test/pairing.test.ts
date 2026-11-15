@@ -256,7 +256,7 @@ describe('密码登录', () => {
     expect(pl.enabled()).toBe(false);
     expect(await pl.attempt('whatever')).toEqual({ ok: false, reason: 'off' });
 
-    await expect(setPassword(file, 'short')).rejects.toThrow('至少 12 位');
+    await expect(setPassword(file, 'short')).rejects.toThrow('至少 8 位');
     expect(passwordProblem(' leading-space-pw')).toBeTruthy();
     await setPassword(file, '猫猫 correct horse');
     expect(pl.enabled()).toBe(true);

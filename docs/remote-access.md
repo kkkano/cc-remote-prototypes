@@ -130,7 +130,7 @@ ccremote devices revoke <id>     # 吊销，它的连接会立即断开
 经常换手机、换浏览器，或者人不在电脑旁也要登录新设备时，可以再开一个密码登录。默认关闭，只能配对。
 
 ```sh
-ccremote password set      # 输两次密码（不回显），至少 12 位，立即生效，不用重启
+ccremote password set      # 输两次密码（不回显），至少 8 位，立即生效，不用重启
 ccremote password status
 ccremote password off      # 关闭；已经登录的设备不受影响
 ```
