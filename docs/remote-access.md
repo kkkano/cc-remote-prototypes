@@ -9,7 +9,8 @@ ccremote 的后台程序只监听 `127.0.0.1`。手机要从公司网络之外�
 | 方案 | 手机需要 | 谁能连到入口 | 适合 |
 |---|---|---|---|
 | A. Tailscale Serve（推荐） | 装 Tailscale 并保持连接 | 只有你自己 tailnet 里的设备 | 大多数人。不用服务器，不暴露到公网 |
-| B. VPS 上的 frp + Caddy | 什么都不用装 | 公网上任何人都能访问网页（但要配对才能用） | 手机上已经在用别的 VPN 或代理（iOS 同时只能开一个 VPN） |
+| A2. Tailscale Funnel | 什么都不用装 | 公网上任何人都能打开页面（但要配对才能用） | 手机上常驻别的 VPN 或代理（iOS 同时只能开一个 VPN），又不想维护服务器 |
+| B. VPS 上的 frp + Caddy | 什么都不用装 | 同 A2 | 已经有 VPS 和域名，想用自己的地址 |
 | C. Cloudflare Tunnel | 什么都不用装 | 同 B，可以加 Cloudflare Access 登录 | 有 Cloudflare 托管的域名；国内访问可能慢 |
 
 不管用哪种方案，最后都要在 `~/.ccremote/config.yaml` 里写上手机访问的地址，然后重启后台程序：
@@ -33,9 +34,23 @@ public_origin: https://你的地址
 
 4. 把输出的 `https://…ts.net` 写进 `public_origin`，重启 `ccremote start`。
 
-关闭入口：`tailscale serve reset`。不要用 `tailscale funnel`，它会把入口暴露到公网。
+关闭入口：`tailscale serve reset`。
 
 手机上的 Tailscale 断开时打不开页面，但**通知照样能收到**：通知走 Apple 或 Google 的推送服务，不经过 Tailscale。
+
+## A2. Tailscale Funnel（手机不装 Tailscale）
+
+iPhone 同一时间只能开一个 VPN。手机上常驻代理 App 时，Tailscale 会把它顶掉。这时把 Serve 换成 Funnel，同一个地址变成公网可访问，手机直接用浏览器打开：
+
+```sh
+tailscale serve reset
+tailscale funnel --bg 18765
+tailscale funnel status          # https://<电脑名>.<tailnet>.ts.net (Funnel on)
+```
+
+`public_origin` 不用改。第一次使用时 Tailscale 可能要求在后台允许这台电脑使用 Funnel，照着提示的链接点一下。关闭：`tailscale funnel --https=443 off`。
+
+公网上任何人都能打开配对页，但做不了任何事：配对只能在电脑上发起，配对码输错 5 次作废，设备令牌是 256 位随机数，其他网址发起的连接一律拒绝。流量经过 Tailscale 的中转服务器，延迟比直连略高。
 
 ## B. VPS 上的 frp + Caddy
 
