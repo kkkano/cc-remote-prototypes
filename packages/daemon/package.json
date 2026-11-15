@@ -1,0 +1,32 @@
+{
+  "name": "ccremote",
+  "version": "0.1.0",
+  "description": "用手机遥控电脑上的 Claude Code 和 Codex",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "ccremote": "dist/cli.js" },
+  "files": ["dist", "relay", "web"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "tsx watch src/cli.ts start",
+    "start": "tsx src/cli.ts start",
+    "build": "tsup",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ccremote/protocol": "workspace:*",
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "1.1.0",
+    "ws": "^8.18.0",
+    "yaml": "^2.8.0",
+    "zod": "^4.1.0"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "^1.1.0"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.0",
+    "tsup": "^8.5.0"
+  }
+}

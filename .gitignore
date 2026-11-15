@@ -9,3 +9,4 @@ spikes/out/
 spikes/work/spike.txt
 test-results/
 playwright-report/
+.dev-home/

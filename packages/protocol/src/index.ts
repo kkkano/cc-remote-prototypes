@@ -1,0 +1,138 @@
+// 手机端与后台程序之间的 WebSocket 协议（v1）。见 docs/plan.md 6.4 节。
+import { z } from 'zod';
+
+export const PROTOCOL_VERSION = 1;
+
+export type AgentKind = 'claude' | 'codex';
+
+export type SessionState = 'starting' | 'idle' | 'running' | 'needs_confirm' | 'limited' | 'error' | 'exited';
+
+export interface LimitInfo {
+  type: 'five_hour' | 'seven_day' | 'unknown';
+  resetsAt: number | null; // Unix 秒
+  strategy: 'wait' | 'fallback' | 'notify';
+  retries: number;
+}
+
+export interface SessionInfo {
+  sid: string;
+  agent: AgentKind;
+  profile: string;
+  title: string;
+  cwd: string;
+  state: SessionState;
+  activity: string | null;
+  agentSessionId: string | null;
+  model: string | null;
+  effort: string | null;
+  ctx: number | null; // 上下文占用百分比
+  cacheExpiresAt: number | null; // Unix 秒
+  quotaGroup: string;
+  startedAt: number; // Unix 毫秒
+  lastEventAt: number;
+  limit: LimitInfo | null;
+  exitCode: number | null;
+}
+
+export interface QuotaWindow {
+  usedPercentage: number;
+  resetsAt: number | null;
+}
+
+export interface QuotaSnapshot {
+  group: string;
+  fiveHour: QuotaWindow | null;
+  sevenDay: QuotaWindow | null;
+  updatedAt: number; // Unix 毫秒
+}
+
+/** 下发给手机的 Profile 摘要：不含任何 env 值、密钥引用或命令行。 */
+export interface ProfileSummary {
+  name: string;
+  agent: AgentKind;
+  model: string | null;
+  effort: string | null;
+  cwdPresets: string[];
+  quotaGroup: string;
+}
+
+// ---------- 客户端 → 服务端 ----------
+
+export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Ctrl+C', 'Backspace'] as const;
+export type NamedKey = (typeof NAMED_KEYS)[number];
+
+const sid = z.string().min(1).max(64);
+
+export const ClientMessage = z.discriminatedUnion('t', [
+  z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512) }) }),
+  z.object({ v: z.literal(1), t: z.literal('sub'), data: z.object({ sid, lastSeq: z.number().int().nonnegative().optional() }) }),
+  z.object({ v: z.literal(1), t: z.literal('unsub'), data: z.object({ sid }) }),
+  z.object({ v: z.literal(1), t: z.literal('term.input'), data: z.object({ sid, data: z.string().max(65536) }) }),
+  z.object({ v: z.literal(1), t: z.literal('term.resize'), data: z.object({ sid, cols: z.number().int().min(20).max(500), rows: z.number().int().min(5).max(300) }) }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('cmd'),
+    id: z.string().max(64).optional(),
+    data: z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('key'), sid, key: z.enum(NAMED_KEYS) }),
+      z.object({ kind: z.literal('slash'), sid, value: z.string().regex(/^\/[^\r\n]{1,2000}$/) }),
+      z.object({ kind: z.literal('paste'), sid, value: z.string().min(1).max(200000), submit: z.boolean().default(true) }),
+    ]),
+  }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('launch'),
+    id: z.string().max(64).optional(),
+    data: z.object({
+      profile: z.string().min(1).max(128),
+      cwd: z.string().min(1).max(1024),
+      effort: z.string().max(32).optional(),
+      model: z.string().max(128).optional(),
+      skipPermissions: z.boolean().optional(),
+    }),
+  }),
+  z.object({ v: z.literal(1), t: z.literal('stop'), data: z.object({ sid }) }),
+]);
+export type ClientMessage = z.infer<typeof ClientMessage>;
+
+// ---------- 服务端 → 客户端 ----------
+
+export type ServerMessage =
+  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[] } }
+  | { v: 1; t: 'sessions'; data: { list: SessionInfo[] } }
+  | { v: 1; t: 'session'; data: { sid: string; patch: Partial<SessionInfo> } }
+  | { v: 1; t: 'session.removed'; data: { sid: string } }
+  | { v: 1; t: 'quota'; data: QuotaSnapshot }
+  | { v: 1; t: 'term.snapshot'; data: { sid: string; seq: number; data: string; cols: number; rows: number } }
+  | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
+  | { v: 1; t: 'notice'; data: { level: 'info' | 'warn' | 'error'; text: string } }
+  | { v: 1; t: 'ack'; data: { id: string; sid?: string } }
+  | { v: 1; t: 'error'; data: { code: string; text: string; id?: string } };
+
+export type ServerMessageOf<T extends ServerMessage['t']> = Extract<ServerMessage, { t: T }>;
+
+export function msg<T extends ServerMessage['t']>(t: T, data: ServerMessageOf<T>['data']): ServerMessageOf<T> {
+  return { v: 1, t, data } as ServerMessageOf<T>;
+}
+
+// ---------- 按键映射（plan 6.7） ----------
+
+export const KEY_BYTES: Record<NamedKey, string> = {
+  Esc: '\x1b',
+  'Shift+Tab': '\x1b[Z',
+  Tab: '\t',
+  Up: '\x1b[A',
+  Down: '\x1b[B',
+  Right: '\x1b[C',
+  Left: '\x1b[D',
+  Enter: '\r',
+  'Ctrl+C': '\x03',
+  Backspace: '\x7f',
+};
+
+/** 把提示词包成 bracketed paste；多行不会被拆开提交（M0 S6 实测）。 */
+export function bracketedPaste(text: string, submit: boolean): string {
+  // 去掉文本里可能提前结束粘贴的序列
+  const safe = text.replace(/\x1b\[20[01]~/g, '');
+  return `\x1b[200~${safe}\x1b[201~${submit ? '\r' : ''}`;
+}

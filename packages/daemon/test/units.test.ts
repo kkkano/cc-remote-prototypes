@@ -1,0 +1,204 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import type { SessionInfo } from '@ccremote/protocol';
+import { KEY_BYTES, bracketedPaste } from '@ccremote/protocol';
+import { checkProfiles } from '../src/config/check.ts';
+import { importLaunchScript, parseEnvLine } from '../src/config/importer.ts';
+import { ConfigError, parseProfiles } from '../src/config/load.ts';
+import { redact, resolveSecret } from '../src/config/secrets.ts';
+import { FrameRing } from '../src/pty/host.ts';
+import { activityOf, applyHook, applyStatusLine } from '../src/state/machine.ts';
+import { profile, tmp } from './helpers.ts';
+
+describe('profiles.yaml', () => {
+  it('解析默认值', () => {
+    const [p] = parseProfiles('profiles:\n  - name: a\n');
+    expect(p).toMatchObject({ name: 'a', agent: 'claude', args: [], env: {}, env_clear: [] });
+  });
+  it('名称重复、未知字段、非法密钥引用都报错', () => {
+    expect(() => parseProfiles('profiles:\n  - name: a\n  - name: a\n')).toThrow(/重复/);
+    expect(() => parseProfiles('profiles:\n  - name: a\n    exe: x\n')).toThrow(ConfigError);
+    expect(() => parseProfiles('profiles:\n  - name: a\n    env:\n      K: { secret: "vault:x" }\n')).toThrow(/file: \/ env: \/ keychain:/);
+  });
+});
+
+describe('secrets', () => {
+  it('file: 去掉首尾空白，env: 读变量', () => {
+    const f = join(tmp(), 't.txt');
+    writeFileSync(f, '  abc \n');
+    expect(resolveSecret(`file:${f}`)).toBe('abc');
+    expect(resolveSecret('env:XYZ', { XYZ: 'v' })).toBe('v');
+    expect(() => resolveSecret('env:XYZ', {})).toThrow();
+  });
+  it('脱敏', () => {
+    const s = redact('key sk-ant-oat01-AAAAAAAAAAAAAAAA and cr_0123456789abcdef0123 and Bearer abc.def.ghi1234');
+    expect(s).not.toContain('AAAAAAAAAAAA');
+    expect(s).not.toContain('0123456789abcdef');
+    expect(s).toContain('Bearer ***');
+  });
+});
+
+describe('profiles check', () => {
+  it('明文密钥告警、缺失密钥报错，不输出密钥值', () => {
+    const items = checkProfiles(
+      [profile({ name: 'p', exec: process.execPath, env: { ANTHROPIC_AUTH_TOKEN: 'sk-secretvalue123456', X: { secret: 'env:MISSING_X' } } })],
+      { PATH: process.env.PATH },
+    );
+    const text = items.map((i) => i.text).join('\n');
+    expect(items.some((i) => i.level === 'warn' && i.text.includes('明文'))).toBe(true);
+    expect(items.some((i) => i.level === 'error' && i.text.includes('MISSING_X'))).toBe(true);
+    expect(text).not.toContain('sk-secretvalue123456');
+  });
+});
+
+describe('importer', () => {
+  // 脱敏样本：结构仿照主人的 启动命令.txt，值都是假的
+  const SAMPLE = [
+    'someone@example.com',
+    'not-a-var',
+    '',
+    'ccenv --model $env:ANTHROPIC_MODEL --debug',
+    '',
+    '$env:ANTHROPIC_AUTH_TOKEN="sk-fakefakefakefakefake"',
+    '$env:ANTHROPIC_BASE_URL="https://api.kk-relay.example/v1"',
+    '$env:ANTHROPIC_API_KEY=',
+    '$env:ANTHROPIC_MODEL="claude-opus-5"',
+    '$env:ANTHROPIC_DEFAULT_FABLE_MODEL=claude-opus-5',
+    '$env:ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5',
+    '$env:ANTHROPIC_DEFAULT_SONNET_MODEL=claude-opus-5',
+    '$env:ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-opus-5',
+    '$env:CLAUDE_CODE_EFFORT_LEVEL="max"',
+    '',
+    'deadbeef'.repeat(8),
+    '',
+    'set "ANTHROPIC_BASE_URL=https://any.example.org"',
+    'set "ANTHROPIC_AUTH_TOKEN=cr_fakefakefakefakefake0"',
+  ].join('\r\n');
+
+  it('按空行分块，密钥替换成 keychain 引用，四个模型相同时合并成 model_all', () => {
+    const r = importLaunchScript(SAMPLE);
+    expect(r.profiles.map((p) => p.name)).toEqual(['kk-relay-opus-5', 'any']);
+    const [a, b] = r.profiles;
+    expect(a!.model_all).toBe('claude-opus-5');
+    expect(a!.effort).toBe('max');
+    expect(a!.env.ANTHROPIC_AUTH_TOKEN).toEqual({ secret: 'keychain:ccremote/kk-relay-opus-5/ANTHROPIC_AUTH_TOKEN' });
+    expect(a!.env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
+    expect(a!.env.ANTHROPIC_API_KEY).toBeUndefined(); // 空值的密钥变量直接丢掉
+    expect(b!.env.ANTHROPIC_BASE_URL).toBe('https://any.example.org');
+    expect(r.secrets.map((s) => s.variable)).toEqual(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN']);
+    // 生成的 Profile 里没有任何明文密钥
+    expect(JSON.stringify(r.profiles)).not.toMatch(/fakefake/);
+    // 零散文本（邮箱、十六进制串）不会变成变量
+    expect(JSON.stringify(r.profiles)).not.toContain('deadbeef');
+  });
+
+  it('parseEnvLine 识别几种写法', () => {
+    expect(parseEnvLine('$env:A_B="x y"')).toEqual(['A_B', 'x y']);
+    expect(parseEnvLine('set "A=1"')).toEqual(['A', '1']);
+    expect(parseEnvLine("export A='q'")).toEqual(['A', 'q']);
+    expect(parseEnvLine('FOO_BAR=1 ')).toEqual(['FOO_BAR', '1']);
+    expect(parseEnvLine('hello=world')).toBeNull();
+    expect(parseEnvLine('ccenv --model x')).toBeNull();
+  });
+});
+
+const session = (over: Partial<SessionInfo> = {}): SessionInfo => ({
+  sid: 's',
+  agent: 'claude',
+  profile: 'p',
+  title: 't',
+  cwd: '/',
+  state: 'starting',
+  activity: null,
+  agentSessionId: null,
+  model: null,
+  effort: null,
+  ctx: null,
+  cacheExpiresAt: null,
+  quotaGroup: 'g',
+  startedAt: 0,
+  lastEventAt: 0,
+  limit: null,
+  exitCode: null,
+  ...over,
+});
+
+describe('状态机', () => {
+  const step = (cur: SessionInfo, h: Parameters<typeof applyHook>[1]) => ({ ...cur, ...applyHook(cur, h, 1) });
+
+  it('按 plan 6.2 的迁移表', () => {
+    let s = session();
+    s = step(s, { hook_event_name: 'SessionStart', session_id: 'abc' });
+    expect([s.state, s.agentSessionId]).toEqual(['idle', 'abc']);
+    s = step(s, { hook_event_name: 'UserPromptSubmit' });
+    expect(s.state).toBe('running');
+    s = step(s, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm test --filter web' } });
+    expect(s.activity).toBe('Bash: pnpm test --filter web');
+    s = step(s, { hook_event_name: 'Notification', notification_type: 'permission_prompt' });
+    expect(s.state).toBe('needs_confirm');
+    s = step(s, { hook_event_name: 'PostToolUse' });
+    expect(s.state).toBe('running');
+    s = step(s, { hook_event_name: 'Stop' });
+    expect([s.state, s.activity]).toEqual(['idle', null]);
+    s = step(s, { hook_event_name: 'StopFailure', error: 'rate_limit', last_assistant_message: "You've hit your 5-hour limit · resets 2:40am" });
+    expect(s.state).toBe('limited');
+    expect(s.limit?.type).toBe('five_hour');
+    s = step(s, { hook_event_name: 'UserPromptSubmit' });
+    expect([s.state, s.limit]).toEqual(['running', null]);
+    s = step(s, { hook_event_name: 'StopFailure', error: 'server_error' });
+    expect(s.state).toBe('error');
+    s = step(s, { hook_event_name: 'SessionEnd' });
+    expect(s.state).toBe('exited');
+    expect(applyHook(s, { hook_event_name: 'Whatever' }, 1)).toBeNull();
+  });
+
+  it('activity 截断到 60 字符', () => {
+    const a = activityOf('Bash', { command: 'x'.repeat(200) })!;
+    expect(a.length).toBe(60);
+    expect(a.endsWith('…')).toBe(true);
+    expect(activityOf('Edit', { file_path: 'src/a.ts' })).toBe('Edit: src/a.ts');
+    expect(activityOf('Mystery', {})).toBe('Mystery');
+  });
+
+  it('statusLine：更新上下文、effort、缓存；额度用尽时补上恢复时间', () => {
+    const cur = session({ state: 'limited', limit: { type: 'five_hour', resetsAt: null, strategy: 'wait', retries: 0 } });
+    const { patch, quota } = applyStatusLine(
+      cur,
+      {
+        model: { id: 'claude-haiku-5-5' },
+        effort: { level: 'high' },
+        context_window: { used_percentage: 41.6 },
+        prompt_cache: { expires_at: 1794734498 },
+        rate_limits: { five_hour: { used_percentage: 100, resets_at: 1794739213 }, seven_day: { used_percentage: 42, resets_at: 1795084813 } },
+      },
+      5,
+    );
+    expect(patch).toMatchObject({ model: 'claude-haiku-5-5', effort: 'high', ctx: 42, cacheExpiresAt: 1794734498 });
+    expect(patch.limit?.resetsAt).toBe(1794739213);
+    expect(quota).toEqual({ group: 'g', fiveHour: { usedPercentage: 100, resetsAt: 1794739213 }, sevenDay: { usedPercentage: 42, resetsAt: 1795084813 }, updatedAt: 5 });
+    // 中转线路没有 rate_limits
+    expect(applyStatusLine(session(), { context_window: { used_percentage: null } }, 1).quota).toBeNull();
+  });
+});
+
+describe('FrameRing', () => {
+  it('超出容量丢弃最旧的帧；衔接不上返回 null', () => {
+    const r = new FrameRing(10);
+    expect(r.since(0)).toEqual([]);
+    for (let i = 1; i <= 5; i++) r.push({ seq: i, data: 'abcd' });
+    expect(r.since(3)!.map((f) => f.seq)).toEqual([4, 5]);
+    expect(r.since(2)).toBeNull();
+    expect(r.since(5)).toEqual([]);
+  });
+});
+
+describe('按键与粘贴', () => {
+  it('plan 6.7 的映射', () => {
+    expect(KEY_BYTES['Shift+Tab']).toBe('\x1b[Z');
+    expect(KEY_BYTES['Ctrl+C']).toBe('\x03');
+    expect(bracketedPaste('a\nb', true)).toBe('\x1b[200~a\nb\x1b[201~\r');
+    // 文本里的结束序列被去掉，不能提前结束粘贴
+    expect(bracketedPaste('x\x1b[201~y', false)).toBe('\x1b[200~xy\x1b[201~');
+  });
+});
