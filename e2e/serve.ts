@@ -29,6 +29,11 @@ const manager = new SessionManager({
   ],
   log: silentLogger,
 });
+// 每个测试都新开一个会话、用完不关：Windows CI 上活着的 fake 会话越积越多（每个每 5 秒起一次 statusLine 进程），
+// 越跑越慢直到超时。新会话启动时结束之前还在运行的会话（测试之间不共用会话）
+manager.on('added', (info) => {
+  for (const s of manager.list()) if (s.sid !== info.sid && s.state !== 'exited') manager.stop(s.sid);
+});
 const devices = new DeviceStore({ file: join(E2E_HOME, 'devices.json'), localToken: E2E_TOKEN, idleDays: 30 });
 // 推送写进文件，测试里断言（不连真实的推送服务）
 const notifier = new Notifier({

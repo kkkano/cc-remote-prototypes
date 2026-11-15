@@ -358,7 +358,8 @@ describe('fake-codex 会话', () => {
     const sid = await start();
     prompt(sid, 'please ASK');
     await until(() => state(sid) === 'needs_confirm', 10000, 'needs_confirm');
-    expect(manager.get(sid)!.activity).toBe('exec_command: echo fake-tool-ran');
+    // 画面先出现审批提示，rollout 里的工具调用要等下一次轮询才读到
+    await until(() => manager.get(sid)!.activity === 'exec_command: echo fake-tool-ran', 5000, 'activity');
     manager.write(sid, 'y');
     await until(() => state(sid) === 'idle', 10000, 'idle after approve');
   });

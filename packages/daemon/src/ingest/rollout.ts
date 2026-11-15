@@ -2,7 +2,7 @@
 // codex 在第一次提交提示词时才创建文件；恢复（codex resume <id>）时接着写同一个文件（docs/spikes.md M6）。
 // 新会话：轮询当天前后的目录，按 session_meta 的 cwd 和创建时间认领；恢复：按文件名里的会话 id 找。
 import { EventEmitter } from 'node:events';
-import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export interface RolloutLine {
@@ -42,8 +42,15 @@ function dayDir(home: string, t: number): string {
   return join(home, 'sessions', String(d.getFullYear()), pad(d.getMonth() + 1), pad(d.getDate()));
 }
 
+/** 比较用的路径：解开符号链接（macOS 的临时目录 /var → /private/var，codex 记的是解开后的），统一斜杠和大小写 */
 function normPath(p: string): string {
-  const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  let r = p;
+  try {
+    r = realpathSync.native(p);
+  } catch {
+    // 目录不存在时按原样比较
+  }
+  const s = r.replace(/\\/g, '/').replace(/\/+$/, '');
   return process.platform === 'win32' ? s.toLowerCase() : s;
 }
 
