@@ -2,7 +2,7 @@
 
 用手机遥控电脑上的 Claude Code 和 Codex。电脑上跑一个后台程序托管原生的 `claude` / `codex` 终端，手机通过 PWA 查看所有会话和各账号额度，点进会话就是原样的终端。
 
-> 状态：开发中（M0、M1、M2 已完成，下一步 M3）。项目名 `ccremote` 是工作名。目前只能在本机浏览器里用，手机远程访问在 M4。
+> 状态：开发中（M0 到 M3 已完成，下一步 M4）。项目名 `ccremote` 是工作名。目前只能在本机浏览器里用，手机远程访问在 M4。
 
 ## 开发
 
@@ -10,6 +10,7 @@
 pnpm install
 pnpm build                 # 构建网页和后台程序
 pnpm test                  # 单元测试 + fake-claude 集成测试
+pnpm build && pnpm test:e2e   # 手机视口 E2E（用本机已装的 Chrome）
 node packages/daemon/dist/cli.js doctor
 node packages/daemon/dist/cli.js start      # 打印本机访问地址（含令牌）
 ```

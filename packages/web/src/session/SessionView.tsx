@@ -1,11 +1,15 @@
-// 会话详情（原型 B）：原样终端 + 按键行 + 命令坞 + 输入框。M3 再补 effort 拖拽条、模型面板、btw。
+// 会话详情（原型 B）：原样终端 + 额度条 + 命令坞 + 按键行 + 输入框；长按终端复制一屏文字。
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { NamedKey, SessionInfo } from '@ccremote/protocol';
-import { conn } from '../lib/conn.ts';
+import { conn, useConn } from '../lib/conn.ts';
 import { STATE_LABEL } from '../lib/labels.ts';
+import { clock, hms, useNow } from '../lib/time.ts';
+import { Sheet } from '../ui/Sheet.tsx';
+import { Composer } from './Composer.tsx';
+import { Dock } from './Dock.tsx';
 
 const KEYS: { key: NamedKey; label: string; cls?: string }[] = [
   { key: 'Esc', label: 'Esc', cls: 'esc' },
@@ -41,10 +45,13 @@ const THEME = {
 };
 
 const FONT_KEY = 'ccremote.fontSize';
+const LONG_PRESS_MS = 550;
 
 export function SessionView({ session }: { session: SessionInfo }) {
   const host = useRef<HTMLDivElement>(null);
-  const [text, setText] = useState('');
+  const st = useConn();
+  const now = useNow();
+  const [copy, setCopy] = useState<string | null>(null);
   const [fontSize, setFontSize] = useState(() => Number(localStorage.getItem(FONT_KEY)) || 12);
   const termRef = useRef<{ term: Terminal; fit: FitAddon } | null>(null);
   const sid = session.sid;
@@ -122,22 +129,28 @@ export function SessionView({ session }: { session: SessionInfo }) {
     }
   }, [fontSize, sid]);
 
-  const key = (k: NamedKey) => conn.send('cmd', { kind: 'key', sid, key: k });
-  const slash = (value: string) => conn.send('cmd', { kind: 'slash', sid, value });
 
-  const submit = () => {
-    const v = text.trim();
-    if (!v) {
-      // 空输入且会话在运行：发送按钮就是"停止"
-      if (session.state === 'running') key('Esc');
-      return;
-    }
-    if (conn.send('cmd', { kind: 'paste', sid, value: text, submit: true })) setText('');
-    else conn.notify('error', '未连接，提示词还在输入框里');
+  // 长按终端（触屏）：弹出最近一屏的文字，方便复制。xterm 会拦住指针事件，所以在捕获阶段监听
+  const press = useRef<{ x: number; y: number; t: number } | null>(null);
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse') return; // 鼠标可以直接在终端里选中
+    const t = window.setTimeout(() => {
+      press.current = null;
+      const term = termRef.current?.term;
+      if (term) setCopy(screenText(term));
+    }, LONG_PRESS_MS);
+    press.current = { x: e.clientX, y: e.clientY, t };
+  };
+  const cancelPress = () => {
+    if (press.current) clearTimeout(press.current.t);
+    press.current = null;
+  };
+  const onPointerMove = (e: React.PointerEvent) => {
+    const p = press.current;
+    if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) cancelPress();
   };
 
-  const running = session.state === 'running' && !text.trim();
-  const hotCtx = (session.ctx ?? 0) >= 80;
+  const key = (k: NamedKey) => conn.send('cmd', { kind: 'key', sid, key: k });
 
   return (
     <div className="session">
@@ -161,24 +174,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
           </button>
         </div>
       </header>
-      <main className="term" ref={host} />
-      <div className="dock" aria-label="常用命令">
-        <button type="button" className={`cmd${hotCtx ? ' hot' : ''}`} disabled={!alive} onClick={() => slash('/compact')}>
-          压缩 <span className="v">{session.ctx != null ? `${session.ctx}%` : ''}</span>
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/effort')}>
-          effort <span className="v">{session.effort ?? ''}</span>
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/model')}>
-          模型
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/usage')}>
-          /usage
-        </button>
-        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/rewind')}>
-          /rewind
-        </button>
-      </div>
+      <LimitBar session={session} now={now} />
+      <main className="term" ref={host} onPointerDownCapture={onPointerDown} onPointerMoveCapture={onPointerMove} onPointerUpCapture={cancelPress} onPointerCancelCapture={cancelPress} onContextMenu={(e) => press.current && e.preventDefault()} />
+      <Dock session={session} profile={st.profiles.find((p) => p.name === session.profile)} commands={st.commands} />
       <div className="keys" aria-label="按键">
         {KEYS.map((k) => (
           <button key={k.key} type="button" className={`key ${k.cls ?? ''}`} disabled={!alive} onClick={() => key(k.key)}>
@@ -186,31 +184,57 @@ export function SessionView({ session }: { session: SessionInfo }) {
           </button>
         ))}
       </div>
-      <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          submit();
-        }}
-      >
-        <textarea
-          value={text}
-          rows={Math.min(5, Math.max(1, text.split('\n').length))}
-          aria-label="提示词"
-          placeholder={alive ? '发到当前终端' : '会话已结束'}
-          disabled={!alive}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              submit();
-            }
-          }}
-        />
-        <button type="submit" className={`send${running ? ' stop' : ''}`} disabled={!alive}>
-          {running ? '停止' : '发送'}
-        </button>
-      </form>
+      <Composer session={session} />
+      {copy !== null && <CopySheet text={copy} onClose={() => setCopy(null)} />}
     </div>
+  );
+}
+
+/** 当前可见的一屏文字（去掉行尾空白和末尾空行） */
+function screenText(term: Terminal): string {
+  const b = term.buffer.active;
+  const lines: string[] = [];
+  for (let i = b.viewportY; i < b.viewportY + term.rows; i++) lines.push(b.getLine(i)?.translateToString(true) ?? '');
+  while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+  return lines.join('\n');
+}
+
+function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
+  if (session.state !== 'limited') return null;
+  const at = session.limit?.resetsAt;
+  return (
+    <div className="limit" role="status">
+      {at ? (
+        <>
+          <span className="cd">{hms(at - now / 1000)}</span>
+          <span>后额度恢复（{clock(at)}），官方会自动继续</span>
+        </>
+      ) : (
+        <span>额度用尽，等待恢复时间</span>
+      )}
+    </div>
+  );
+}
+
+function CopySheet({ text, onClose }: { text: string; onClose: () => void }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // 非安全上下文（http 远程访问）没有剪贴板接口，退回到选中后复制
+      ref.current?.select();
+      if (!document.execCommand('copy')) return conn.notify('warn', '浏览器不让直接复制，文字已选中，用系统菜单复制');
+    }
+    conn.notify('info', '已复制');
+    onClose();
+  };
+  return (
+    <Sheet title="复制屏幕文字" note="当前这一屏的终端文字；也可以在下面选中一部分" onClose={onClose}>
+      <textarea ref={ref} className="copy-text" readOnly value={text} rows={12} aria-label="屏幕文字" />
+      <button type="button" className="primary" data-autofocus onClick={() => void copy()}>
+        复制全部
+      </button>
+    </Sheet>
   );
 }

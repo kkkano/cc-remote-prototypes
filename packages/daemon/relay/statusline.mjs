@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// statusLine 中转脚本（由 ccremote 注入给 claude，零依赖）：
+// 中转脚本（由 ccremote 注入给 claude，零依赖）。statusline 模式：
 // 1. 把 statusLine 的 JSON 发给后台程序（300 毫秒超时，失败不影响显示）
 // 2. 用同一份输入执行用户原来的 statusLine 命令，原样输出；没有原命令时输出一行简单状态栏
 import { spawn } from 'node:child_process';
@@ -18,11 +18,11 @@ function readStdin() {
   });
 }
 
-function post(body) {
+function post(body, kind, timeout) {
   return new Promise((resolve) => {
     if (!sid || !port || !secret) return resolve();
     const req = request(
-      { host: '127.0.0.1', port: Number(port), path: `/internal/statusline/${encodeURIComponent(sid)}`, method: 'POST', timeout: 300, headers: { 'content-type': 'application/json', 'x-ccremote-secret': secret } },
+      { host: '127.0.0.1', port: Number(port), path: `/internal/${kind}/${encodeURIComponent(sid)}`, method: 'POST', timeout, headers: { 'content-type': 'application/json', 'x-ccremote-secret': secret } },
       (res) => { res.resume(); res.on('end', resolve); },
     );
     req.on('timeout', () => { req.destroy(); resolve(); });
@@ -72,5 +72,10 @@ function fallbackLine(input) {
 }
 
 const input = await readStdin();
-const [, out] = await Promise.all([post(input), orig ? runOriginal(orig, input) : Promise.resolve(null)]);
-process.stdout.write(out ?? fallbackLine(input) + '\n');
+if (process.argv[2] === 'hook') {
+  // command hook 模式（SessionStart、SessionEnd 不支持 http hook）：只转发，不输出任何内容
+  await post(input, 'hook', 2000);
+} else {
+  const [, out] = await Promise.all([post(input, 'statusline', 300), orig ? runOriginal(orig, input) : Promise.resolve(null)]);
+  process.stdout.write(out ?? fallbackLine(input) + '\n');
+}

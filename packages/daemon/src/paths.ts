@@ -11,6 +11,7 @@ export const paths = {
   profiles: () => join(appHome(), 'profiles.yaml'),
   state: () => join(appHome(), 'state.json'),
   run: (sid: string) => join(appHome(), 'run', sid),
+  uploads: (sid: string) => join(appHome(), 'uploads', sid),
   lock: () => join(appHome(), 'daemon.lock'),
   logs: () => join(appHome(), 'logs'),
 };

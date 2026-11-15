@@ -1,0 +1,80 @@
+// 输入框和命令坞要发给终端的内容。纯函数，单元测试覆盖。
+import type { CommandCount } from '@ccremote/protocol';
+
+export type ComposeMode = 'prompt' | 'btw';
+
+export type CmdData = { kind: 'slash'; value: string } | { kind: 'paste'; value: string; submit: true };
+
+/** slash 消息的长度上限（协议里是 2000 个字符，含开头的 /） */
+const SLASH_MAX = 2000;
+
+/**
+ * 输入框发送：
+ * - btw 模式：`/btw <文本>`，多行合成一行（斜杠命令不能带换行），不打断当前任务；
+ * - 单行且以 / 开头：当斜杠命令发送，和在电脑上敲命令一样；
+ * - 其他：bracketed paste 后回车，多行只提交一次。
+ */
+export function composeCmd(text: string, mode: ComposeMode): CmdData | null {
+  const t = text.trim();
+  if (!t) return null;
+  if (mode === 'btw') return { kind: 'slash', value: `/btw ${t.replace(/\s*\n\s*/g, ' ')}`.slice(0, SLASH_MAX) };
+  if (/^\/[^\s/]/.test(t) && !t.includes('\n') && t.length <= SLASH_MAX) return { kind: 'slash', value: t };
+  return { kind: 'paste', value: text.replace(/\s+$/, ''), submit: true };
+}
+
+export const effortCmd = (level: string) => `/effort ${level}`;
+export const modelCmd = (model: string) => `/model ${model.trim()}`;
+
+/** 模型名是否对得上：选的是别名（sonnet）时，statusLine 回报的是完整 id（claude-sonnet-5-5） */
+export function modelMatches(want: string, actual: string | null): boolean {
+  if (!actual) return false;
+  const w = want.trim().toLowerCase();
+  const a = actual.toLowerCase();
+  return a === w || a.includes(w.replace(/\[.*\]$/, ''));
+}
+
+/** 常用的内置命令；命令坞上已经有的（effort、模型、压缩、btw）不重复列出 */
+export const BUILTIN_COMMANDS: { name: string; desc: string }[] = [
+  { name: 'clear', desc: '清空对话，重新开始' },
+  { name: 'context', desc: '看上下文被什么占用' },
+  { name: 'usage', desc: '额度用量' },
+  { name: 'cost', desc: '本次会话的花费' },
+  { name: 'rewind', desc: '回退到之前的对话点' },
+  { name: 'resume', desc: '打开以前的会话' },
+  { name: 'review', desc: '审查代码改动' },
+  { name: 'memory', desc: '编辑 CLAUDE.md' },
+  { name: 'init', desc: '生成 CLAUDE.md' },
+  { name: 'todos', desc: '当前待办' },
+  { name: 'export', desc: '导出对话' },
+  { name: 'status', desc: '版本、账号、模型' },
+  { name: 'config', desc: '设置' },
+  { name: 'permissions', desc: '权限规则' },
+  { name: 'mcp', desc: 'MCP 服务器' },
+  { name: 'agents', desc: '子代理' },
+  { name: 'hooks', desc: 'hook 设置' },
+  { name: 'doctor', desc: '检查安装' },
+  { name: 'help', desc: '帮助' },
+];
+
+const ON_DOCK = new Set(['effort', 'model', 'compact', 'btw']);
+
+export interface CommandRow {
+  name: string;
+  count: number;
+  desc: string;
+}
+
+/** 更多命令：用过的按次数排在前面，没用过的内置命令接在后面；按名字或说明搜索 */
+export function rankCommands(history: CommandCount[], query = ''): CommandRow[] {
+  const desc = new Map(BUILTIN_COMMANDS.map((c) => [c.name, c.desc]));
+  const rows: CommandRow[] = [];
+  const seen = new Set<string>();
+  for (const h of [...history].sort((a, b) => b.count - a.count)) {
+    if (ON_DOCK.has(h.name) || seen.has(h.name)) continue;
+    seen.add(h.name);
+    rows.push({ name: h.name, count: h.count, desc: desc.get(h.name) ?? '' });
+  }
+  for (const c of BUILTIN_COMMANDS) if (!seen.has(c.name)) rows.push({ name: c.name, count: 0, desc: c.desc });
+  const q = query.trim().replace(/^\//, '').toLowerCase();
+  return q ? rows.filter((r) => r.name.toLowerCase().includes(q) || r.desc.includes(q)) : rows;
+}

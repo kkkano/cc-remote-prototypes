@@ -83,7 +83,7 @@ describe('buildClaudeLaunch', () => {
 });
 
 describe('注入的 settings', () => {
-  it('所有 hook 都是 http 类型，密钥用环境变量插值', () => {
+  it('SessionStart、SessionEnd 用 command hook（真实 claude 不给它们发 http hook），其余是 http，密钥用环境变量插值', () => {
     const s = buildInjectedSettings({ sid: 'S9', port: 1234, relayPath: 'C:\\r\\s.mjs', nodePath: 'C:\\n\\node.exe' });
     expect(Object.keys(s.hooks)).toContain('StopFailure');
     const h = s.hooks.PreToolUse![0]!;
@@ -95,6 +95,8 @@ describe('注入的 settings', () => {
       allowedEnvVars: ['CCREMOTE_SECRET'],
     });
     expect(s.statusLine.command).toBe('"C:/n/node.exe" "C:/r/s.mjs" statusline');
+    for (const ev of ['SessionStart', 'SessionEnd']) expect(s.hooks[ev]![0]!.hooks[0]).toEqual({ type: 'command', command: '"C:/n/node.exe" "C:/r/s.mjs" hook', timeout: 5 });
+    expect(s.hooks.Stop![0]!.hooks[0]!.type).toBe('http');
   });
 
   it('原 statusLine 按 项目 local → 项目 → config_dir 的顺序查找，坏 JSON 跳过', () => {

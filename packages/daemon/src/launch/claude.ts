@@ -41,21 +41,30 @@ export interface LaunchPlan {
 
 export interface ClaudeInjectedSettings {
   statusLine: { type: 'command'; command: string; refreshInterval: number };
-  hooks: Record<string, { matcher?: string; hooks: { type: 'http'; url: string; headers: Record<string, string>; allowedEnvVars: string[] }[] }[]>;
+  hooks: Record<string, { matcher?: string; hooks: InjectedHook[] }[]>;
   env?: Record<string, string>;
 }
 
+type InjectedHook = { type: 'http'; url: string; headers: Record<string, string>; allowedEnvVars: string[] } | { type: 'command'; command: string; timeout: number };
+
 export const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const;
 const MATCHER_EVENTS = new Set(['PreToolUse', 'PostToolUse']);
+/**
+ * 真实 claude 不给这两个事件发 http hook（M3 实测：历史日志里 SessionStart 一次都没到过），
+ * 改用 command hook，由中转脚本转发；只在会话开始和结束各启动一次 node，开销可以接受。
+ */
+export const COMMAND_HOOK_EVENTS = new Set<string>(['SessionStart', 'SessionEnd']);
 
 export function buildInjectedSettings(ctx: Pick<LaunchContext, 'sid' | 'port' | 'relayPath' | 'nodePath'>): ClaudeInjectedSettings {
-  const url = `http://127.0.0.1:${ctx.port}/internal/hook/${ctx.sid}`;
-  const hook = { type: 'http' as const, url, headers: { 'X-Ccremote-Secret': '$CCREMOTE_SECRET' }, allowedEnvVars: ['CCREMOTE_SECRET'] };
-  const hooks: ClaudeInjectedSettings['hooks'] = {};
-  for (const ev of HOOK_EVENTS) hooks[ev] = [{ ...(MATCHER_EVENTS.has(ev) ? { matcher: '*' } : {}), hooks: [hook] }];
   const fwd = (p: string) => p.replace(/\\/g, '/');
+  const relay = `"${fwd(ctx.nodePath)}" "${fwd(ctx.relayPath)}"`;
+  const url = `http://127.0.0.1:${ctx.port}/internal/hook/${ctx.sid}`;
+  const http: InjectedHook = { type: 'http', url, headers: { 'X-Ccremote-Secret': '$CCREMOTE_SECRET' }, allowedEnvVars: ['CCREMOTE_SECRET'] };
+  const command: InjectedHook = { type: 'command', command: `${relay} hook`, timeout: 5 };
+  const hooks: ClaudeInjectedSettings['hooks'] = {};
+  for (const ev of HOOK_EVENTS) hooks[ev] = [{ ...(MATCHER_EVENTS.has(ev) ? { matcher: '*' } : {}), hooks: [COMMAND_HOOK_EVENTS.has(ev) ? command : http] }];
   return {
-    statusLine: { type: 'command', command: `"${fwd(ctx.nodePath)}" "${fwd(ctx.relayPath)}" statusline`, refreshInterval: 5 },
+    statusLine: { type: 'command', command: `${relay} statusline`, refreshInterval: 5 },
     hooks,
   };
 }

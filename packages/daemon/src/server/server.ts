@@ -8,6 +8,7 @@ import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type S
 import type { SessionManager } from '../session/manager.ts';
 import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
+import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
 
 export interface ServerOptions {
   host: string;
@@ -43,22 +44,31 @@ function isLoopback(req: IncomingMessage): boolean {
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, max = MAX_BODY): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > max) {
         reject(new Error('body too large'));
         req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+const IMAGE_PATH = /\.(png|jpe?g|gif|webp)\b/i;
+/** 粘贴里有图片路径时 claude 会先异步检查这个文件，80 毫秒后的回车会被吞掉（M3 实测：80 毫秒丢失，300、600 毫秒正常） */
+export const IMAGE_SUBMIT_DELAY_MS = 600;
+
+/** 粘贴之后多久发回车 */
+export function submitDelay(text: string, base: number): number {
+  return IMAGE_PATH.test(text) ? Math.max(base, IMAGE_SUBMIT_DELAY_MS) : base;
 }
 
 function json(res: ServerResponse, code: number, body: unknown): void {
@@ -154,7 +164,7 @@ export class AppServer {
       if (!this.o.manager.checkSecret(sid, typeof secret === 'string' ? secret : undefined)) return json(res, 403, { error: 'forbidden' });
       let body: unknown;
       try {
-        body = JSON.parse(await readBody(req));
+        body = JSON.parse((await readBody(req)).toString('utf8'));
       } catch {
         return json(res, 400, { error: 'bad json' });
       }
@@ -164,9 +174,38 @@ export class AppServer {
       return json(res, 200, {});
     }
 
+    if (p === '/api/uploads') return this.upload(req, res, url);
+
     if (p.startsWith('/api/') || p.startsWith('/internal/')) return json(res, 404, { error: 'not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
     return this.serveStatic(p, res);
+  }
+
+  /** POST /api/uploads?sid=…，请求体是图片原始字节，Authorization: Bearer <令牌>。 */
+  private async upload(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'POST') return json(res, 405, { error: 'method' });
+    if (!this.originAllowed(req)) return json(res, 403, { error: 'forbidden' });
+    const auth = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
+    if (!auth || !safeEqual(auth[1]!, this.o.token)) return json(res, 401, { error: '令牌无效' });
+    const sid = url.searchParams.get('sid') ?? '';
+    const s = this.o.manager.get(sid);
+    if (!s || s.state === 'exited') return json(res, 404, { error: '会话不存在或已结束' });
+    const declared = Number(req.headers['content-length'] ?? 0);
+    if (declared > MAX_UPLOAD_BYTES) return json(res, 413, { error: '图片超过 15 MB' });
+    let body: Buffer;
+    try {
+      body = await readBody(req, MAX_UPLOAD_BYTES);
+    } catch {
+      return json(res, 413, { error: '图片超过 15 MB' });
+    }
+    try {
+      const path = saveUpload(sid, req.headers['content-type'], body);
+      this.o.log.info('upload.saved', { sid, bytes: body.length });
+      return json(res, 200, { path });
+    } catch (e) {
+      if (e instanceof UploadError) return json(res, e.status, { error: e.message });
+      throw e;
+    }
   }
 
   private serveStatic(pathname: string, res: ServerResponse): void {
@@ -277,7 +316,7 @@ export class AppServer {
           setTimeout(() => mgr.write(d.sid, '\r'), delay);
         } else {
           mgr.write(d.sid, bracketedPaste(d.value, false));
-          if (d.submit) setTimeout(() => mgr.write(d.sid, '\r'), delay);
+          if (d.submit) setTimeout(() => mgr.write(d.sid, '\r'), submitDelay(d.value, delay));
         }
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;

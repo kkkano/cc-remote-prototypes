@@ -2,8 +2,10 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
 import { conn } from './lib/conn.ts';
+import { trackViewport } from './lib/viewport.ts';
 import './styles.css';
 
+trackViewport();
 conn.start();
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') conn.wake();

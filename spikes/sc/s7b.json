@@ -1,0 +1,81 @@
+{
+ "file": "C:/nvm4w/nodejs/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+ "args": [
+  "--settings",
+  "E:/ccremote/spikes/sc/settings-s2.json",
+  "--model",
+  "haiku",
+  "--effort",
+  "low"
+ ],
+ "envClear": [
+  "CLAUDECODE",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_PID",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_EFFORT",
+  "CLAUDE_CODE_EXECPATH",
+  "CLAUDE_PLUGIN_DATA",
+  "CODEX_COMPANION_SESSION_ID",
+  "CODEX_COMPANION_TRANSCRIPT_PATH"
+ ],
+ "cwd": "E:/ccremote/spikes/work",
+ "cols": 100,
+ "rows": 40,
+ "steps": [
+  {
+   "at": 6000,
+   "write": "\u001b[200~Reply with exactly AAA and do not open this file: E:/ccremote/spikes/work/shot.png\u001b[201~"
+  },
+  {
+   "at": 6080,
+   "write": "\r"
+  },
+  {
+   "at": 9000,
+   "dump": "A80"
+  },
+  {
+   "at": 19000,
+   "write": "\u0003"
+  },
+  {
+   "at": 20000,
+   "write": "\u001b[200~Reply with exactly BBB and do not open this file: E:/ccremote/spikes/work/shot.png\u001b[201~"
+  },
+  {
+   "at": 20300,
+   "write": "\r"
+  },
+  {
+   "at": 23000,
+   "dump": "B300"
+  },
+  {
+   "at": 33000,
+   "write": "\u0003"
+  },
+  {
+   "at": 34000,
+   "write": "\u001b[200~Reply with exactly CCC and do not open this file: E:/ccremote/spikes/work/shot.png\u001b[201~"
+  },
+  {
+   "at": 34600,
+   "write": "\r"
+  },
+  {
+   "at": 37000,
+   "dump": "C600"
+  },
+  {
+   "at": 47000,
+   "write": "/exit\r"
+  }
+ ],
+ "end": 51000,
+ "out": "E:/ccremote/spikes/out/s7b.json"
+}

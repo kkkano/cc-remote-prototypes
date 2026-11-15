@@ -1,4 +1,4 @@
-# M0 技术验证记录
+# 技术验证记录（M0，含 M3 补测）
 
 | 项 | 内容 |
 |---|---|
@@ -14,11 +14,11 @@
 | S1 | ✅ `node-pty@1.1.0` 自带 `win32-x64`、`win32-arm64`、`darwin-*` 预编译包，`npm i` 8 秒完成，未触发编译 | Linux 无预编译包，需要 build-essential；文档写明 |
 | S2 | ✅ `--settings` 里的 `statusLine` **覆盖**用户自己的 statusLine | 中转脚本必须再执行用户原来的命令（计划原方案成立） |
 | S3 | ✅ `--settings` 里的 hooks 与用户、项目的 hooks **合并**，都会执行 | 零侵入方案成立 |
-| S4 | ✅ 支持 `type: "http"` hook，`headers` 支持 `$VAR` 插值（需 `allowedEnvVars`）。http hook 比 command hook 早约 90 ms 到达；本机 node 冷启动约 100 ms | **hooks 全部改用 http 类型**，不再需要 hook 中转脚本；只有 statusLine 仍用命令 |
+| S4 | ✅ 支持 `type: "http"` hook，`headers` 支持 `$VAR` 插值（需 `allowedEnvVars`）。http hook 比 command hook 早约 90 ms 到达；本机 node 冷启动约 100 ms | hooks 改用 http 类型。**M3 修正**：真实 claude 不给 `SessionStart`、`SessionEnd` 发 http hook，这两个事件改用 command hook，由中转脚本的 `hook` 模式转发 |
 | S5 | ✅ `StopFailure` 拿到真实数据：`error: "rate_limit"`、`last_assistant_message: "You've hit your 5-hour limit · resets 2:40am (America/Los_Angeles)"`；随后的 statusLine 带 `rate_limits.five_hour.used_percentage=100` 和精确的 `resets_at`（Unix 秒） | 续跑方案成立；见下文"官方自动继续" |
 | S5 | ⚠️ `Notification(permission_prompt)` 与 `idle_prompt` 未触发到：主人的 allow 规则放行了 Bash `echo` 和 Write；空闲 75 秒未收到 `idle_prompt` | M2 用 fake-agent 覆盖；真机验收时用 `--permission-mode default` 加需要确认的命令再测 |
-| S6 | ✅ bracketed paste 的两行提示词停在输入框里，`\r` 后只提交一次；空闲时写入 `/effort high\r` 立即生效，statusLine 的 `effort.level` 随之变化 | 运行中写入斜杠命令的行为留到 M3 记录 |
-| S7 | ⏸ 未测 | 风险低（Read 工具可读图片；Codex 有 `-i/--image`），M3 实测 |
+| S6 | ✅ bracketed paste 的两行提示词停在输入框里，`\r` 后只提交一次；空闲时写入 `/effort high\r` 立即生效，statusLine 的 `effort.level` 随之变化 | M3 补测：运行中写入 `/effort medium` 也立即生效（2 秒内 statusLine 回报）；斜杠命令不触发任何 hook |
+| S7 | ✅ 提示词里写电脑上的图片路径（正斜杠），claude 用 Read 工具读取并正确描述图片 | 上传到 `uploads/<sid>/` 后把路径插进输入框；粘贴含图片路径时回车要晚发（见 M3 补测） |
 | S8 | ✅ `pwsh -NoLogo -Command ccc` 在 ConPTY 中 3 秒内进入 claude 界面（含 profile 加载和 `sync-memory.ps1`） | shell 兜底可行 |
 | S9 | ⏸ 需要主人的手机和远程方案 | M4 前由主人实测 |
 | S10 | ✅ 一条 `-c 'model_providers.x={name=…,base_url=…,env_key=…,wire_api="responses"}'` 加 `-c model_provider=x` 即可定义完整 provider，请求打到了假服务的 `/v1/responses`；rollout 位于 `CODEX_HOME/sessions/YYYY/MM/DD/rollout-<本地时间>-<uuid>.jsonl` | 叠加方案成立 |
@@ -80,6 +80,17 @@
 - rollout 文件名里的时间是**本地时间**，文件名末尾就是会话 id（uuid v7）。
 - 主人最近 5 份 rollout 的事件分布：`event_msg/task_started`、`task_complete`、`turn_aborted` 可用来驱动状态机；`event_msg/token_count.info` 有 `total_token_usage`、`last_token_usage`、`model_context_window`；`rate_limits` 有 `primary`、`secondary`、`rate_limit_reached_type`（中转下都是 null）。样本中没有审批事件（主人平时不开审批），审批状态的映射留到 M6 用 fake-codex 和官方登录实测。
 - `codex exec` 访问不到服务时会重试 5 次，然后报 `stream disconnected before completion`。
+
+## M3 补测（2026-11-15）
+
+场景 `spikes/sc/s6b.json`、`s6c.json`、`s7b.json`，以及通过手机界面驱动真实 claude（haiku）。
+
+- **SessionStart 收不到 http hook**：开发日志里真实 claude 的会话从来没有经 SessionStart 进入"等你回复"（3 次都是 starting → running）。M2 没发现，是因为 fake-agent 对所有事件都发 http hook。改成 command hook 后，启动和 `--resume` 恢复都能直接进入"等你回复"。fake-agent 也改为执行 command hook，测试覆盖这条路径。
+- **Esc 打断不触发任何 hook**：只有 UserPromptSubmit、PreToolUse，没有 Stop；终端显示 `⎿  Interrupted · What should Claude do instead?`。后台程序在写入 Esc / Ctrl+C 后 5 秒内从输出里认这句提示，认到就回到"等你回复"（只在按键后的窗口里认，避免窗口重绘时旧提示被误认）。真机：点"停止"后 0.2 秒回到"等你回复"。
+- **/btw**：不触发 UserPromptSubmit，不打断当前任务；回答显示在终端浮层里（`Esc to close`），按一次 Esc 关闭浮层，不会打断任务（真机：浮层关闭后任务照常跑完）。
+- **会话中途 /model**：终端先弹"Switch model?"（需要重新读一遍历史），按 ⏎ 确认后才切换。所以模型的乐观更新给 20 秒确认时间，面板上写明要按 ⏎。
+- **/model、/effort 都会写成该 config_dir 新会话的默认值**（`settings.json` 的 `model`、`modelSettings.<模型>.effortLevel`）。手机上点一下和电脑上敲命令效果一样，界面已提示。验收测试时改动了主人的默认值，测试结束已改回（model=opus，haiku 的 effortLevel=high）。
+- **粘贴含图片路径后，80 毫秒后的回车会丢**：claude 会先异步检查这个文件，回车被吞掉，提示词停在输入框里。实测 80 毫秒丢失、300 和 600 毫秒正常。后台程序对含图片路径的粘贴改为 600 毫秒后回车。
 
 ## 复现
 

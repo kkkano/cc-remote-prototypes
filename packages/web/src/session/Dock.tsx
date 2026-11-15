@@ -1,0 +1,153 @@
+// 命令坞：压缩、effort 拖拽条、模型、/usage、/rewind、更多。
+// effort 和模型先乐观显示，再以 statusLine 回报为准；超时没确认就回滚并提示。
+import { useEffect, useState } from 'react';
+import type { CommandCount, ProfileSummary, SessionInfo } from '@ccremote/protocol';
+import { conn } from '../lib/conn.ts';
+import { effortCmd, modelCmd, modelMatches, rankCommands } from '../lib/commands.ts';
+import { useOptimistic } from '../lib/optimistic.ts';
+import { EffortSlider } from '../ui/EffortSlider.tsx';
+import { Sheet } from '../ui/Sheet.tsx';
+
+/** statusLine 最慢 5 秒刷新一次（refreshInterval），留一点余量 */
+const EFFORT_TIMEOUT_MS = 8000;
+/** 会话中途换模型时终端会先问"是否切换"，要给用户按 ⏎ 的时间 */
+const MODEL_TIMEOUT_MS = 20000;
+const MODEL_ALIASES = ['opus', 'sonnet', 'haiku'];
+
+const short = (m: string | null) => (m ? m.replace(/^claude-/, '') : '');
+
+export function Dock({ session, profile, commands }: { session: SessionInfo; profile: ProfileSummary | undefined; commands: CommandCount[] }) {
+  const sid = session.sid;
+  const alive = session.state !== 'exited';
+  const [effortOpen, setEffortOpen] = useState(false);
+  const [sheet, setSheet] = useState<'model' | 'more' | null>(null);
+
+  const slash = (value: string): boolean => {
+    if (conn.send('cmd', { kind: 'slash', sid, value })) return true;
+    conn.notify('error', '未连接，命令没有发出');
+    return false;
+  };
+
+  const [effort, setEffort, effortPending] = useOptimistic(session.effort, {
+    timeoutMs: EFFORT_TIMEOUT_MS,
+    onExpire: (v) => conn.notify('warn', `effort 没有改成 ${v}：状态栏 ${EFFORT_TIMEOUT_MS / 1000} 秒内没有回报，已恢复显示当前值`),
+  });
+  const [model, setModel, modelPending] = useOptimistic(session.model, {
+    timeoutMs: MODEL_TIMEOUT_MS,
+    match: modelMatches,
+    onExpire: (v) => conn.notify('warn', `模型没有切换成 ${v}。终端里如果在问是否切换，按 ⏎ 确认后这里会自动更新`),
+  });
+
+  // 拖动中的值；松手后才发命令
+  const [drag, setDrag] = useState(effort ?? '');
+  useEffect(() => setDrag(effort ?? ''), [effort]);
+
+  const commitEffort = (v: string) => {
+    if (!v || v === effort) return;
+    if (slash(effortCmd(v))) setEffort(v);
+  };
+  const pickModel = (m: string) => {
+    setSheet(null);
+    if (!m.trim() || modelMatches(m, model)) return;
+    if (slash(modelCmd(m))) setModel(m.trim());
+  };
+
+  const hotCtx = (session.ctx ?? 0) >= 80;
+
+  return (
+    <>
+      {effortOpen && (
+        <div className="effort-pop" id="effort-pop">
+          <EffortSlider value={drag} onChange={setDrag} onCommit={commitEffort} withDefault={false} pending={effortPending} />
+          <p className="pop-note">松手就发送 /effort；这个值也会成为该账号新会话的默认值。</p>
+        </div>
+      )}
+      <div className="dock" aria-label="常用命令">
+        <button type="button" className={`cmd${hotCtx ? ' hot' : ''}`} disabled={!alive} onClick={() => slash('/compact')}>
+          压缩 <span className="v">{session.ctx != null ? `${session.ctx}%` : ''}</span>
+        </button>
+        <button type="button" className="cmd" disabled={!alive} aria-expanded={effortOpen} aria-controls="effort-pop" onClick={() => setEffortOpen((o) => !o)}>
+          effort <span className={`v${effortPending ? ' wait' : ''}`}>{effort ?? ''}</span>
+        </button>
+        <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('model')}>
+          模型 <span className={`v${modelPending ? ' wait' : ''}`}>{short(model)}</span>
+        </button>
+        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/usage')}>
+          /usage
+        </button>
+        <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/rewind')}>
+          /rewind
+        </button>
+        <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('more')}>
+          更多
+        </button>
+      </div>
+      {sheet === 'model' && <ModelSheet current={model} profile={profile} onPick={pickModel} onClose={() => setSheet(null)} />}
+      {sheet === 'more' && (
+        <MoreSheet
+          commands={commands}
+          onPick={(name) => {
+            setSheet(null);
+            slash(`/${name}`);
+          }}
+          onClose={() => setSheet(null)}
+        />
+      )}
+    </>
+  );
+}
+
+function ModelSheet({ current, profile, onPick, onClose }: { current: string | null; profile: ProfileSummary | undefined; onPick: (m: string) => void; onClose: () => void }) {
+  const [custom, setCustom] = useState('');
+  const options = [...new Set([profile?.model, current, ...MODEL_ALIASES].filter((m): m is string => !!m))];
+  // 当前模型已经以完整 id 列出时，不再列它的别名
+  const rows = options.filter((m) => m === current || !modelMatches(m, current));
+  return (
+    <Sheet title="切换模型" note="会话中途换模型，终端会先问是否切换（要重新读一遍历史，更慢也更费 token），按 ⏎ 确认。新模型也会成为该账号新会话的默认值。" onClose={onClose}>
+      <div role="radiogroup" aria-label="模型" className="profiles">
+        {rows.map((m) => (
+          <button key={m} type="button" role="radio" aria-checked={modelMatches(m, current)} className="row" onClick={() => onPick(m)}>
+            <span className="stack">
+              <span className="t mono">{m}</span>
+              {profile?.model && modelMatches(profile.model, m) && <span className="d">启动配置里的模型</span>}
+            </span>
+          </button>
+        ))}
+      </div>
+      <form
+        className="custom-model"
+        onSubmit={(e) => {
+          e.preventDefault();
+          onPick(custom);
+        }}
+      >
+        <input value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="其他模型名，如 claude-opus-5-5[1m]" aria-label="其他模型名" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
+        <button type="submit" className="cmd" disabled={!custom.trim()}>
+          切换
+        </button>
+      </form>
+    </Sheet>
+  );
+}
+
+function MoreSheet({ commands, onPick, onClose }: { commands: CommandCount[]; onPick: (name: string) => void; onClose: () => void }) {
+  const [q, setQ] = useState('');
+  const rows = rankCommands(commands, q);
+  return (
+    <Sheet title="更多命令" note="按你用过的次数排序；effort、模型、压缩和 btw 在主界面上。点一下直接发送，要带参数就在输入框里打。" onClose={onClose}>
+      <input className="search" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索命令" aria-label="搜索命令" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
+      <div className="cmds">
+        {rows.map((r) => (
+          <button key={r.name} type="button" className="row" onClick={() => onPick(r.name)}>
+            <span className="stack">
+              <span className="t mono">/{r.name}</span>
+              {r.desc && <span className="d">{r.desc}</span>}
+            </span>
+            {r.count > 0 && <span className="meta">用过 {r.count} 次</span>}
+          </button>
+        ))}
+        {!rows.length && <p className="empty">没有匹配的命令。也可以直接在输入框里打 /命令。</p>}
+      </div>
+    </Sheet>
+  );
+}

@@ -1,64 +1,11 @@
 // 集成测试：SessionManager + AppServer + fake-claude（真实 ConPTY），通过 WebSocket 驱动。
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import WebSocket from 'ws';
-import type { ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { ServerMessage } from '@ccremote/protocol';
 import { silentLogger } from '../src/log.ts';
 import { AppServer } from '../src/server/server.ts';
 import { SessionManager } from '../src/session/manager.ts';
+import { Client, TOKEN } from './client.ts';
 import { fakeProfile, freePort, tmp, until } from './helpers.ts';
-
-const TOKEN = 'test-token-0123456789abcdef0123456789';
-
-class Client {
-  readonly ws: WebSocket;
-  readonly msgs: ServerMessage[] = [];
-  readonly sessions = new Map<string, SessionInfo>();
-  readonly screen = new Map<string, string>();
-  readonly seq = new Map<string, number>();
-  closed: { code: number } | null = null;
-
-  constructor(port: number) {
-    this.ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-    this.ws.on('message', (raw) => {
-      const m = JSON.parse(String(raw)) as ServerMessage;
-      this.msgs.push(m);
-      if (m.t === 'sessions') for (const s of m.data.list) this.sessions.set(s.sid, { ...s });
-      if (m.t === 'session') Object.assign(this.sessions.get(m.data.sid) ?? {}, m.data.patch);
-      if (m.t === 'term.snapshot') {
-        this.screen.set(m.data.sid, m.data.data);
-        this.seq.set(m.data.sid, m.data.seq);
-      }
-      if (m.t === 'term.data') {
-        this.screen.set(m.data.sid, (this.screen.get(m.data.sid) ?? '') + m.data.data);
-        this.seq.set(m.data.sid, m.data.seq);
-      }
-    });
-    this.ws.on('close', (code) => (this.closed = { code }));
-  }
-
-  opened(): Promise<void> {
-    return new Promise((r) => (this.ws.readyState === WebSocket.OPEN ? r() : this.ws.once('open', () => r())));
-  }
-
-  send(t: string, data: unknown, id?: string): void {
-    this.ws.send(JSON.stringify({ v: 1, t, data, ...(id ? { id } : {}) }));
-  }
-
-  async auth(token = TOKEN): Promise<void> {
-    await this.opened();
-    this.send('auth', { token });
-  }
-
-  find<T extends ServerMessage['t']>(t: T, pred: (m: Extract<ServerMessage, { t: T }>) => boolean = () => true) {
-    return this.msgs.find((m) => m.t === t && pred(m as Extract<ServerMessage, { t: T }>)) as Extract<ServerMessage, { t: T }> | undefined;
-  }
-
-  /** 去掉 ANSI 控制序列后的文本 */
-  text(sid: string): string {
-    // eslint-disable-next-line no-control-regex
-    return (this.screen.get(sid) ?? '').replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[=>()][0-9A-Za-z]?/g, '');
-  }
-}
 
 describe('fake-claude 端到端', () => {
   let port: number;

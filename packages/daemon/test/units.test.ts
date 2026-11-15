@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { SessionInfo } from '@ccremote/protocol';
@@ -8,6 +8,9 @@ import { importLaunchScript, parseEnvLine } from '../src/config/importer.ts';
 import { ConfigError, parseProfiles } from '../src/config/load.ts';
 import { redact, resolveSecret } from '../src/config/secrets.ts';
 import { FrameRing } from '../src/pty/host.ts';
+import { submitDelay } from '../src/server/server.ts';
+import { saveUpload } from '../src/server/uploads.ts';
+import { INTERRUPT_WINDOW_MS, InterruptWatch, isInterruptKey } from '../src/state/interrupt.ts';
 import { activityOf, applyHook, applyStatusLine } from '../src/state/machine.ts';
 import { profile, tmp } from './helpers.ts';
 
@@ -194,11 +197,77 @@ describe('FrameRing', () => {
 });
 
 describe('按键与粘贴', () => {
-  it('plan 6.7 的映射', () => {
-    expect(KEY_BYTES['Shift+Tab']).toBe('\x1b[Z');
-    expect(KEY_BYTES['Ctrl+C']).toBe('\x03');
+  it('plan 6.7 的映射（逐行）', () => {
+    expect(KEY_BYTES).toMatchObject({
+      Esc: '\x1b',
+      'Shift+Tab': '\x1b[Z',
+      Tab: '\t',
+      Up: '\x1b[A',
+      Down: '\x1b[B',
+      Enter: '\r',
+      'Ctrl+C': '\x03',
+    });
     expect(bracketedPaste('a\nb', true)).toBe('\x1b[200~a\nb\x1b[201~\r');
     // 文本里的结束序列被去掉，不能提前结束粘贴
     expect(bracketedPaste('x\x1b[201~y', false)).toBe('\x1b[200~xy\x1b[201~');
+    expect(bracketedPaste('x\x1b[200~y', false)).toBe('\x1b[200~xy\x1b[201~');
+  });
+});
+
+describe('提交延迟', () => {
+  it('粘贴里有图片路径时等 600 毫秒再回车，其余用默认值', () => {
+    expect(submitDelay('看看 E:/x/uploads/a/1.PNG 这张', 80)).toBe(600);
+    expect(submitDelay('C:/a/b.jpeg', 80)).toBe(600);
+    expect(submitDelay('普通提示词 index.ts', 80)).toBe(80);
+    expect(submitDelay('x.png', 900)).toBe(900);
+  });
+});
+
+describe('打断识别', () => {
+  const PROMPT = '\x1b[2K  \x1b[38;5;246m⎿  Interrupted · What should Claude do instead?\x1b[39m\r\n';
+
+  it('只认打断按键', () => {
+    expect(isInterruptKey('\x1b')).toBe(true);
+    expect(isInterruptKey('\x03')).toBe(true);
+    expect(isInterruptKey('\x1b[A')).toBe(false);
+  });
+
+  it('没有按过 Esc 时不认（重绘出来的旧提示）', () => {
+    const w = new InterruptWatch();
+    expect(w.feed(PROMPT, 0)).toBe(false);
+  });
+
+  it('按 Esc 后窗口内认出提示，跨帧拆开也能认出，只触发一次', () => {
+    const w = new InterruptWatch();
+    w.arm(1000);
+    expect(w.feed('  ⎿  Interrupted \x1b[2m·', 1100)).toBe(false);
+    expect(w.feed(' What should Claude do instead?', 1200)).toBe(true);
+    expect(w.feed(PROMPT, 1300)).toBe(false);
+  });
+
+  it('超过窗口不认', () => {
+    const w = new InterruptWatch();
+    w.arm(0);
+    expect(w.feed(PROMPT, INTERRUPT_WINDOW_MS + 1)).toBe(false);
+    expect(w.armed).toBe(false);
+  });
+});
+
+describe('图片上传', () => {
+  const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]);
+
+  it('保存到 uploads/<sid>/，返回正斜杠绝对路径', () => {
+    process.env.CCREMOTE_HOME = tmp();
+    const p = saveUpload('abc', 'image/png', PNG, new Date(2026, 10, 15, 9, 5, 7));
+    expect(p).toMatch(/\/uploads\/abc\/20261115-090507-[0-9a-f]{6}\.png$/);
+    expect(p).not.toContain('\\');
+    expect(readFileSync(p).equals(PNG)).toBe(true);
+  });
+
+  it('类型不支持、内容和类型不符、空文件都拒绝', () => {
+    process.env.CCREMOTE_HOME = tmp();
+    expect(() => saveUpload('abc', 'text/plain', PNG)).toThrow(/只支持/);
+    expect(() => saveUpload('abc', 'image/jpeg', PNG)).toThrow(/不符/);
+    expect(() => saveUpload('abc', 'image/png', Buffer.alloc(0))).toThrow(/空/);
   });
 });

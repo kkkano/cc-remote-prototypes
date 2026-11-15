@@ -12,6 +12,7 @@ import { dirExists } from '../launch/resolve.ts';
 import { appHome, paths, expandHome } from '../paths.ts';
 import { PtyHost, type Frame } from '../pty/host.ts';
 import { applyHook, applyStatusLine, type HookPayload, type StatusLineInput } from '../state/machine.ts';
+import { InterruptWatch, isInterruptKey } from '../state/interrupt.ts';
 import { cleanupOrphans } from '../state/orphans.ts';
 import { StateWriter, loadState, restoreSessions, type PersistedState } from '../state/store.ts';
 import type { Logger } from '../log.ts';
@@ -24,6 +25,7 @@ interface Entry {
   pty: PtyHost | null;
   pid: number | null;
   runDir: string;
+  watch: InterruptWatch;
 }
 
 export interface ManagerEvents {
@@ -171,11 +173,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const state = loadState(this.opts.stateFile);
     for (const q of state.quotas) this.quotas.set(q.group, q);
     const { sessions, orphans } = restoreSessions(state.sessions, now);
-    for (const s of sessions) this.entries.set(s.info.sid, { info: s.info, secret: '', pty: null, pid: null, runDir: s.runDir });
+    for (const s of sessions) this.entries.set(s.info.sid, { info: s.info, secret: '', pty: null, pid: null, runDir: s.runDir, watch: new InterruptWatch() });
     // 不再登记的会话目录（被裁掉的旧会话、崩溃前没来得及登记的）
-    const runRoot = join(appHome(), 'run');
-    if (existsSync(runRoot)) {
-      for (const d of readdirSync(runRoot)) if (!this.entries.has(d)) rmSync(join(runRoot, d), { recursive: true, force: true });
+    for (const root of [join(appHome(), 'run'), join(appHome(), 'uploads')]) {
+      if (!existsSync(root)) continue;
+      for (const d of readdirSync(root)) if (!this.entries.has(d)) rmSync(join(root, d), { recursive: true, force: true });
     }
     this.save();
     return orphans.map((o) => o.info.sid);
@@ -263,9 +265,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       exitCode: null,
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
-    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir };
+    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, watch: new InterruptWatch() };
     this.entries.set(sid, entry);
-    host.on('frame', (f) => this.emit('frame', sid, f));
+    host.on('frame', (f) => {
+      this.emit('frame', sid, f);
+      const now = Date.now();
+      if (entry.watch.armed && entry.watch.feed(f.data, now) && (entry.info.state === 'running' || entry.info.state === 'needs_confirm')) {
+        // 打断不触发 Stop hook，靠终端提示回到"等你回复"
+        this.opts.log.info('session.interrupted', { sid });
+        this.patch(sid, { state: 'idle', activity: null, lastEventAt: now });
+      }
+    });
     host.on('exit', (e) => {
       this.opts.log.info('session.exit', { sid, exitCode: e.exitCode });
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
@@ -326,8 +336,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   }
 
   write(sid: string, data: string): boolean {
-    const p = this.pty(sid);
-    if (!p?.alive) return false;
+    const e = this.entries.get(sid);
+    const p = e?.pty;
+    if (!e || !p?.alive) return false;
+    if (isInterruptKey(data) && (e.info.state === 'running' || e.info.state === 'needs_confirm')) e.watch.arm(Date.now());
     p.write(data);
     return true;
   }
@@ -343,6 +355,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     e.pty?.dispose();
     this.entries.delete(sid);
     rmSync(e.runDir, { recursive: true, force: true });
+    rmSync(paths.uploads(sid), { recursive: true, force: true });
     this.emit('removed', sid);
     this.save();
   }

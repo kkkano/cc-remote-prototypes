@@ -41,7 +41,7 @@ class Conn {
   private reqId = 0;
   state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [] };
 
-  constructor(private token: string | null) {}
+  constructor(readonly token: string | null) {}
 
   private set(patch: Partial<ConnState>): void {
     this.state = { ...this.state, ...patch };

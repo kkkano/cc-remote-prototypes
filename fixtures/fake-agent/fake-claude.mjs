@@ -2,13 +2,19 @@
 // 测试用的假 claude：读 --settings，按输入触发 http hook，定期调用 statusLine 命令。
 // 输入规则（回车提交）：
 //   /effort <x>      修改 effort（statusLine 里的 effort.level 随之变化）
+//   /model <x>       修改模型（名字含 bad 时不生效，用来测回滚）
+//   /btw <x>         在浮层里回答，不触发 hook、不打断当前任务；Esc 关闭浮层
+//   /compact         上下文降到 1%
 //   /exit            触发 SessionEnd 后退出
+//   其他 /命令        回显 [slash] <命令>，不触发 hook
 //   含 TOOL          触发 PreToolUse(Bash) → PostToolUse
 //   含 ASK           触发 Notification(permission_prompt)，等待 y/n
 //   含 LIMIT         触发 StopFailure(error=rate_limit)
+//   含 SLOW          PreToolUse(Bash sleep) 后等 20 秒；Esc 打断时和真实 claude 一样只打印提示、不触发 Stop
 //   其他             UserPromptSubmit → 回复 "● echo: <文本>" → Stop
+// 设置 FAKE_CLAUDE_INPUT_LOG=<文件> 时，把收到的原始输入追加到文件（E2E 用来断言写入的字节）。
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const opt = (name) => {
@@ -18,7 +24,7 @@ const opt = (name) => {
 const settingsArg = opt('--settings');
 const settings = settingsArg ? JSON.parse(settingsArg.trim().startsWith('{') ? settingsArg : readFileSync(settingsArg, 'utf8')) : {};
 let effort = opt('--effort') ?? 'xhigh';
-const model = opt('--model') ?? 'claude-fake-1';
+let model = opt('--model') ?? 'claude-fake-1';
 const resumed = opt('--resume');
 const sessionId = resumed ?? `fake-${process.pid}-${Date.now()}`;
 let ctx = 3;
@@ -39,6 +45,18 @@ async function fire(event, extra = {}, toolName) {
   for (const g of groups) {
     if (g.matcher && g.matcher !== '*' && toolName && !new RegExp(`^(${g.matcher})$`).test(toolName)) continue;
     for (const h of g.hooks ?? []) {
+      if (h.type === 'command') {
+        // 和真实 claude 一样：命令行交给 shell，输入从 stdin 传入
+        await new Promise((resolve) => {
+          const child = spawn(h.command, { shell: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+          const t = setTimeout(() => child.kill(), (h.timeout ?? 60) * 1000);
+          child.on('close', () => { clearTimeout(t); resolve(); });
+          child.on('error', () => { clearTimeout(t); resolve(); });
+          child.stdin.on('error', () => {});
+          child.stdin.end(JSON.stringify(payload));
+        });
+        continue;
+      }
       if (h.type !== 'http') continue;
       const headers = { 'content-type': 'application/json' };
       for (const [k, v] of Object.entries(h.headers ?? {})) headers[k] = interpolate(String(v), h.allowedEnvVars ?? []);
@@ -84,6 +102,8 @@ let input = '';
 let pasting = false;
 let waitingConfirm = null;
 let busy = false;
+let overlay = false;
+let cancelSlow = null;
 
 async function submit(text) {
   out('\r\n');
@@ -93,13 +113,54 @@ async function submit(text) {
     refreshStatus();
     return;
   }
+  if (text.startsWith('/model ')) {
+    const want = text.slice(7).trim();
+    if (want.includes('bad')) out(`  ⎿  Model '${want}' not found\r\n❯ `);
+    else {
+      model = want;
+      out(`  ⎿  Set model to ${model}\r\n❯ `);
+    }
+    refreshStatus();
+    return;
+  }
+  if (text.startsWith('/btw ')) {
+    overlay = true;
+    out(`  /btw ${text.slice(5)}\r\n    btw: ${text.slice(5)}\r\n    Esc to close\r\n`);
+    return;
+  }
+  if (text === '/compact') {
+    ctx = 1;
+    out('  ⎿  Compacted\r\n❯ ');
+    refreshStatus();
+    return;
+  }
   if (text === '/exit') {
     await fire('SessionEnd', { reason: 'prompt_input_exit' });
     out('bye\r\n');
     process.exit(0);
   }
+  if (text.startsWith('/')) {
+    out(`[slash] ${text}\r\n❯ `);
+    return;
+  }
   busy = true;
   await fire('UserPromptSubmit', { prompt: text });
+  if (text.includes('SLOW')) {
+    await fire('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'sleep 20', description: 'slow' } }, 'Bash');
+    out('● Bash(sleep 20)\r\n');
+    const done = await new Promise((r) => {
+      const t = setTimeout(() => r(true), 20000);
+      cancelSlow = () => {
+        clearTimeout(t);
+        r(false);
+      };
+    });
+    cancelSlow = null;
+    if (!done) {
+      busy = false;
+      return;
+    }
+  }
   if (text.includes('LIMIT')) {
     const resets = Math.floor(Date.now() / 1000) + 5;
     rateLimits = { five_hour: { used_percentage: 100, resets_at: resets }, seven_day: { used_percentage: 40, resets_at: resets + 86400 } };
@@ -127,7 +188,10 @@ async function submit(text) {
   out('❯ ');
 }
 
+const inputLog = process.env.FAKE_CLAUDE_INPUT_LOG;
+
 function onKey(s) {
+  if (inputLog) appendFileSync(inputLog, s);
   if (waitingConfirm) {
     const r = waitingConfirm;
     if (s === 'y' || s === '\r') { waitingConfirm = null; r(true); }
@@ -143,7 +207,12 @@ function onKey(s) {
     const ch = s[i];
     i++;
     if (pasting) { input += ch === '\r' ? '\n' : ch; out(ch === '\r' || ch === '\n' ? '\r\n  ' : ch); continue; }
-    if (ch === '\x1b') { if (busy) out('\r\n  ⎿  Interrupted\r\n❯ '); else out('\r\n[esc]\r\n❯ ' + input); continue; }
+    if (ch === '\x1b') {
+      if (overlay) { overlay = false; out('\r\n[btw closed]\r\n❯ ' + input); }
+      else if (cancelSlow) { out('\r\n  ⎿  Interrupted · What should Claude do instead?\r\n❯ '); cancelSlow(); }
+      else out('\r\n[esc]\r\n❯ ' + input);
+      continue;
+    }
     if (ch === '\x03') { if (input) { input = ''; out('\r\n❯ '); } else { void fire('SessionEnd', { reason: 'ctrl_c' }).then(() => process.exit(0)); } continue; }
     if (ch === '\x7f' || ch === '\b') { if (input) { input = input.slice(0, -1); out('\b \b'); } continue; }
     if (ch === '\t') { out('[tab]'); continue; }

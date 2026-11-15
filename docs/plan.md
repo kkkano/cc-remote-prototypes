@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | M0、M1、M2 已完成（2026-11-15）；下一步：M3 |
+| 状态 | M0 到 M3 已完成（2026-11-15）；下一步：M4 |
 | 依据 | 需求讨论（2026-11-14）、原型 `E:/cc-remote-prototypes/`（主人选定：C 做首页，B 做会话详情） |
 | 项目名 | 工作名 `ccremote`（配置目录 `~/.ccremote/`、命令 `ccremote start`、环境变量前缀 `CCREMOTE_`）；下文仍用 `<app>` 代指，正式定名后全局替换。不用 `ccr`：与 claude-code-router 的命令重名 |
 | 计划位置 | 仓库 `kkkano/cc-remote-prototypes` 的 `docs/plan.md`（本地 `E:/ccremote`） |
@@ -263,7 +263,7 @@
 
 - 注入的 settings 写成文件 `~/.<app>/run/<sid>/settings.json`，用 `--settings <路径>` 传入（Windows 下传 JSON 字符串有引号转义问题）。文件里不放密钥：会话密钥只放在 PTY 进程的环境变量 `<APP>_SECRET` 里，http hook 用 `$VAR` 插值读取，statusLine 中转脚本也从环境变量读取。
 - statusLine 模式下，脚本先把数据发给后台程序（超时 300 毫秒，失败也不影响），再用同一份输入去执行用户原来的 statusLine 命令。原命令按 Claude Code 的设置优先级查找：项目设置、`config_dir/settings.json`。找不到就输出一行简单的状态栏。
-- M0 已实测（`docs/spikes.md`）：hooks 与用户已有的合并执行；statusLine 被覆盖（所以中转脚本要调用原命令）；http hook 可用且没有子进程开销。
+- M0 已实测（`docs/spikes.md`）：hooks 与用户已有的合并执行；statusLine 被覆盖（所以中转脚本要调用原命令）；http hook 可用且没有子进程开销。M3 修正：真实 claude 不给 `SessionStart`、`SessionEnd` 发 http hook，这两个事件用 command hook（中转脚本的 `hook` 模式），其余仍是 http。
 - launch 层内置清除继承的会话标记：`CLAUDECODE`、`CLAUDE_CODE_CHILD_SESSION`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_MESSAGING_*`、`CLAUDE_PID`、`CLAUDE_EFFORT` 等。否则从 Claude 会话里启动的后台程序会让子会话不保存记录（S5 实测）。
 - 首次进入目录会出现工作区信任提示，默认选项是"退出"。状态机把"PTY 有输出但 5 秒内没收到 SessionStart"标记为 `starting`，卡片提示"可能在等信任确认，点进去按 ↓ ⏎"。
 
@@ -388,6 +388,15 @@
 - 手动：真实 claude 上把原型 B 演示过的操作逐个跑一遍。
 
 **完成标准**：原型 B 里的每个控件都有真实效果，而且有对应的自动化测试或手动记录。
+
+**完成记录（2026-11-15）**
+
+- 自动化：55 个单元和集成测试（新增 6.7 节按键逐行、打断识别、图片上传校验、提交延迟、发送内容拼装、乐观更新回滚、更多命令排序；集成测试覆盖 btw 不改状态、Esc 打断回到等你回复、换模型、压缩、上传和随会话删除）；9 个 Playwright E2E（390×844 触屏视口 + fake-agent，用本机 Chrome）：拖动 effort 只在松手时发一次 `/effort high`、btw 发出 `/btw …`、多行只提交一次、停止按钮发 Esc 打断、模型切换确认与 20 秒回滚、更多命令搜索发送、图片上传插入路径、草稿刷新恢复与历史回填、长按复制一屏文字。
+- 手动（真实 claude haiku，手机视口）：effort low → medium 0.3 秒确认；ping 任务中点停止，0.2 秒回到等你回复；任务运行中 btw 问 3+4 得到 7，Esc 关闭浮层后任务照常完成；切 sonnet 时终端弹出确认，按 ⏎ 后 0.2 秒确认；上传截图后一键发送，claude 读图并正确描述；压缩后上下文 3% → 0%；长按弹出 33 行屏幕文字。
+- 真机发现并修复：SessionStart 改用 command hook（之前真实 claude 永远停在"启动中"直到第一次提问）；Esc 打断靠终端提示回到等你回复；含图片路径的粘贴 600 毫秒后再回车。细节见 `docs/spikes.md` 的 M3 补测。
+- 调整：effort 确认超时用 8 秒（statusLine 最慢 5 秒刷新一次），模型用 20 秒（要等用户在终端里确认）。
+- 移到 M5：续跑条的"改策略、取消"按钮（协议里的 `limit.policy`、`limit.cancel` 随续跑功能一起做）；M3 的续跑条只显示倒计时和恢复时间。
+- 待真机：iOS Safari 软键盘（用 visualViewport 对齐，安卓靠 `interactive-widget=resizes-content`）在 M4 手机远程访问时验证。
 
 ### M4 远程访问、配对、PWA、推送（4 到 5 天）
 
