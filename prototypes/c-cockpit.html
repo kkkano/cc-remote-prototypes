@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#11111b">
+<title>原型 C：驾驶舱式</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  .screens { flex: 1; position: relative; overflow: hidden; }
+  .screen { position: absolute; inset: 0; overflow: auto; display: flex; flex-direction: column; background: var(--crust); transition: transform .28s cubic-bezier(.2, .8, .2, 1); }
+  .screen > * { flex-shrink: 0; }
+  .focus { transform: translateX(100%); }
+  .screens.in .focus { transform: none; }
+  .screens.in .home { transform: translateX(-24%); }
+
+  .home-head { display: flex; align-items: flex-end; justify-content: space-between; padding: 8px 20px 4px; }
+  .home-head h1 { margin: 0; font-size: 28px; font-weight: 750; letter-spacing: -.01em; }
+  .home-head p { margin: 2px 0 0; color: var(--sub0); font-size: 14px; }
+  .new { border: 0; border-radius: 14px; padding: 10px 14px; background: var(--mauve); color: var(--crust); font-weight: 700; display: inline-flex; align-items: center; gap: 4px; }
+  .sec { font-size: 13px; color: var(--ov2); margin: 18px 20px 8px; }
+
+  /* 本原型最显眼的部分：按账号显示的额度仪表 */
+  .gauges { display: flex; gap: 10px; padding: 0 20px 4px; overflow-x: auto; scrollbar-width: none; }
+  .gauge { flex: none; width: 150px; padding: 12px 12px 10px; border-radius: 20px; background: var(--base); }
+  .gauge .name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gauge svg { display: block; margin: 8px auto 6px; }
+  .gauge .arc { transition: stroke-dasharray 1.1s cubic-bezier(.3, .7, .2, 1); }
+  .gauge .big { font-family: var(--mono); font-size: 20px; fill: var(--text); }
+  .gauge .small { font-size: 10px; fill: var(--ov2); }
+  .gauge .legend { display: grid; gap: 2px; font-size: 12px; color: var(--sub0); }
+  .gauge .legend b { font-family: var(--mono); font-weight: 500; }
+  .gauge.none .legend { color: var(--ov2); }
+
+  .cards { display: grid; gap: 10px; padding: 0 14px 24px; }
+  .card { position: relative; text-align: left; border: 0; width: 100%; background: var(--mantle); border-radius: 18px; padding: 14px 14px 12px 18px; display: grid; gap: 6px; }
+  .card::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px; border-radius: 0 3px 3px 0; background: var(--c); }
+  .card .h { display: flex; align-items: center; gap: 8px; }
+  .card .title { font-size: 17px; font-weight: 700; }
+  .pill { margin-left: auto; font-size: 12px; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--pc) 16%, transparent); color: var(--pc); white-space: nowrap; }
+  .card .sub { font-size: 12px; color: var(--ov2); font-family: var(--mono); }
+  .card .act { font-size: 14px; color: var(--sub0); }
+  .card .act code { font-family: var(--mono); color: var(--text); font-size: 13px; }
+  .card .metrics { display: flex; gap: 14px; font-size: 12px; color: var(--ov2); align-items: center; }
+  .card .metrics .bar { font-size: 10px; }
+  .card .metrics span[data-cache] { font-family: var(--mono); }
+  .card.limited { background: color-mix(in srgb, var(--peach) 7%, var(--mantle)); }
+  .wait { display: flex; align-items: baseline; gap: 8px; }
+  .wait .cd { font-family: var(--mono); font-size: 26px; color: var(--peach); letter-spacing: -.02em; }
+  .wait span:last-child { color: var(--sub0); font-size: 14px; }
+  .card .btns { display: flex; gap: 8px; margin-top: 2px; }
+  .card .btns button { border: 1px solid var(--s1); background: none; border-radius: 10px; padding: 6px 12px; font-size: 13px; }
+  .card { cursor: pointer; }
+
+  /* 会话详情：只放“现在在干嘛”和“最后说了什么”，完整记录按需展开 */
+  .focus-head { display: flex; align-items: center; gap: 6px; padding: 4px 12px 6px 4px; }
+  .back { border: 0; background: none; width: 40px; height: 40px; display: grid; place-items: center; color: var(--agent); }
+  .focus-head h2 { margin: 0; font-size: 18px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .panel { margin: 0 14px 10px; padding: 14px; border-radius: 18px; background: var(--mantle); }
+  .panel h3 { margin: 0 0 6px; font-size: 13px; color: var(--ov2); font-weight: 500; }
+  .now { display: flex; align-items: center; gap: 10px; }
+  .spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--s1); border-top-color: var(--agent); animation: spin .9s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .now code { font-family: var(--mono); font-size: 14px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .now .el { font-family: var(--mono); color: var(--ov2); font-size: 13px; }
+  .reply { font-size: 15px; line-height: 1.7; margin: 0; }
+  .reply code { font-family: var(--mono); font-size: 13px; color: var(--peach); }
+  .more-log { margin-top: 10px; font-family: var(--mono); font-size: 12px; color: var(--sub0); white-space: pre-wrap; }
+  .links { display: flex; gap: 14px; margin-top: 10px; }
+  .links button { border: 0; background: none; padding: 0; color: var(--agent); font-size: 14px; }
+  .controls { display: grid; gap: 12px; }
+  .ctl-row { display: flex; gap: 8px; }
+  .ctl { flex: 1; min-width: 0; border: 1px solid var(--s1); background: var(--base); border-radius: 14px; padding: 10px 8px; font-size: 13px; display: grid; justify-items: center; gap: 2px; }
+  .ctl b { font-family: var(--mono); font-weight: 500; font-size: 13px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sub0); }
+  .ctl.hot { border-color: var(--red); } .ctl.hot b { color: var(--red); }
+  .focus .composer { margin: auto 14px 14px; padding-top: 4px; }
+</style>
+</head>
+<body data-variant="c">
+<div class="stage">
+  <div class="phone">
+    <div class="sysbar" aria-hidden="true"><span>14:32</span><span>5G 82%</span></div>
+    <div class="screens">
+      <section class="screen home" aria-label="总览">
+        <header class="home-head">
+          <div><h1>3 个会话</h1><p>1 个等你回复，1 个在等额度</p></div>
+          <button class="new" type="button"><span data-icon="plus"></span>新会话</button>
+        </header>
+        <div class="sec">额度（按账号）</div>
+        <div class="gauges"></div>
+        <div class="sec">会话</div>
+        <div class="cards"></div>
+      </section>
+
+      <section class="screen focus" aria-label="会话详情">
+        <header class="focus-head">
+          <button class="back" type="button" aria-label="返回总览" data-icon="back"></button>
+          <h2></h2><span class="pill"></span>
+        </header>
+        <div class="panel"><h3>现在</h3><div class="now"></div></div>
+        <div class="panel"><h3>最后一条回复</h3><p class="reply"></p><div class="more-log" hidden></div>
+          <div class="links"><button type="button" data-act="log">展开完整记录</button><button type="button" data-act="term">切到终端视图</button></div></div>
+        <div class="panel controls">
+          <div class="effort-slot"></div>
+          <div class="ctl-row">
+            <button class="ctl model" type="button">模型<b></b></button>
+            <button class="ctl compact" type="button">压缩<b></b></button>
+            <button class="ctl" type="button" data-act="more">更多<b>命令</b></button>
+          </div>
+        </div>
+        <form class="composer-slot"></form>
+      </section>
+    </div>
+  </div>
+
+  <aside class="arch">
+    <nav class="nav"><a href="index.html">总览</a><a href="a-chat.html">A 对话式</a><a href="b-terminal.html">B 终端式</a><a href="c-cockpit.html" aria-current="page">C 驾驶舱式</a></nav>
+    <h1>C 驾驶舱式</h1>
+    <p class="lede">打开先看全局：每个账号额度还剩多少、几个会话各在干嘛、哪个在等我。点进某个会话，只给“现在在干嘛”和“最后说了什么”，需要细看再展开。</p>
+
+    <h2>数据怎么流</h2>
+    <div class="flow">
+      <div class="node">手机：总览（额度仪表、会话卡片）和会话详情</div>
+      <div class="edge">后台程序推送的是“会话状态”，不是整屏内容</div>
+      <div class="node heavy"><b>会话状态机和调度</b>：每个会话处于运行中 / 等你回复 / 需要确认 / 额度用尽 / 已退出之一，由 hooks（Stop、StopFailure、Notification、UserPromptSubmit）驱动；额度续跑的计时器也在这里</div>
+      <div class="edge">额度按账号汇总，来自各会话的 statusLine</div>
+      <div class="node">详情页的完整记录：复用 A 的解析，或直接切到 B 的终端视图</div>
+    </div>
+
+    <h2>好在哪</h2>
+    <ul>
+      <li>多会话、多账号额度、额度续跑最直观，正好对上主人 claude / ccc / ccb / codex 并用的习惯</li>
+      <li>推送通知点进来，直接落在要处理的那个会话</li>
+      <li>状态机本来就是额度续跑、推送必须做的，不算额外工作</li>
+    </ul>
+    <h2>代价</h2>
+    <ul>
+      <li>深度阅读回复不如 A，需要展开或切终端</li>
+      <li>状态判断要靠 hooks 打得准，Codex 那边的事件要单独适配</li>
+    </ul>
+    <h2>像谁</h2>
+    <p>MindFS 任务看板的轻量版、Orca 的 Agent 看板</p>
+    <h2>开发量</h2>
+    <div class="cost"><span class="pips"><span class="on"></span><span class="on"></span><span class="on"></span><span></span><span></span></span>三档（五档里）；详情页用 B 的终端视图时接近两档</div>
+  </aside>
+</div>
+
+<script src="shared.js"></script>
+<script>
+  const COLORS = { claude: 'var(--mauve)', codex: 'var(--teal)' };
+  const PILL = { running: 'var(--mauve)', idle: 'var(--green)', limited: 'var(--peach)' };
+  const HEATC = { ok: 'var(--green)', warm: 'var(--yellow)', hot: 'var(--red)' };
+  const ACCOUNTS = [
+    { name: '原生账号 C', five: 62, fiveNote: '1 小时 12 分后重置', seven: 31, sevenNote: '4 天后重置' },
+    { name: '原生账号 B', five: 100, fiveNote: '15:40 恢复', seven: 48, sevenNote: '5 天后重置' },
+    { name: 'codex·air-outer', none: true },
+  ];
+  const REPLIES = {
+    finsight: { text: '已加 <code>lazyWithRetry</code>：分包加载失败先重试一次，再失败显示错误页。正在跑 web 的测试。',
+      log: '● Read src/router/index.ts\n● Search lazy\\( 14 处\n● Update src/router/lazy.ts +18 −3\n● Bash pnpm test --filter web …' },
+    legal: { text: '条形图改好了，按金额降序，金额用万元显示；charts 的 6 个测试都过了。', log: '• Edit src/charts/contract-type.tsx\n• pnpm vitest run charts ✓ 6 passed' },
+    blog: { text: '读完了 1103.md，读 1110.md 时 5 小时额度用完。恢复后会接着合并。', log: '● Read content/drafts/1103.md\n● Read content/drafts/1110.md  └ session limit' },
+  };
+  let cur = SESSIONS[0], elapsed = 64, cancelled = false;
+
+  function ring(a) {
+    const C = 'transform="rotate(-90 50 50)" pathLength="100" fill="none" stroke-linecap="round"';
+    if (a.none) return `<svg width="92" height="92" viewBox="0 0 100 100" aria-hidden="true">
+      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--s1)" stroke-width="8" stroke-dasharray="2 4"/>
+      <text x="50" y="56" text-anchor="middle" class="big" style="font-size:16px;fill:var(--ov2)">无数据</text></svg>`;
+    return `<svg width="92" height="92" viewBox="0 0 100 100" role="img" aria-label="5 小时额度 ${a.five}%，7 天额度 ${a.seven}%">
+      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--s0)" stroke-width="8"/>
+      <circle class="arc" cx="50" cy="50" r="42" stroke="${HEATC[heat(a.five)]}" stroke-width="8" stroke-dasharray="0 100" data-p="${a.five}" ${C}/>
+      <circle cx="50" cy="50" r="30" fill="none" stroke="var(--s0)" stroke-width="6"/>
+      <circle class="arc" cx="50" cy="50" r="30" stroke="${HEATC[heat(a.seven)]}" stroke-width="6" stroke-dasharray="0 100" data-p="${a.seven}" ${C} opacity=".75"/>
+      <text x="50" y="54" text-anchor="middle" class="big">${a.five}%</text><text x="50" y="67" text-anchor="middle" class="small">5h</text></svg>`;
+  }
+  function paintGauges() {
+    $('.gauges').innerHTML = ACCOUNTS.map((a) => `<div class="gauge ${a.none ? 'none' : ''}"><div class="name">${esc(a.name)}</div>${ring(a)}
+      <div class="legend">${a.none ? '<span>线路不提供额度数据</span><span>上下文照常显示</span>'
+        : `<span><b class="${heat(a.five)}">5h ${a.five}%</b> ${esc(a.fiveNote)}</span><span><b class="${heat(a.seven)}">7d ${a.seven}%</b> ${esc(a.sevenNote)}</span>`}</div></div>`).join('');
+    // 只在打开页面时画一次圈
+    requestAnimationFrame(() => requestAnimationFrame(() => $$('.arc').forEach((c) => c.setAttribute('stroke-dasharray', `${c.dataset.p} 100`))));
+  }
+
+  function cardHTML(s) {
+    const head = `<div class="h"><span class="title">${esc(s.title)}</span><span class="pill" style="--pc:${PILL[s.state]}">${STATE_LABEL[s.state]}</span></div>
+      <div class="sub">${esc(s.profile)}，${esc(s.model)}</div>`;
+    if (s.state === 'limited') return head + (cancelled
+      ? `<div class="act">已取消自动继续，额度 15:40 恢复</div><div class="btns"><button type="button" data-lim="resume">恢复自动继续</button></div>`
+      : `<div class="wait"><span class="cd" data-countdown="${s.resetIn}"></span><span>${strategyText()}</span></div>
+         <div class="btns"><button type="button" data-lim="strategy">改策略</button><button type="button" data-lim="cancel">取消</button></div>`);
+    const act = s.state === 'running' ? `正在运行 <code>${esc(s.activity)}</code>` : esc(s.activity);
+    return head + `<div class="act">${act}</div><div class="metrics"><span>上下文 ${bar(s.ctx, 6)} <span class="${heat(s.ctx)}">${s.ctx}%</span></span>
+      ${s.cache != null ? `<span>缓存 <span data-cache="${s.cache}"></span></span>` : ''}</div>`;
+  }
+  const strategyText = () => SESSIONS[2].strategy === 'wait' ? '后自动发送“继续”' : `后${STRATEGIES[SESSIONS[2].strategy].name}`;
+  function paintCards() {
+    $('.cards').innerHTML = SESSIONS.map((s) => `<div class="card ${s.state}" tabindex="0" role="group" aria-label="${esc(s.title)}，${STATE_LABEL[s.state]}" data-id="${s.id}" style="--c:${COLORS[s.agent]}">${cardHTML(s)}</div>`).join('');
+    paintTimers(false);
+  }
+
+  function paintFocus() {
+    const s = cur, r = REPLIES[s.id];
+    phone().style.setProperty('--agent', COLORS[s.agent]);
+    $('.focus-head h2').textContent = s.title;
+    const pill = $('.focus-head .pill'); pill.textContent = STATE_LABEL[s.state]; pill.style.setProperty('--pc', PILL[s.state]);
+    $('.now').innerHTML = s.state === 'running' ? `<span class="spin"></span><code>${esc(s.activity)}</code><span class="el">${elapsed}s</span>`
+      : s.state === 'limited' ? `<span><span class="mono warn" data-countdown="${s.resetIn}"></span> ${strategyText()}</span>` : esc(s.activity);
+    $('.reply').innerHTML = r.text; $('.more-log').textContent = r.log; $('.more-log').hidden = true;
+    $('[data-act="log"]').textContent = '展开完整记录';
+    $('.ctl.model b').textContent = s.agent === 'codex' ? s.model : APP.model.replace('claude-', '');
+    $('.ctl.compact b').textContent = `${s.ctx}%`; $('.ctl.compact').classList.toggle('hot', s.ctx >= 80);
+    paintTimers(false);
+  }
+
+  setInterval(() => {
+    SESSIONS.forEach((s) => { if (s.resetIn > 0) s.resetIn--; if (s.cache > 0) s.cache--; });
+    if (cur.state === 'running') { elapsed++; const el = $('.now .el'); if (el) el.textContent = `${elapsed}s`; }
+  }, 1000);
+
+  $('.cards').addEventListener('click', (e) => {
+    const lim = e.target.closest('[data-lim]')?.dataset.lim;
+    if (lim === 'cancel') { cancelled = true; toast('已取消自动继续'); return paintCards(); }
+    if (lim === 'resume') { cancelled = false; return paintCards(); }
+    if (lim === 'strategy') return openStrategySheet(SESSIONS[2].strategy, (k) => { SESSIONS[2].strategy = k; paintCards(); });
+    const card = e.target.closest('.card'); if (!card) return;
+    cur = SESSIONS.find((s) => s.id === card.dataset.id); paintFocus(); composer.refresh();
+    $('.screens').classList.add('in'); $('.focus').scrollTop = 0;
+  });
+  $('.cards').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.classList.contains('card')) e.target.click(); });
+  $('.back').onclick = () => { $('.screens').classList.remove('in'); phone().style.removeProperty('--agent'); paintCards(); };
+  $('.new').onclick = openNewSessionSheet;
+  $('[data-act="log"]').onclick = (e) => { const l = $('.more-log'); l.hidden = !l.hidden; e.target.textContent = l.hidden ? '展开完整记录' : '收起'; };
+  $('[data-act="term"]').onclick = () => toast('切到终端视图（见原型 B）');
+  $('.ctl.model').onclick = () => (cur.agent === 'codex' ? toast('Codex 的模型选择同样做成列表') : openModelSheet());
+  $('.ctl.compact').onclick = () => { send('/compact'); cur.ctx = 18; paintFocus(); };
+  $('[data-act="more"]').onclick = openMoreSheet;
+  mountEffort($('.effort-slot'));
+  onState(() => cur && paintFocus());
+
+  const composer = mountComposer($('.composer-slot'), {
+    placeholder: '回复这个会话',
+    isRunning: () => cur.state === 'running',
+    onStop: () => { cur.state = 'idle'; cur.activity = '已打断，等你回复'; paintFocus(); },
+    onSubmit: () => toast(cur.state === 'running' ? '已发送，Claude 会在当前步骤后读到' : '已发送'),
+  });
+  paintGauges(); paintCards();
+</script>
+</body>
+</html>

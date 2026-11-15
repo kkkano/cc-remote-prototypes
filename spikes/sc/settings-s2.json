@@ -1,0 +1,12 @@
+{
+  "statusLine": { "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli statusline", "refreshInterval": 5 },
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-SessionStart" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-UserPromptSubmit" }] }],
+    "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-PreToolUse" }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-Notification" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-Stop" }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-StopFailure" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" cli-SessionEnd" }] }]
+  }
+}

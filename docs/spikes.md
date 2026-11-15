@@ -1,0 +1,92 @@
+# M0 技术验证记录
+
+| 项 | 内容 |
+|---|---|
+| 日期 | 2026-11-15 |
+| 环境 | Windows 11 22631、Node 24.14.1、pnpm 10.33.0、Claude Code 2.1.322（原生 `claude.exe`）、codex-cli 0.166.0 |
+| 脚本 | `spikes/pty-run.mjs`（ConPTY + headless xterm 驱动）、`spikes/probe.mjs`（记录 hook / statusLine 输入）、`spikes/fakesrv.mjs`（假 API + http hook 接收端） |
+| 场景 | `spikes/sc/*.json`；原始输出写在 `spikes/out/`（不入库） |
+
+## 结论一览
+
+| 编号 | 结论 | 对计划的影响 |
+|---|---|---|
+| S1 | ✅ `node-pty@1.1.0` 自带 `win32-x64`、`win32-arm64`、`darwin-*` 预编译包，`npm i` 8 秒完成，未触发编译 | Linux 无预编译包，需要 build-essential；文档写明 |
+| S2 | ✅ `--settings` 里的 `statusLine` **覆盖**用户自己的 statusLine | 中转脚本必须再执行用户原来的命令（计划原方案成立） |
+| S3 | ✅ `--settings` 里的 hooks 与用户、项目的 hooks **合并**，都会执行 | 零侵入方案成立 |
+| S4 | ✅ 支持 `type: "http"` hook，`headers` 支持 `$VAR` 插值（需 `allowedEnvVars`）。http hook 比 command hook 早约 90 ms 到达；本机 node 冷启动约 100 ms | **hooks 全部改用 http 类型**，不再需要 hook 中转脚本；只有 statusLine 仍用命令 |
+| S5 | ✅ `StopFailure` 拿到真实数据：`error: "rate_limit"`、`last_assistant_message: "You've hit your 5-hour limit · resets 2:40am (America/Los_Angeles)"`；随后的 statusLine 带 `rate_limits.five_hour.used_percentage=100` 和精确的 `resets_at`（Unix 秒） | 续跑方案成立；见下文"官方自动继续" |
+| S5 | ⚠️ `Notification(permission_prompt)` 与 `idle_prompt` 未触发到：主人的 allow 规则放行了 Bash `echo` 和 Write；空闲 75 秒未收到 `idle_prompt` | M2 用 fake-agent 覆盖；真机验收时用 `--permission-mode default` 加需要确认的命令再测 |
+| S6 | ✅ bracketed paste 的两行提示词停在输入框里，`\r` 后只提交一次；空闲时写入 `/effort high\r` 立即生效，statusLine 的 `effort.level` 随之变化 | 运行中写入斜杠命令的行为留到 M3 记录 |
+| S7 | ⏸ 未测 | 风险低（Read 工具可读图片；Codex 有 `-i/--image`），M3 实测 |
+| S8 | ✅ `pwsh -NoLogo -Command ccc` 在 ConPTY 中 3 秒内进入 claude 界面（含 profile 加载和 `sync-memory.ps1`） | shell 兜底可行 |
+| S9 | ⏸ 需要主人的手机和远程方案 | M4 前由主人实测 |
+| S10 | ✅ 一条 `-c 'model_providers.x={name=…,base_url=…,env_key=…,wire_api="responses"}'` 加 `-c model_provider=x` 即可定义完整 provider，请求打到了假服务的 `/v1/responses`；rollout 位于 `CODEX_HOME/sessions/YYYY/MM/DD/rollout-<本地时间>-<uuid>.jsonl` | 叠加方案成立 |
+| S11 | ⏸ 未测（30 分钟并发） | M6 开工前做 |
+
+## 关键细节
+
+### 启动
+
+- **工作区信任提示**：在没被信任过的目录启动 claude，会先出现「Quick safety check」，**默认选中的是 "No, exit"**，直接回车会退出。信任之前任何 hook 都不触发。
+  - 详情页按键行的 ↓ ⏎ 能处理，但新会话面板要提示，首页卡片的状态应显示为「等待信任确认」而不是「启动中」。
+  - 信任状态按 `config_dir` 分别保存（`~/.claude` 下主目录未被信任，`~/.ccmaxx-claude` 下已信任）。
+- **必须清除继承的会话标记**：后台程序如果从一个 Claude Code 会话里启动，子进程会继承 `CLAUDECODE`、`CLAUDE_CODE_CHILD_SESSION`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_MESSAGING_*`、`CLAUDE_PID`、`CLAUDE_EFFORT` 等变量。实测带着 `CLAUDE_CODE_CHILD_SESSION` 启动时会提示「Transcript saving is off」，会话记录不保存，`--resume` 也就失效。launch 层要默认清掉这一组变量（不进 Profile，属于内置规则）。
+- **settings.json 的 env 优先于进程环境变量**：主人的 `~/.ccmaxx-claude/settings.json` 的 `env` 里设置了 `ANTHROPIC_BASE_URL` 和 OAuth token，进程环境里的同名变量会被覆盖。`--settings` 里的 `env` 又能覆盖 settings.json。Profile 的 `env` 如果要压过用户 settings，需要写进注入的 `--settings.env`，而不是只设进程环境变量。
+- 用 node-pty 直接启动 `claude.exe`（`node_modules/@anthropic-ai/claude-code/bin/claude.exe`），首字节约 220 ms；`.cmd` 包装脚本要经 `cmd.exe /c`。
+- `--settings` 传文件路径比传 JSON 字符串可靠（Windows 命令行引号转义）。
+
+### hook 数据（2.1.322 实测字段）
+
+| 事件 | 字段 |
+|---|---|
+| 公共 | `session_id`、`transcript_path`、`cwd`、`hook_event_name`；多数事件带 `permission_mode`、`effort.level`、`prompt_id` |
+| `SessionStart` | 启动后约 1 秒内触发（信任之后） |
+| `UserPromptSubmit` | `prompt`（**提示词原文**，后台程序不得记录到日志） |
+| `PreToolUse` | `tool_name`、`tool_input`（Bash 有 `command`、`description`；Write 有 `file_path`、`content`） |
+| `PostToolUse` | 再加 `tool_response`、`duration_ms` |
+| `Stop` | `stop_hook_active`、`last_assistant_message`、`background_tasks`、`session_crons` |
+| `StopFailure` | `error`（实测 `rate_limit`）、`last_assistant_message`；**额度用尽时不会再触发 `Stop`** |
+| `SessionEnd` | `/exit` 后触发 |
+
+### statusLine 数据
+
+- 首次请求前 `context_window.used_percentage` 为空、没有 `rate_limits`；第一次请求后出现 `rate_limits.five_hour/seven_day.{used_percentage, resets_at}`。
+- `prompt_cache` 的字段比预想的多：`warm`、`ttl`（如 `"1h"`）、`expires_at`（Unix 秒）、`hit_ratio`、`cache_write_tokens`、`last_miss_cause`、`recache_tokens_if_cold` 等。首页缓存倒计时直接用 `expires_at`。
+- `refreshInterval: 5` 时每 5 秒调用一次，与是否有请求无关。
+
+### 官方的额度用尽自动继续
+
+交互模式下额度用尽时，claude 自己显示：
+
+```
+⎿  You've hit your 5-hour limit · resets 2:40am (America/Los_Angeles)
+● Usage limit reached · continuing automatically at 2:40am · esc to cancel
+```
+
+所以：
+1. 续跑功能的默认行为改为**跟随官方**：会话进入 `limited` 后显示倒计时并推送；到点后先等官方自动继续（会触发 `UserPromptSubmit`），宽限期（默认 2 分钟）内没有等到，才由后台程序写入"继续"。
+2. 用户在手机上点「取消」时，要往 PTY 写 Esc，同时取消官方的自动继续。
+3. 时区来自 claude 进程的 `TZ`（主人的 settings.json 设成了 `America/Los_Angeles`）。解析文本只是兜底，优先用 statusLine 的 `resets_at`。
+
+### `/effort` 会写成默认值
+
+`/effort high` 的回显是「saved as your default for new sessions」。手机上拖动 effort 条的效果和电脑上手动执行完全一样，会影响该 `config_dir` 之后新开的会话。界面上要提示这一点；只想影响本次会话时，新会话面板用 `--effort` 启动参数（不会写入默认值）。
+
+### Codex
+
+- `-c` 的值按 TOML 解析，一整行内联表就能定义 provider；`env_key` 指定从哪个环境变量取密钥，密钥不需要落盘。
+- 用空的临时 `CODEX_HOME` 也能运行，Codex 会在里面建 `sessions/`、多个 sqlite（`state_5`、`logs_2`、`goals_1`、`memories_1`、`queue_1`、`thread_history_1`）和 `.tmp/plugins-clone-*`。独立 CODEX_HOME 会丢掉主目录的插件、技能和历史，这是 `files` 模式的代价，要在文档里说明。
+- rollout 文件名里的时间是**本地时间**，文件名末尾就是会话 id（uuid v7）。
+- 主人最近 5 份 rollout 的事件分布：`event_msg/task_started`、`task_complete`、`turn_aborted` 可用来驱动状态机；`event_msg/token_count.info` 有 `total_token_usage`、`last_token_usage`、`model_context_window`；`rate_limits` 有 `primary`、`secondary`、`rate_limit_reached_type`（中转下都是 null）。样本中没有审批事件（主人平时不开审批），审批状态的映射留到 M6 用 fake-codex 和官方登录实测。
+- `codex exec` 访问不到服务时会重试 5 次，然后报 `stream disconnected before completion`。
+
+## 复现
+
+```bash
+cd spikes && npm i
+node pty-run.mjs sc/s2.json                       # S2/S3/S6
+node fakesrv.mjs 18766 ratelimit & node pty-run.mjs sc/s5.json   # S5 额度用尽
+```
+
+`sc/*.json` 里的 claude 路径、工作目录按本机修改。测试会在 `CLAUDE_CONFIG_DIR/projects/` 下留下几条测试会话记录。

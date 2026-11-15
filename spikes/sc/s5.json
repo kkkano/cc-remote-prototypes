@@ -1,0 +1,16 @@
+{
+  "file": "C:/nvm4w/nodejs/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+  "args": ["--settings", "E:/ccremote/spikes/sc/settings-s5.json", "--model", "haiku"],
+  "cwd": "E:/ccremote/spikes/work",
+  "envClear": ["CLAUDECODE","CLAUDE_CODE_CHILD_SESSION","CLAUDE_CODE_SESSION_ID","CLAUDE_PID","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_MESSAGING_SOCKET","CLAUDE_CODE_MESSAGING_TOKEN","CLAUDE_CODE_SESSION_ATTENDED","CLAUDE_EFFORT","CLAUDE_CODE_EXECPATH","CLAUDE_PLUGIN_DATA","CODEX_COMPANION_SESSION_ID","CODEX_COMPANION_TRANSCRIPT_PATH"],
+  "cols": 100, "rows": 40,
+  "steps": [
+    { "at": 6000, "dump": "start" },
+    { "at": 6500, "write": "\u001b[200~say hi\u001b[201~" },
+    { "at": 7300, "write": "\r" },
+    { "at": 30000, "dump": "after-limit" },
+    { "at": 31000, "write": "/exit\r" }
+  ],
+  "end": 35000, "tail": 30,
+  "out": "E:/ccremote/spikes/out/s5.json"
+}

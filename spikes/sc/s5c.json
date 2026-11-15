@@ -1,0 +1,56 @@
+{
+ "file": "C:/nvm4w/nodejs/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+ "args": [
+  "--settings",
+  "E:/ccremote/spikes/sc/settings-s5b.json",
+  "--model",
+  "haiku",
+  "--effort",
+  "low",
+  "--permission-mode",
+  "default"
+ ],
+ "cwd": "E:/ccremote/spikes/work",
+ "envClear": [
+  "CLAUDECODE",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_PID",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_EFFORT"
+ ],
+ "cols": 100,
+ "rows": 40,
+ "steps": [
+  {
+   "at": 6000,
+   "write": "\u001b[200~Use the Write tool to create spike.txt containing ok\u001b[201~"
+  },
+  {
+   "at": 6800,
+   "write": "\r"
+  },
+  {
+   "at": 22000,
+   "dump": "perm"
+  },
+  {
+   "at": 22500,
+   "write": "\u001b"
+  },
+  {
+   "at": 26000,
+   "dump": "after-esc"
+  },
+  {
+   "at": 27000,
+   "write": "/exit\r"
+  }
+ ],
+ "end": 31000,
+ "tail": 25,
+ "out": "E:/ccremote/spikes/out/s5b.json"
+}

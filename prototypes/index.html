@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#11111b">
+<title>手机遥控 Claude Code：三个原型</title>
+<link rel="stylesheet" href="shared.css">
+<style>
+  body { background: var(--crust); }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 56px 32px 96px; }
+  h1 { font-size: 40px; line-height: 1.15; margin: 0 0 12px; font-weight: 800; letter-spacing: -.02em; max-width: 22em; text-wrap: balance; }
+  .lede { font-size: 17px; color: var(--sub0); max-width: 40em; line-height: 1.7; margin: 0 0 40px; }
+  h2 { font-size: 22px; margin: 64px 0 8px; font-weight: 750; }
+  .h2-note { color: var(--sub0); margin: 0 0 24px; max-width: 44em; line-height: 1.7; }
+
+  /* 共用架构图 */
+  .arch-map { display: grid; grid-template-columns: 180px 40px 180px 40px 1fr 40px 170px; align-items: center; }
+  .blk { border: 1px solid var(--s1); border-radius: 16px; padding: 14px 16px; background: var(--mantle); }
+  .blk h3 { margin: 0 0 4px; font-size: 15px; }
+  .blk p { margin: 0; font-size: 13px; color: var(--sub0); line-height: 1.6; }
+  .wire { height: 2px; background: repeating-linear-gradient(90deg, var(--s2) 0 6px, transparent 6px 10px); }
+  .daemon { border: 1.5px solid var(--mauve); border-radius: 20px; padding: 14px; background: var(--base); }
+  .daemon > h3 { margin: 0 0 10px; font-size: 15px; }
+  .layer { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; padding: 9px 12px; border-radius: 10px; background: var(--mantle); font-size: 13px; color: var(--sub0); }
+  .layer + .layer { margin-top: 6px; }
+  .layer b { color: var(--text); font-weight: 650; margin-right: 6px; }
+  .marks { display: flex; gap: 4px; }
+  .mark { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+  .mA { color: var(--blue); } .mB { color: var(--green); } .mC { color: var(--peach); }
+  .procs .blk + .blk { margin-top: 8px; }
+  @media (max-width: 1000px) { .arch-map { grid-template-columns: 1fr; gap: 10px; } .wire { height: 18px; width: 2px; margin-left: 28px; background: repeating-linear-gradient(180deg, var(--s2) 0 6px, transparent 6px 10px); } }
+
+  /* 三个原型，直接嵌真实页面，可以点 */
+  .variants { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
+  .v .shot { width: 234px; height: 506px; overflow: hidden; border-radius: 30px; box-shadow: 0 0 0 6px #26263a, 0 0 0 7px #3b3b55; margin: 0 auto 22px; }
+  .v iframe { width: 390px; height: 844px; border: 0; transform: scale(.6); transform-origin: 0 0; }
+  .v h3 { margin: 0 0 6px; font-size: 19px; }
+  .v p { margin: 0 0 12px; color: var(--sub0); font-size: 14px; line-height: 1.7; }
+  .v a { color: var(--text); font-weight: 600; text-decoration-color: var(--s2); text-underline-offset: 4px; }
+  .v .cost { margin-bottom: 12px; }
+  .v.a { --agent: var(--blue); } .v.b { --agent: var(--green); } .v.c { --agent: var(--peach); }
+  @media (max-width: 900px) { .variants { grid-template-columns: 1fr; } }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--s0); vertical-align: top; line-height: 1.6; }
+  thead th { color: var(--text); font-size: 15px; border-bottom-color: var(--s1); }
+  tbody th { color: var(--ov2); font-weight: 500; white-space: nowrap; }
+  td { color: var(--sub0); }
+  td.best { color: var(--text); }
+
+  .pick { margin-top: 56px; border-left: 3px solid var(--mauve); padding: 4px 0 4px 20px; max-width: 46em; }
+  .pick h2 { margin: 0 0 10px; }
+  .pick p { color: var(--sub0); line-height: 1.8; margin: 0 0 10px; }
+  .pick b { color: var(--text); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>手机遥控 Claude Code 和 Codex：三个原型</h1>
+  <p class="lede">后台架构三个原型共用，差别只在手机上第一眼看到什么、数据层做多厚。下面先看共用的架构，再挑原型；每个原型都能直接点着试，单独打开还能看到它的架构说明。</p>
+
+  <section aria-label="共用架构">
+    <div class="arch-map">
+      <div class="blk"><h3>手机 PWA</h3><p>iOS 和安卓共用一套，可以添加到主屏幕、收推送</p></div>
+      <div class="wire" aria-hidden="true"></div>
+      <div class="blk"><h3>网络</h3><p>先支持局域网和 Tailscale；二期自建中转。电脑只向外连，不开端口</p></div>
+      <div class="wire" aria-hidden="true"></div>
+      <div class="daemon">
+        <h3>电脑上的后台程序（TypeScript，npm 安装）</h3>
+        <div class="layer"><span><b>启动配置</b>官方登录、中转、多账号；Codex 叠加或整份文件</span><span class="marks"><span class="mark mA">A</span><span class="mark mB">B</span><span class="mark mC">C</span></span></div>
+        <div class="layer"><span><b>终端托管</b>ConPTY 运行原生 claude / codex</span><span class="marks"><span class="mark mA">A</span><span class="mark mB">B 的重心</span><span class="mark mC">C</span></span></div>
+        <div class="layer"><span><b>数据采集</b>启动时注入 statusLine 和 hooks，读会话记录</span><span class="marks"><span class="mark mA">A 最厚</span><span class="mark mC">C</span></span></div>
+        <div class="layer"><span><b>调度</b>会话状态机、额度续跑、防休眠</span><span class="marks"><span class="mark mC">C 的重心</span></span></div>
+        <div class="layer"><span><b>推送</b>Web Push，可选飞书、Telegram</span><span class="marks"><span class="mark mA">A</span><span class="mark mB">B</span><span class="mark mC">C</span></span></div>
+      </div>
+      <div class="wire" aria-hidden="true"></div>
+      <div class="procs"><div class="blk"><h3>claude</h3><p>官方、中转、ccc / ccb 都只是不同的启动配置</p></div><div class="blk"><h3>codex</h3><p>CODEX_HOME 加 -c 叠加</p></div></div>
+    </div>
+  </section>
+
+  <h2>三个原型</h2>
+  <p class="h2-note">三个都实现了同一批需求：effort 拖拽条、模型选择、压缩、btw、更多命令（按主人的使用次数排序）、5h / 7d / 上下文 / 缓存、新会话的启动配置、额度用尽后的续跑策略。</p>
+  <div class="variants">
+    <article class="v a">
+      <div class="shot"><iframe src="a-chat.html" title="原型 A 预览" loading="lazy"></iframe></div>
+      <h3>A 对话式</h3>
+      <p>像聊天 App：回复、工具调用、权限请求都是卡片，终端藏在背后。读得最舒服，但要自己解析会话记录。</p>
+      <div class="cost"><span class="pips"><span class="on"></span><span class="on"></span><span class="on"></span><span class="on"></span><span></span></span>开发量四档</div>
+      <a href="a-chat.html">打开原型 A 和架构说明</a>
+    </article>
+    <article class="v b">
+      <div class="shot"><iframe src="b-terminal.html" title="原型 B 预览" loading="lazy"></iframe></div>
+      <h3>B 终端式</h3>
+      <p>手机上就是那个终端，状态栏也是主人自己的 fufu-statusline；下面一排实体按键加命令坞。最省事、最不怕上游升级，小屏阅读吃力。</p>
+      <div class="cost"><span class="pips"><span class="on"></span><span class="on"></span><span></span><span></span><span></span></span>开发量两档</div>
+      <a href="b-terminal.html">打开原型 B 和架构说明</a>
+    </article>
+    <article class="v c">
+      <div class="shot"><iframe src="c-cockpit.html" title="原型 C 预览" loading="lazy"></iframe></div>
+      <h3>C 驾驶舱式</h3>
+      <p>先看全局：每个账号的额度、几个会话各在干嘛、谁在等你。点进去只看“现在在干嘛”和“最后说了什么”。</p>
+      <div class="cost"><span class="pips"><span class="on"></span><span class="on"></span><span class="on"></span><span></span><span></span></span>开发量三档</div>
+      <a href="c-cockpit.html">打开原型 C 和架构说明</a>
+    </article>
+  </div>
+
+  <h2>怎么选</h2>
+  <table>
+    <thead><tr><th scope="col"></th><th scope="col">A 对话式</th><th scope="col">B 终端式</th><th scope="col">C 驾驶舱式</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">打开第一眼</th><td>当前会话的聊天记录</td><td>当前会话的终端</td><td class="best">所有会话和各账号额度</td></tr>
+      <tr><th scope="row">读长回复</th><td class="best">最舒服</td><td>吃力，会折行</td><td>摘要，可展开</td></tr>
+      <tr><th scope="row">终端里的选单</th><td>要逐个做成界面</td><td class="best">直接按键</td><td>切到终端视图</td></tr>
+      <tr><th scope="row">多会话</th><td>下拉切换</td><td>标签页</td><td class="best">首页一览</td></tr>
+      <tr><th scope="row">额度续跑</th><td>顶部横幅</td><td>终端底部条</td><td class="best">首页卡片倒计时</td></tr>
+      <tr><th scope="row">数据层</th><td>最厚：两套会话记录解析</td><td class="best">最薄：只转发字节流</td><td>中等：会话状态机</td></tr>
+      <tr><th scope="row">上游升级的影响</th><td>改格式就要跟进</td><td class="best">几乎没有</td><td>hooks 变动才受影响</td></tr>
+      <tr><th scope="row">像谁</th><td>Happy、官方 Claude App</td><td>HAPI、Orca</td><td>MindFS 看板、Orca 看板</td></tr>
+    </tbody>
+  </table>
+
+  <div class="pick">
+    <h2>浮浮酱的倾向：C 做首页，B 做会话详情</h2>
+    <p><b>首页用 C 的驾驶舱</b>：主人同时开 claude、ccc、ccb、codex，最常问的是“哪个在等我、额度还剩多少”，而且状态机本来就是额度续跑和推送必须做的。</p>
+    <p><b>点进会话默认用 B 的终端</b>：开发量最小、所有终端交互天然可用，第一版最快能用。</p>
+    <p><b>A 的聊天视图放到 M6</b>，作为会话详情的第三种视图，那时再决定要不要默认用它。</p>
+  </div>
+</div>
+</body>
+</html>
