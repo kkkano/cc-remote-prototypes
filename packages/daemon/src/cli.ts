@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // ccremote 命令行：start / token / pair / devices / password / doctor / profiles (list|check|import)
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -11,12 +12,13 @@ import { webRoot } from './assets.ts';
 import { DeviceStore } from './auth/devices.ts';
 import { PASSWORD_MIN_LENGTH, PasswordLogin, passwordProblem, readPassword, removePassword, setPassword } from './auth/password.ts';
 import { checkProfiles } from './config/check.ts';
-import { importLaunchScript } from './config/importer.ts';
+import { importLaunchScript, type ImportResult } from './config/importer.ts';
+import { importCodexConfigs } from './config/importer-codex.ts';
 import { ConfigError, loadAppConfig, loadProfiles } from './config/load.ts';
 import type { AppConfig, EnvValue } from './config/schema.ts';
 import { resolveSecret, storeKeychainSecret } from './config/secrets.ts';
 import { createLogger } from './log.ts';
-import { appHome, paths } from './paths.ts';
+import { appHome, expandHome, paths } from './paths.ts';
 import { FeishuChannel, WebPushChannel, loadVapid } from './push/channels.ts';
 import { Notifier, type Channel } from './push/notifier.ts';
 import { KeepAwake } from './sched/awake.ts';
@@ -38,6 +40,8 @@ const HELP = `ccremote ${VERSION}
   ccremote profiles check                          校验启动配置（不显示密钥）
   ccremote profiles import <文件> [--write] [--store-secrets]
                                                    从 $env:X=Y 风格的脚本导入启动配置
+  ccremote profiles import-codex [目录] [--write] [--store-secrets]
+                                                   对比 ~/.codex 下的 config*.toml 副本，生成 Codex 启动配置
 
 运行时目录：${appHome()}（可用 CCREMOTE_HOME 覆盖）`;
 
@@ -338,11 +342,24 @@ function cmdProfiles(argv: string[]): number {
     for (const c of items) process.stdout.write(`${c.level === 'ok' ? '✓' : c.level === 'warn' ? '!' : '✗'} [${c.profile}] ${c.text}\n`);
     return items.some((c) => c.level === 'error') ? 1 : 0;
   }
-  if (sub === 'import') {
+  if (sub === 'import' || sub === 'import-codex') {
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { write: { type: 'boolean' }, 'store-secrets': { type: 'boolean' } } });
-    const file = positionals[0];
-    if (!file) throw new ConfigError('用法：ccremote profiles import <文件> [--write] [--store-secrets]');
-    const r = importLaunchScript(readFileSync(file, 'utf8'));
+    let r: ImportResult;
+    if (sub === 'import') {
+      const file = positionals[0];
+      if (!file) throw new ConfigError('用法：ccremote profiles import <文件> [--write] [--store-secrets]');
+      r = importLaunchScript(readFileSync(file, 'utf8'));
+    } else {
+      // 只读：不修改 ~/.codex 里的任何文件
+      const dir = expandHome(positionals[0] ?? process.env.CODEX_HOME ?? '~/.codex');
+      const base = join(dir, 'config.toml');
+      if (!existsSync(base)) throw new ConfigError(`找不到 ${base}`);
+      const copies = readdirSync(dir)
+        .filter((f) => /^config.+\.toml$/i.test(f) && f.toLowerCase() !== 'config.toml')
+        .sort()
+        .map((f) => ({ file: f, text: readFileSync(join(dir, f), 'utf8') }));
+      r = importCodexConfigs(readFileSync(base, 'utf8'), copies);
+    }
     const yaml = stringify({ profiles: r.profiles });
     for (const n of r.notes) process.stderr.write(`提示：${n}\n`);
     if (values['store-secrets']) {

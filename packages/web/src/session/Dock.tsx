@@ -3,7 +3,7 @@
 // 命令等电脑 ack 才算发出；在途时按钮显示“发送中”，再点不会重复发。
 // effort 和模型先乐观显示，再以 statusLine 回报为准；超时没确认就回滚并提示。
 import { useEffect, useState, type ReactNode } from 'react';
-import type { CommandCount, ProfileSummary, SessionInfo } from '@ccremote/protocol';
+import type { AgentKind, CommandCount, ProfileSummary, SessionInfo } from '@ccremote/protocol';
 import { conn, type CmdData } from '../lib/conn.ts';
 import { effortCmd, modelCmd, modelMatches, rankCommands } from '../lib/commands.ts';
 import { useOptimistic } from '../lib/optimistic.ts';
@@ -34,6 +34,7 @@ export interface DockProps {
 
 export function Dock({ session, profile, commands, showRow, panel, onPanel, mode }: DockProps) {
   const sid = session.sid;
+  const codex = session.agent === 'codex';
   const alive = session.state !== 'exited';
   const [effortOpen, setEffortOpen] = useState(false);
   const [sheet, setSheet] = useState<'model' | 'more' | 'buttons' | null>(null);
@@ -78,7 +79,7 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
 
   const commitEffort = (v: string) => {
     if (!v || v === effort) return;
-    void slash(effortCmd(v)).then((ok) => ok && setEffort(v));
+    void slash(effortCmd(v, session.agent, model)).then((ok) => ok && setEffort(v));
   };
   const pickModel = (m: string) => {
     setSheet(null);
@@ -96,7 +97,9 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
   const effortPop = effortOpen && (
     <div className="effort-pop" id="effort-pop">
       <EffortSlider value={drag} onChange={setDrag} onCommit={commitEffort} withDefault={false} pending={effortPending} />
-      <p className="pop-note">松手就发送 /effort；这个值也会成为该账号新会话的默认值。</p>
+      <p className="pop-note">
+        {codex ? '松手就发送 /model … --reasoning=…，只影响这个会话，下一轮生效。' : '松手就发送 /effort；这个值也会成为该账号新会话的默认值。'}
+      </p>
     </div>
   );
 
@@ -118,11 +121,11 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
           </button>
         )}
         {show('usage') && (
-          <button type="button" className={cls('/usage')} disabled={!alive} onClick={() => fire(slash('/usage'))}>
-            /usage
+          <button type="button" className={cls(codex ? '/status' : '/usage')} disabled={!alive} onClick={() => fire(slash(codex ? '/status' : '/usage'))}>
+            {codex ? '/status' : '/usage'}
           </button>
         )}
-        {show('rewind') && (
+        {show('rewind') && !codex && (
           <button type="button" className={cls('/rewind')} disabled={!alive} onClick={() => fire(slash('/rewind'))}>
             /rewind
           </button>
@@ -164,10 +167,23 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
           <ButtonsEditor />
         </Sheet>
       )}
-      {sheet === 'model' && <ModelSheet current={model} profile={profile} onPick={pickModel} onClose={() => setSheet(null)} />}
+      {sheet === 'model' && (
+        <ModelSheet
+          current={model}
+          profile={profile}
+          codex={codex}
+          onPick={pickModel}
+          onPicker={() => {
+            setSheet(null);
+            void slash('/model');
+          }}
+          onClose={() => setSheet(null)}
+        />
+      )}
       {sheet === 'more' && (
         <MoreSheet
           commands={commands}
+          agent={session.agent}
           onPick={(name) => {
             setSheet(null);
             void slash(`/${name}`);
@@ -179,13 +195,35 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
   );
 }
 
-function ModelSheet({ current, profile, onPick, onClose }: { current: string | null; profile: ProfileSummary | undefined; onPick: (m: string) => void; onClose: () => void }) {
+function ModelSheet({
+  current,
+  profile,
+  codex,
+  onPick,
+  onPicker,
+  onClose,
+}: {
+  current: string | null;
+  profile: ProfileSummary | undefined;
+  codex: boolean;
+  onPick: (m: string) => void;
+  onPicker: () => void;
+  onClose: () => void;
+}) {
   const [custom, setCustom] = useState('');
-  const options = [...new Set([profile?.model, current, ...MODEL_ALIASES].filter((m): m is string => !!m))];
+  const options = [...new Set([profile?.model, current, ...(codex ? [] : MODEL_ALIASES)].filter((m): m is string => !!m))];
   // 当前模型已经以完整 id 列出时，不再列它的别名
   const rows = options.filter((m) => m === current || !modelMatches(m, current));
   return (
-    <Sheet title="切换模型" note="会话中途换模型，终端会先问是否切换（要重新读一遍历史，更慢也更费 token），按 ⏎ 确认。新模型也会成为该账号新会话的默认值。" onClose={onClose}>
+    <Sheet
+      title="切换模型"
+      note={
+        codex
+          ? '只影响这个会话，下一轮生效。模型名要在这条线路的模型列表里；不确定时点“在终端里选”，用 codex 自己的列表。'
+          : '会话中途换模型，终端会先问是否切换（要重新读一遍历史，更慢也更费 token），按 ⏎ 确认。新模型也会成为该账号新会话的默认值。'
+      }
+      onClose={onClose}
+    >
       <div role="radiogroup" aria-label="模型" className="profiles">
         {rows.map((m) => (
           <button key={m} type="button" role="radio" aria-checked={modelMatches(m, current)} className="row" onClick={() => onPick(m)}>
@@ -203,18 +241,23 @@ function ModelSheet({ current, profile, onPick, onClose }: { current: string | n
           onPick(custom);
         }}
       >
-        <input value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="其他模型名，如 claude-opus-5-5[1m]" aria-label="其他模型名" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
+        <input value={custom} onChange={(e) => setCustom(e.target.value)} placeholder={codex ? '其他模型名，如 gpt-6-luna' : '其他模型名，如 claude-opus-5-5[1m]'} aria-label="其他模型名" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
         <button type="submit" className="cmd" disabled={!custom.trim()}>
           切换
         </button>
       </form>
+      {codex && (
+        <button type="button" className="cmd picker" onClick={onPicker}>
+          在终端里选
+        </button>
+      )}
     </Sheet>
   );
 }
 
-function MoreSheet({ commands, onPick, onClose }: { commands: CommandCount[]; onPick: (name: string) => void; onClose: () => void }) {
+function MoreSheet({ commands, agent, onPick, onClose }: { commands: CommandCount[]; agent: AgentKind; onPick: (name: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');
-  const rows = rankCommands(commands, q);
+  const rows = rankCommands(commands, q, agent);
   return (
     <Sheet title="更多命令" note="按你用过的次数排序；effort、模型、压缩和 btw 在主界面上。点一下直接发送，要带参数就在输入框里打。" onClose={onClose}>
       <input className="search" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索命令" aria-label="搜索命令" spellCheck={false} autoCapitalize="off" autoCorrect="off" />

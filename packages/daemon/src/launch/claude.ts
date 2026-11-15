@@ -33,7 +33,8 @@ export interface LaunchPlan {
   target: SpawnTarget;
   env: Record<string, string>;
   cwd: string;
-  settings: ClaudeInjectedSettings;
+  /** claude 的 --settings 内容；codex 没有 */
+  settings: ClaudeInjectedSettings | null;
   before: { run: string; timeoutMs: number } | null;
   configDir: string;
   warnings: string[];

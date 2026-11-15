@@ -8,6 +8,7 @@ import { OnLimit, type Profile } from '../config/schema.ts';
 import type { Logger } from '../log.ts';
 import { expandHome } from '../paths.ts';
 import type { SessionManager } from '../session/manager.ts';
+import { codexHomeOf } from '../launch/codex.ts';
 
 /** 续跑后又撞到额度：每次多等这么久 */
 export const RETRY_STEP_S = 300;
@@ -24,9 +25,9 @@ export function defaultStrategy(type: LimitInfo['type'], pol: OnLimit): LimitStr
   return type === 'seven_day' ? pol.seven_day : pol.five_hour;
 }
 
-/** Profile 实际用的 config_dir；null 表示沿用默认（环境变量或 ~/.claude） */
+/** Profile 实际用的会话记录目录；null 表示沿用默认（环境变量或 ~/.claude）。codex 看 CODEX_HOME。 */
 function configDirKey(p: Profile): string | null {
-  const v = p.config_dir ?? (typeof p.env.CLAUDE_CONFIG_DIR === 'string' ? p.env.CLAUDE_CONFIG_DIR : null);
+  const v = p.agent === 'codex' ? codexHomeOf(p) : (p.config_dir ?? (typeof p.env.CLAUDE_CONFIG_DIR === 'string' ? p.env.CLAUDE_CONFIG_DIR : null));
   if (!v) return null;
   const abs = expandHome(v).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? abs.replace(/\//g, '\\').toLowerCase() : abs;
@@ -154,7 +155,9 @@ export class LimitScheduler {
     } else if (info.state === 'exited' && !info.interrupted) {
       next = { ...next, resumeAt: null, reason: '会话已结束' };
     } else {
-      next = { ...next, ...planResume(next, pol, Math.floor(this.now() / 1000), this.o.fallbackDelayS) };
+      // codex 没有官方的自动继续，不需要宽限期
+      const p = info.agent === 'codex' ? { ...pol, grace_seconds: 0 } : pol;
+      next = { ...next, ...planResume(next, p, Math.floor(this.now() / 1000), this.o.fallbackDelayS) };
     }
     if (JSON.stringify(next) !== JSON.stringify(l)) this.mgr.setLimit(sid, next);
     this.updateAwake();
@@ -211,7 +214,7 @@ export class LimitScheduler {
         this.o.notify?.(next, `已换线路继续：${name}`, `${info.profile} 额度用尽，已用 ${l.fallback} 接着跑`);
       } else if (live) {
         await this.submit(sid, pol.resume_prompt);
-        this.o.notify?.(info, `已自动续跑：${name}`, `额度已恢复，claude 没有自己继续，已发送“${pol.resume_prompt}”`);
+        this.o.notify?.(info, `已自动续跑：${name}`, `额度已恢复，${info.agent === 'codex' ? '' : 'claude 没有自己继续，'}已发送“${pol.resume_prompt}”`);
       } else {
         const next = await this.mgr.resume(sid);
         this.hits.set(next.sid, l.retries + 1);

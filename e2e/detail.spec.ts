@@ -19,6 +19,7 @@ async function openDock(page: Page): Promise<void> {
 async function openSession(page: Page): Promise<void> {
   await page.goto(`/#token=${E2E_TOKEN}`);
   await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^fake/ }).click();
   await page.getByLabel('项目目录').fill(E2E_WORK);
   await page.getByRole('button', { name: '启动', exact: true }).click();
   await expect(page).toHaveURL(/#\/s\//);
@@ -215,4 +216,36 @@ test('额度用尽：续跑条显示倒计时和计划，可以改策略、取�
   // 恢复：重新选一个策略
   await bar.getByRole('radio', { name: '等恢复后继续' }).click();
   await expect(bar.locator('.limit-plan')).toContainText('由电脑发');
+});
+
+test('Codex 会话：青色标识；命令坞换成 codex 的命令，effort 用 /model … --reasoning=…，以状态行回报为准', async ({ page }) => {
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^codex-fake/ }).click();
+  await page.getByLabel('项目目录').fill(E2E_WORK);
+  await page.getByRole('button', { name: '启动', exact: true }).click();
+  await expect(page).toHaveURL(/#\/s\//);
+  await expect(screen(page)).toContainText('OpenAI Codex (fake)');
+  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+
+  await page.getByLabel('提示词', { exact: true }).fill('hello codex');
+  await page.getByRole('button', { name: '发送' }).click();
+  await expect.poll(inputLog).toContain('\x1b[200~hello codex\x1b[201~\r');
+  await expect(screen(page)).toContainText('echo: hello codex');
+  await expect(state(page)).toHaveText('等你回复');
+
+  await openDock(page);
+  await expect(page.locator('.dock .cmd', { hasText: '/status' })).toBeVisible();
+  await expect(page.locator('.dock .cmd', { hasText: '/rewind' })).toHaveCount(0);
+  await expect(dockValue(page, 'effort')).toHaveText('medium');
+  await page.locator('.dock .cmd', { hasText: 'effort' }).click();
+  const range = page.locator('.effort-pop input[type="range"]');
+  await range.focus();
+  await page.keyboard.press('ArrowRight'); // medium → high，键盘调整也算松手
+  await expect.poll(inputLog).toContain('/model gpt-fake --reasoning=high\r');
+  await expect(dockValue(page, 'effort')).toHaveText('high');
+  await expect(dockValue(page, 'effort')).not.toHaveClass(/wait/);
+
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await expect(page.locator('.card.agent-codex').first()).toBeVisible();
 });

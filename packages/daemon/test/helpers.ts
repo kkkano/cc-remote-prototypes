@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Profile } from '../src/config/schema.ts';
 
 export const FAKE_CLAUDE = fileURLToPath(new URL('../../../fixtures/fake-agent/fake-claude.mjs', import.meta.url));
+export const FAKE_CODEX = fileURLToPath(new URL('../../../fixtures/fake-agent/fake-codex.mjs', import.meta.url));
 
 export function tmp(prefix = 'ccremote-test-'): string {
   return mkdtempSync(join(tmpdir(), prefix));

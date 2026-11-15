@@ -445,7 +445,7 @@ function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
           <span>额度用尽，还不知道什么时候恢复</span>
         )}
       </div>
-      <div className="limit-plan">{limitPlanText(l, now)}</div>
+      <div className="limit-plan">{limitPlanText(l, now, session.agent)}</div>
       <div className="limit-acts">
         <div className="seg" role="radiogroup" aria-label="额度用尽时">
           {options.map((s) => (

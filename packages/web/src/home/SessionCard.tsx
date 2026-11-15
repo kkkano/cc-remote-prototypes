@@ -49,7 +49,7 @@ function Activity({ s, now }: { s: SessionInfo; now: number }) {
           ) : (
             <div className="act warn-text">额度用尽，还不知道什么时候恢复</div>
           )}
-          <div className="act">{limitPlanText(s.limit, now)}</div>
+          <div className="act">{limitPlanText(s.limit, now, s.agent)}</div>
         </>
       );
     }

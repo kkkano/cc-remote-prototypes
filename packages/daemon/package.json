@@ -27,6 +27,7 @@
     "@xterm/headless": "^6.0.0",
     "node-pty": "1.1.0",
     "qrcode": "^1.5.4",
+    "smol-toml": "^1.9.1",
     "web-push": "^4.0.0",
     "ws": "^8.18.0",
     "yaml": "^2.8.0",

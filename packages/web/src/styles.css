@@ -47,6 +47,7 @@ a { color: var(--blue); }
 .gauges { display: flex; gap: 10px; padding: 0 20px 4px; overflow-x: auto; scrollbar-width: none; }
 .gauge { flex: none; width: 156px; padding: 12px 12px 10px; border-radius: 20px; background: var(--base); }
 .gauge .name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gauge.agent-codex .name { color: var(--agent); }
 .gauge svg { display: block; margin: 8px auto 6px; }
 .gauge .arc { transition: stroke-dasharray 1.1s cubic-bezier(.3, .7, .2, 1); }
 .gauge .big { font-family: var(--mono); font-size: 20px; fill: var(--text); }

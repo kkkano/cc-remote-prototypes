@@ -1,5 +1,5 @@
 // 输入框和命令坞要发给终端的内容。纯函数，单元测试覆盖。
-import type { CommandCount } from '@ccremote/protocol';
+import type { AgentKind, CommandCount } from '@ccremote/protocol';
 
 export type ComposeMode = 'prompt' | 'btw';
 
@@ -22,7 +22,9 @@ export function composeCmd(text: string, mode: ComposeMode): CmdData | null {
   return { kind: 'paste', value: text.replace(/\s+$/, ''), submit: true };
 }
 
-export const effortCmd = (level: string) => `/effort ${level}`;
+/** codex 没有 /effort：用 /model <当前模型> --reasoning=<档位>（只影响本次会话，不写进 config.toml） */
+export const effortCmd = (level: string, agent: AgentKind = 'claude', model: string | null = null) =>
+  agent === 'codex' && model ? `/model ${model} --reasoning=${level}` : `/effort ${level}`;
 export const modelCmd = (model: string) => `/model ${model.trim()}`;
 
 /** 模型名是否对得上：选的是别名（sonnet）时，statusLine 回报的是完整 id（claude-sonnet-5-5） */
@@ -56,6 +58,21 @@ export const BUILTIN_COMMANDS: { name: string; desc: string }[] = [
   { name: 'help', desc: '帮助' },
 ];
 
+/** codex 的内置命令 */
+export const CODEX_COMMANDS: { name: string; desc: string }[] = [
+  { name: 'status', desc: '模型、额度、上下文' },
+  { name: 'diff', desc: '查看改动' },
+  { name: 'review', desc: '审查代码改动' },
+  { name: 'new', desc: '开始新对话' },
+  { name: 'resume', desc: '打开以前的会话' },
+  { name: 'init', desc: '生成 AGENTS.md' },
+  { name: 'permissions', desc: '审批和沙盒' },
+  { name: 'mention', desc: '引用文件' },
+  { name: 'mcp', desc: 'MCP 服务器' },
+  { name: 'logout', desc: '退出登录' },
+  { name: 'quit', desc: '退出 codex' },
+];
+
 const ON_DOCK = new Set(['effort', 'model', 'compact', 'btw']);
 
 export interface CommandRow {
@@ -65,8 +82,11 @@ export interface CommandRow {
 }
 
 /** 更多命令：用过的按次数排在前面，没用过的内置命令接在后面；按名字或说明搜索 */
-export function rankCommands(history: CommandCount[], query = ''): CommandRow[] {
-  const desc = new Map(BUILTIN_COMMANDS.map((c) => [c.name, c.desc]));
+export function rankCommands(history: CommandCount[], query = '', agent: AgentKind = 'claude'): CommandRow[] {
+  // 用过次数来自 claude 的历史记录；codex 只列它自己的内置命令
+  if (agent === 'codex') history = [];
+  const builtin = agent === 'codex' ? CODEX_COMMANDS : BUILTIN_COMMANDS;
+  const desc = new Map(builtin.map((c) => [c.name, c.desc]));
   const rows: CommandRow[] = [];
   const seen = new Set<string>();
   for (const h of [...history].sort((a, b) => b.count - a.count)) {
@@ -74,7 +94,7 @@ export function rankCommands(history: CommandCount[], query = ''): CommandRow[] 
     seen.add(h.name);
     rows.push({ name: h.name, count: h.count, desc: desc.get(h.name) ?? '' });
   }
-  for (const c of BUILTIN_COMMANDS) if (!seen.has(c.name)) rows.push({ name: c.name, count: 0, desc: c.desc });
+  for (const c of builtin) if (!seen.has(c.name)) rows.push({ name: c.name, count: 0, desc: c.desc });
   const q = query.trim().replace(/^\//, '').toLowerCase();
   return q ? rows.filter((r) => r.name.toLowerCase().includes(q) || r.desc.includes(q)) : rows;
 }

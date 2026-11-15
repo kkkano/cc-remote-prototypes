@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）；M5 已完成（2026-11-15）；之后：M6 |
+| 状态 | M0 到 M3 已完成；M4 代码完成，待主人手机实测（S9）；M5、M6 已完成（2026-11-15）；之后：M7 |
 | 依据 | 需求讨论（2026-11-14）、原型 `E:/cc-remote-prototypes/`（主人选定：C 做首页，B 做会话详情） |
 | 项目名 | 工作名 `ccremote`（配置目录 `~/.ccremote/`、命令 `ccremote start`、环境变量前缀 `CCREMOTE_`）；下文仍用 `<app>` 代指，正式定名后全局替换。不用 `ccr`：与 claude-code-router 的命令重名 |
 | 计划位置 | 仓库 `kkkano/cc-remote-prototypes` 的 `docs/plan.md`（本地 `E:/ccremote`） |
@@ -513,6 +513,28 @@
 - 手动：`codex·air-outer`（叠加模式）、`codex·subapi`（整份文件模式）、`codex 官方`（设备码登录）三种 Profile 各跑一个任务。
 
 **完成标准**：Codex 的三种 Profile 在首页和详情页的体验和 Claude 一致（额度数据除外）；用户的 `~/.codex` 没有被修改，用 `diff` 前后对比证明。
+
+**完成记录（2026-11-15）**
+
+- 先跑的验证（真实 codex 0.166 + 假 Responses API `spikes/fakeresp.mjs`，见 docs/spikes.md「M6 补测」）推翻了两个假设：
+  - rollout 里**没有审批事件**，审批只出现在终端里；codex 第一次提交提示词时才创建 rollout 文件。所以"启动完成"和"需要确认"从终端画面认，其余状态由 rollout 驱动。
+  - codex 有 hooks，但每条都要用户先在终端里"信任"才执行（信任记录写在 config.toml），不适合注入，继续用 rollout。
+- S11 不再需要：files 模式不共用 `sessions`，每个 Profile 的历史分开（R15 按备选方案处理）。
+- `launch/codex.ts`：
+  - overlay 按 TOML 点分键转成 `-c`（字符串按 TOML 转义）；模型、effort 也用 `-c`；跳过审批用 `--dangerously-bypass-approvals-and-sandbox`；恢复用 `codex resume <id>`。密钥只进环境变量（provider 的 `env_key`）。
+  - files 模式：`~/.ccremote/codex-homes/<profile>/` 作为 CODEX_HOME，每次启动从 `files.config` / `files.auth` 复制；没给 auth 时保留目录里已有的（设备码登录留下的）。
+  - 默认加 `-c check_for_update_on_startup=false`：启动时的"有新版本"选择框会挡住会话，而且默认选项是"立即更新"，手机上误按回车就会跑安装脚本（真机遇到过）。
+- `ingest/rollout.ts`：轮询 `sessions/` 当天前后的目录，按 `session_meta` 的 cwd 和创建时间认领；同一目录同时开多个 codex 时，文件归启动时间不晚于它、且最晚启动的那个会话。恢复时按文件名里的 id 找，旧内容只回放最后 256 KB（补上下文和模型，不改状态）。按字节找换行再解码，半行和跨块的中文不会切坏。
+- `state/codex.ts`：`task_started` → 运行中（清掉额度计划）；工具调用 → 活动行；`task_complete` → 等你回复，带 `usage_limit_exceeded` → 额度用尽，其他错误 → 出错；`turn_aborted` → 等你回复（并发出"打断"）；`token_count` → 上下文占用和额度（`rate_limits` 按窗口长度分到 5 小时 / 一周，中转线路记为"不提供额度"）。画面：底部出现 "Press enter to confirm or esc to cancel" / "Press enter to continue"（审批、登录）→ 需要确认；启动阶段的选择框（沙盒设置、有新版本）也算；会话中打开 `/model` 选择框不算；回复正文里的问句不算（只看底部几行）。状态行 "GPT-6 Luna low Fast · …" → 模型和 effort（`/model` 切换后立即确认，不等下一轮）。
+- 额度续跑：codex 没有官方自动继续，不等宽限期，到恢复时间就写"继续"；中转线路不知道恢复时间，只通知。备用线路按 CODEX_HOME 判断能不能接上会话记录。
+- 导入器：`ccremote profiles import-codex [目录]` 只读地对比 `config*.toml` 副本和基础 `config.toml`。provider 有差异时定义一个新 provider（沿用副本的全部字段），`experimental_bearer_token` 换成 `env_key` + keychain 引用（`--store-secrets` 写入凭据管理器），输出里没有明文；`projects.*`、`hooks.state.*` 这类 codex 自己维护的键不算差异；副本里少的键会提示。主人的 4 份副本生成 `codex`、`codex-agentrouter-copy`、`codex-api`、`codex-subapi`。
+- 手机：Codex 会话和额度卡片用青色；命令坞的 `/usage` 换成 `/status`、不显示 `/rewind`；effort 拖动发 `/model <当前模型> --reasoning=<档位>`（只影响本次会话，实测不写 config.toml）；模型面板只列启动配置和当前模型，另有"在终端里选"打开 codex 自己的列表；"更多命令"列 codex 的内置命令；续跑条文案不再提"claude 会自己继续"。`profiles check` 会显示 CODEX_HOME、files 文件是否存在、files.config 里是否有明文密钥、overlay 的 env_key 有没有设置。
+- 自动化：新增 `codex.test.ts` 22 个（-c 转义、启动参数、files 模式复制、备用线路、导入器脱敏样本、rollout 映射、画面判断、状态行、rollout 认领/半行/中文/恢复回放；fake-codex 实跑：启动 → 等你回复、运行 → 等你回复、审批、Esc 打断、额度用尽后自动续跑、`/model` 确认、出错、退出后恢复写同一份 rollout、同目录两个会话各认各的）；1 个 E2E（Codex 会话的命令坞和 effort）。合计 117 个单元和集成测试、18 个 E2E。
+- 真机：
+  - 真实 codex + 假 API（`spikes/m6-real.mts`，用点分键定义 provider）：启动 0.4 秒进入等你回复；运行 → 等你回复；审批 → 需要确认 → y；Esc 打断；429 → 额度用尽（中转线路，只通知）；`/quit` → 已退出；恢复后接着写同一份 rollout。
+  - 主人的真实配置（`spikes/m6-live.mts`，各一次很小的请求）：叠加模式（沿用 `~/.codex`，`-c model_reasoning_effort="low"`）和整份文件模式（复制 config.toml 到独立 CODEX_HOME）都走完一轮，模型 gpt-6.1-sol、上下文、"线路不提供额度"都正确；整份文件模式的 rollout 在独立目录里，`~/.codex/sessions` 里没有。空 CODEX_HOME 启动出现登录选择（含 Sign in with Device Code），被认成"需要确认"。
+  - `~/.codex` 前后对比：`config.toml`、3 份副本、`auth.json`、`hooks/hooks.json`、`AGENTS.md`、`local-model-catalog.json` 的 sha256 完全一致；变化的只有 codex 自己的历史和数据库（`history.jsonl`、`session_index.jsonl`、`*.sqlite`），和平时在电脑上用 codex 一样。
+- 未做：官方账号的设备码登录要主人的 ChatGPT 账号，只验证到登录界面；官方线路下的真实额度数据（`rate_limits`）只用 fake-codex 验证过。
 
 ### M7 接手电脑上的会话、打包发布（3 到 5 天）
 

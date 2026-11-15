@@ -10,7 +10,7 @@ import { LimitScheduler } from '../packages/daemon/src/sched/limits.ts';
 import { silentLogger } from '../packages/daemon/src/log.ts';
 import { AppServer } from '../packages/daemon/src/server/server.ts';
 import { SessionManager } from '../packages/daemon/src/session/manager.ts';
-import { fakeProfile } from '../packages/daemon/test/helpers.ts';
+import { FAKE_CODEX, fakeProfile, profile } from '../packages/daemon/test/helpers.ts';
 import { E2E_HOME, E2E_INPUT_LOG, E2E_PASSWORD_FILE, E2E_PORT, E2E_PUSH_LOG, E2E_TOKEN, E2E_WORK } from './env.ts';
 
 rmSync(E2E_HOME, { recursive: true, force: true });
@@ -23,7 +23,10 @@ if (!root) throw new Error('没有网页构建产物，先运行 pnpm build');
 
 const manager = new SessionManager({
   port: E2E_PORT,
-  profiles: [fakeProfile('fake', { config_dir: E2E_HOME, cwd_presets: [E2E_WORK] })],
+  profiles: [
+    fakeProfile('fake', { config_dir: E2E_HOME, cwd_presets: [E2E_WORK] }),
+    profile({ name: 'codex-fake', agent: 'codex', exec: process.execPath, args: [FAKE_CODEX], config_dir: join(E2E_HOME, 'codex'), env: { FAKE_CODEX_INPUT_LOG: E2E_INPUT_LOG }, cwd_presets: [E2E_WORK] }),
+  ],
   log: silentLogger,
 });
 const devices = new DeviceStore({ file: join(E2E_HOME, 'devices.json'), localToken: E2E_TOKEN, idleDays: 30 });

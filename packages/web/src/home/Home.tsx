@@ -28,7 +28,7 @@ export function Home() {
   const [sheet, setSheet] = useState(false);
   const live = st.sessions.filter((s) => s.state !== 'exited');
   const sessions = [...st.sessions].sort((a, b) => ORDER[a.state] - ORDER[b.state] || b.lastEventAt - a.lastEventAt);
-  const groups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id && p.agent === 'claude'));
+  const groups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id));
 
   return (
     <div className="home">
@@ -52,7 +52,7 @@ export function Home() {
           <h2 className="sec">额度（按账号）</h2>
           <div className="gauges">
             {groups.map((g) => (
-              <Gauge key={g.id} group={g} quota={st.quotas[g.id]} now={now} />
+              <Gauge key={g.id} group={g} quota={st.quotas[g.id]} now={now} agent={st.profiles.find((p) => p.quotaGroup === g.id)?.agent} />
             ))}
           </div>
         </>

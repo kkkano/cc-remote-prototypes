@@ -164,6 +164,15 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
     return lines.join('\n');
   }
 
+  /** 当前可见的一屏（不含滚动缓冲），按画面认状态用。 */
+  async viewportText(): Promise<string> {
+    await new Promise<void>((r) => this.term.write('', r));
+    const b = this.term.buffer.active;
+    const lines: string[] = [];
+    for (let i = b.baseY; i < b.baseY + this.rows; i++) lines.push(b.getLine(i)?.translateToString(true) ?? '');
+    return lines.join('\n');
+  }
+
   write(data: string): void {
     if (!this.exited) this.proc.write(data);
   }

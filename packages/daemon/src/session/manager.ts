@@ -8,6 +8,9 @@ import type { CommandCount, LimitInfo, ProfileSummary, QuotaGroupInfo, QuotaSnap
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
+import { buildCodexLaunch } from '../launch/codex.ts';
+import { RolloutRegistry, RolloutTail, type RolloutLine } from '../ingest/rollout.ts';
+import { applyRollout, codexFooter, codexScreenState } from '../state/codex.ts';
 import { dirExists } from '../launch/resolve.ts';
 import { appHome, paths, expandHome } from '../paths.ts';
 import { PtyHost, type Frame } from '../pty/host.ts';
@@ -28,6 +31,12 @@ interface Entry {
   watch: InterruptWatch;
   /** 用户要求结束（stop），退出不算意外 */
   stopRequested?: boolean;
+  /** codex：跟踪 rollout 文件 */
+  tail?: RolloutTail;
+  /** codex：rollout 里有进行中的任务 */
+  turnActive?: boolean;
+  /** codex：按画面认状态的节流计时器 */
+  screenTimer?: NodeJS.Timeout | null;
 }
 
 export interface ManagerEvents {
@@ -119,6 +128,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   private readonly writer: StateWriter | null;
   private readonly outbox: { sid: string; patch: Partial<SessionInfo> }[] = [];
   private emitting = false;
+  /** 已被某个 codex 会话认领的 rollout 文件 */
+  private readonly rollouts = new RolloutRegistry();
   commands: CommandCount[] = [];
   profiles: Profile[];
 
@@ -221,7 +232,6 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   async launch(profileName: string, req: LaunchRequest & { cols?: number; rows?: number }): Promise<SessionInfo> {
     const profile = this.profiles.find((p) => p.name === profileName);
     if (!profile) throw new Error(`没有名为 ${profileName} 的 Profile`);
-    if (profile.agent !== 'claude') throw new Error('Codex 会话在 M6 支持');
     const cwd = expandHome(req.cwd);
     if (!dirExists(cwd)) throw new Error(`目录不存在：${cwd}`);
 
@@ -231,7 +241,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     mkdirSync(runDir, { recursive: true });
     const settingsPath = join(runDir, 'settings.json');
 
-    const build = this.opts.buildPlan ?? buildClaudeLaunch;
+    const build = this.opts.buildPlan ?? (profile.agent === 'codex' ? buildCodexLaunch : buildClaudeLaunch);
     const plan: LaunchPlan = build(profile, { ...req, cwd }, {
       sid,
       secret,
@@ -243,7 +253,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     });
     for (const w of plan.warnings) this.emit('notice', { level: 'warn', text: w });
     // 文件里只有 hook 地址和 statusLine 命令，没有密钥（密钥走环境变量插值）
-    writeFileSync(settingsPath, JSON.stringify(plan.settings, null, 2));
+    if (plan.settings) writeFileSync(settingsPath, JSON.stringify(plan.settings, null, 2));
 
     try {
       if (plan.before) await runBefore(plan.before.run, plan.env, plan.cwd, plan.before.timeoutMs);
@@ -285,8 +295,15 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         this.patch(sid, { state: 'idle', activity: null, lastEventAt: now });
       }
     });
+    if (profile.agent === 'codex') this.watchCodex(entry, plan, now, req.resume ?? null);
     host.on('exit', (e) => {
       this.opts.log.info('session.exit', { sid, exitCode: e.exitCode });
+      if (entry.tail) {
+        // 退出前最后写的几行（task_complete 等）先读完
+        entry.tail.pollNow();
+        entry.tail.stop();
+      }
+      if (entry.screenTimer) clearTimeout(entry.screenTimer);
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
       const already = this.entries.get(sid)?.info.state === 'exited';
       this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
@@ -372,6 +389,58 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (!e) return;
     const { patch, quota } = applyStatusLine(e.info, s, Date.now());
     this.patch(sid, patch);
+    this.applyQuota(quota);
+  }
+
+  // ---------------- codex ----------------
+
+  private watchCodex(entry: Entry, plan: LaunchPlan, since: number, resumeId: string | null): void {
+    const sid = entry.info.sid;
+    const tail = new RolloutTail({ home: plan.configDir, cwd: plan.cwd, since, resumeId, registry: this.rollouts });
+    entry.tail = tail;
+    tail.on('file', (f) => this.opts.log.info('codex.rollout', { sid, file: f }));
+    tail.on('line', (l, replay) => this.onRollout(sid, l, replay));
+    tail.start();
+    // rollout 里没有审批事件，启动完成也要等第一次提交才有文件：从画面认（节流，最多 4 次/秒）
+    entry.pty?.on('frame', () => {
+      if (entry.screenTimer) return;
+      entry.screenTimer = setTimeout(() => {
+        entry.screenTimer = null;
+        const host = entry.pty;
+        if (!host?.alive) return;
+        void host.viewportText().then((text) => {
+          const patch: Partial<SessionInfo> = {};
+          const f = codexFooter(text);
+          if (f && f.model !== entry.info.model) patch.model = f.model;
+          if (f?.effort && f.effort !== entry.info.effort) patch.effort = f.effort;
+          const next = codexScreenState(text, { state: entry.info.state, turnActive: !!entry.turnActive });
+          if (next && next !== entry.info.state) {
+            this.opts.log.info('session.state', { sid, from: entry.info.state, to: next, event: 'screen' });
+            Object.assign(patch, { state: next, ...(next === 'idle' ? { activity: null } : {}), lastEventAt: Date.now() });
+          }
+          this.patch(sid, patch);
+        });
+      }, 250);
+    });
+  }
+
+  onRollout(sid: string, line: RolloutLine, replay = false): void {
+    const e = this.entries.get(sid);
+    if (!e) return;
+    const sub = typeof line.payload?.type === 'string' ? line.payload.type : null;
+    if (!replay && line.type === 'event_msg') {
+      if (sub === 'task_started') e.turnActive = true;
+      else if (sub === 'task_complete' || sub === 'turn_aborted') e.turnActive = false;
+    }
+    const prev = e.info.state;
+    const { patch, quota } = applyRollout(e.info, line, Date.now(), replay, this.quotas.get(e.info.quotaGroup) ?? null);
+    this.applyQuota(quota);
+    this.patch(sid, patch);
+    if (patch.state && patch.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: patch.state, event: sub ?? line.type });
+    if (!replay && sub === 'turn_aborted' && line.payload?.reason === 'interrupted') this.emit('interrupted', sid);
+  }
+
+  private applyQuota(quota: QuotaSnapshot | null): void {
     if (!quota) return;
     const prev = this.quotas.get(quota.group);
     // "线路不提供额度"只在还没有真实数据时记录一次，不覆盖真实数据，也不每 5 秒重复推送
@@ -409,6 +478,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   remove(sid: string): void {
     const e = this.entries.get(sid);
     if (!e) return;
+    e.tail?.stop();
+    if (e.screenTimer) clearTimeout(e.screenTimer);
     e.pty?.dispose();
     this.entries.delete(sid);
     rmSync(e.runDir, { recursive: true, force: true });
@@ -433,6 +504,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const now = Date.now();
     for (const e of this.entries.values()) {
       if (e.pty) e.pty.removeAllListeners('exit');
+      e.tail?.stop();
+      if (e.screenTimer) clearTimeout(e.screenTimer);
       if (e.info.state !== 'exited') Object.assign(e.info, { state: 'exited', activity: null, interrupted: true, lastEventAt: now });
       e.pty?.dispose();
       e.pty = null;

@@ -22,7 +22,7 @@
 | S8 | ✅ `pwsh -NoLogo -Command ccc` 在 ConPTY 中 3 秒内进入 claude 界面（含 profile 加载和 `sync-memory.ps1`） | shell 兜底可行 |
 | S9 | ◐ 电脑端已通：Chrome 经 FCM 收到测试通知和真实 claude 的"需要确认"通知；这台电脑直连 FCM、Apple 推送服务都通；本机已装 Tailscale 1.102.2 并登录 | 手机实测由主人做（步骤见 `docs/remote-access.md`） |
 | S10 | ✅ 一条 `-c 'model_providers.x={name=…,base_url=…,env_key=…,wire_api="responses"}'` 加 `-c model_provider=x` 即可定义完整 provider，请求打到了假服务的 `/v1/responses`；rollout 位于 `CODEX_HOME/sessions/YYYY/MM/DD/rollout-<本地时间>-<uuid>.jsonl` | 叠加方案成立 |
-| S11 | ⏸ 未测（30 分钟并发） | M6 开工前做 |
+| S11 | ➖ 不再需要：files 模式改为不共用 `sessions`，每个 Profile 的历史分开（plan 的备选方案） | M6 按备选方案实现 |
 
 ## 关键细节
 
@@ -89,6 +89,19 @@
 - rollout 文件名里的时间是**本地时间**，文件名末尾就是会话 id（uuid v7）。
 - 主人最近 5 份 rollout 的事件分布：`event_msg/task_started`、`task_complete`、`turn_aborted` 可用来驱动状态机；`event_msg/token_count.info` 有 `total_token_usage`、`last_token_usage`、`model_context_window`；`rate_limits` 有 `primary`、`secondary`、`rate_limit_reached_type`（中转下都是 null）。样本中没有审批事件（主人平时不开审批），审批状态的映射留到 M6 用 fake-codex 和官方登录实测。
 - `codex exec` 访问不到服务时会重试 5 次，然后报 `stream disconnected before completion`。
+
+### M6 补测：Codex（真实 codex 0.166 + 假 Responses API）
+
+`node spikes/fakeresp.mjs 18767 auto` + `node spikes/pty-run.mjs spikes/sc/m6a.json`（以及 m6b 到 m6g），再用 `spikes/m6-real.mts` 通过 SessionManager 走一遍：
+
+- **rollout 在第一次提交时才创建**，`session_meta.timestamp` 是启动时创建会话的时间；`codex resume <id>` 接着写同一个文件。
+- 事件：`task_started` → `response_item`（`function_call` 等）→ `token_count` → `task_complete`；Esc 打断是 `turn_aborted`（reason `interrupted`）；429 是 `task_complete.error.codex_error_info = "usage_limit_exceeded"`，屏幕显示 "You've hit your usage limit"。
+- **审批不进 rollout**：只有终端里的 "Would you like to run the following command? … Press enter to confirm or esc to cancel"。y 同意后 rollout 才有 `function_call_output`。`approval_policy = "untrusted"` 在 0.166 已经不支持（启动报错）。
+- 新的 CODEX_HOME 第一次启动（没有 `windows.sandbox` 设置时）会先问沙盒怎么设置（第 1 项要管理员权限）；空目录还会先出登录选择（含 Sign in with Device Code）。
+- 启动时检查到新版本会弹"Update available"选择框，默认选项是"立即更新"（跑 `irm …install.ps1 | iex`）；`-c check_for_update_on_startup=false` 可以关掉。
+- `/model <模型> --reasoning=<档位>` 直接切换，状态行立即变，不写 config.toml；模型必须在这条线路的模型目录里（否则 "Model … is unavailable"），状态行显示的是展示名（"GPT-6 Luna low Fast"）。
+- codex 有 hooks（`hooks.json` 或 config.toml 的 `[hooks]`），但每条要先在终端里信任，信任记录写进 config.toml 的 `[hooks.state]`：不适合由后台程序注入。
+- `-c` 用点分键（`model_providers.x.base_url=…`）逐项定义 provider 也可以，和一整行内联表等价。
 
 ## M3 补测（2026-11-15）
 

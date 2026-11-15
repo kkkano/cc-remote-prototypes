@@ -1,6 +1,6 @@
 // 一个账号的额度仪表：外圈 5 小时、内圈 7 天；颜色和终端状态栏同一套阈值。
 import { useEffect, useState } from 'react';
-import type { QuotaGroupInfo, QuotaSnapshot } from '@ccremote/protocol';
+import type { AgentKind, QuotaGroupInfo, QuotaSnapshot } from '@ccremote/protocol';
 import { agoText, heat, resetText } from '../lib/time.ts';
 
 const STROKE = { ok: 'var(--green)', warm: 'var(--yellow)', hot: 'var(--red)' };
@@ -42,12 +42,12 @@ function Empty({ text }: { text: string }) {
   );
 }
 
-export function Gauge({ group, quota, now }: { group: QuotaGroupInfo; quota: QuotaSnapshot | undefined; now: number }) {
+export function Gauge({ group, quota, now, agent = 'claude' }: { group: QuotaGroupInfo; quota: QuotaSnapshot | undefined; now: number; agent?: AgentKind }) {
   const five = quota?.fiveHour ?? null;
   const seven = quota?.sevenDay ?? null;
   const hasData = !!(five || seven);
   return (
-    <div className={`gauge${hasData ? '' : ' none'}`}>
+    <div className={`gauge agent-${agent}${hasData ? '' : ' none'}`}>
       <div className="name" title={group.profiles.join('、')}>
         {group.label}
       </div>

@@ -26,6 +26,7 @@ describe('输入框发送的内容', () => {
 
   it('effort 和模型命令', () => {
     expect(effortCmd('high')).toBe('/effort high');
+    expect(effortCmd('high', 'codex', 'gpt-6-luna')).toBe('/model gpt-6-luna --reasoning=high');
     expect(modelCmd(' sonnet ')).toBe('/model sonnet');
   });
 });
@@ -82,5 +83,10 @@ describe('更多命令排序', () => {
   it('按名字或说明搜索，忽略开头的 /', () => {
     expect(rankCommands(history, '/fufu').map((r) => r.name)).toEqual(['fufu:daily']);
     expect(rankCommands(history, '额度').map((r) => r.name)).toEqual(['usage']);
+    // codex：不混入 claude 的历史，只列 codex 的内置命令
+    const cx = rankCommands(history, '', 'codex').map((r) => r.name);
+    expect(cx[0]).toBe('status');
+    expect(cx).not.toContain('fufu:daily');
+    expect(cx).not.toContain('rewind');
   });
 });

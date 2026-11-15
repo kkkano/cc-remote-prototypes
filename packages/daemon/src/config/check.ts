@@ -6,6 +6,8 @@ import { preferNativeClaude } from '../launch/claude.ts';
 import { dirExists } from '../launch/resolve.ts';
 import { expandHome } from '../paths.ts';
 import { fallbackFor } from '../sched/limits.ts';
+import { codexHomeOf } from '../launch/codex.ts';
+import { existsSync, readFileSync } from 'node:fs';
 
 export interface CheckItem {
   profile: string;
@@ -46,7 +48,19 @@ export function checkProfiles(profiles: Profile[], env: NodeJS.ProcessEnv = proc
       const fb = fallbackFor(p, profiles);
       add(fb.name ? 'ok' : 'warn', fb.name ? `额度用尽时可以换 ${fb.name} 接着跑` : `${fb.problem}；额度用尽时只能等恢复`);
     }
-    if (p.agent === 'codex') add('warn', 'Codex 会话在 M6 支持，当前版本只校验结构');
+    if (p.agent === 'codex') {
+      const home = codexHomeOf(p, env);
+      add('ok', p.files ? `独立的 CODEX_HOME：${home}（会话记录和 ~/.codex 分开）` : `CODEX_HOME：${home}`);
+      for (const [k, f] of Object.entries(p.files ?? {})) {
+        if (!f) continue;
+        if (!existsSync(expandHome(f))) add('error', `files.${k} 不存在：${f}`);
+        else if (k === 'config' && /experimental_bearer_token\s*=/.test(readFileSync(expandHome(f), 'utf8')))
+          add('warn', `files.config 里有明文的 experimental_bearer_token；建议改用 provider 的 env_key，再在 env 里写 { secret: … }`);
+      }
+      for (const [k, v] of Object.entries(p.overlay ?? {})) {
+        if (/\.env_key$/.test(k) && typeof v === 'string' && !(v in p.env) && !env[v]) add('warn', `overlay.${k} 指向的环境变量 ${v} 没有在 env 里设置`);
+      }
+    } else if (p.overlay || p.files) add('warn', 'overlay / files 只对 codex 生效');
   }
   return out;
 }

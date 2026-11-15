@@ -77,6 +77,7 @@ test('电脑上的设置页：生成配对码和二维码', async ({ page }) => 
 test('需要确认时推送；静音的会话不推', async ({ page }) => {
   await page.goto(`/#token=${E2E_TOKEN}`);
   await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^fake/ }).click();
   await page.getByLabel('项目目录').fill(E2E_WORK);
   await page.getByRole('button', { name: '启动', exact: true }).click();
   await expect(page).toHaveURL(/#\/s\//);
