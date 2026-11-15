@@ -164,6 +164,8 @@ export const ClientMessage = z.discriminatedUnion('t', [
   z.object({ v: z.literal(1), t: z.literal('dismiss'), data: z.object({ sid }) }),
   /** 静音 / 取消静音某个会话的推送 */
   z.object({ v: z.literal(1), t: z.literal('mute'), data: z.object({ sid, muted: z.boolean() }) }),
+  /** 心跳：手机网络卡住时连接看起来还开着，发出去的东西却在路上堆着；收不到 pong 就重连 */
+  z.object({ v: z.literal(1), t: z.literal('ping'), data: z.object({}).optional() }),
 ]);
 export type ClientMessage = z.infer<typeof ClientMessage>;
 
@@ -180,6 +182,7 @@ export type ServerMessage =
   | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
   | { v: 1; t: 'notice'; data: { level: 'info' | 'warn' | 'error'; text: string } }
   | { v: 1; t: 'ack'; data: { id: string; sid?: string } }
+  | { v: 1; t: 'pong'; data: Record<string, never> }
   | { v: 1; t: 'error'; data: { code: string; text: string; id?: string } };
 
 export type ServerMessageOf<T extends ServerMessage['t']> = Extract<ServerMessage, { t: T }>;

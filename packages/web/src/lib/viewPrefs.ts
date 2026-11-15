@@ -1,0 +1,48 @@
+// 会话页的显示选项（只存在这台设备的浏览器里）：快捷命令和按键行怎么显示、是否挡住 Claude 自己的输入框、字号。
+import { useSyncExternalStore } from 'react';
+
+/** row：常驻一行；panel：收进输入框旁的 / 按钮 */
+export type DockMode = 'row' | 'panel';
+/** always：一直显示；auto：Claude 在等你选择（权限确认、选项列表）时才显示；never：不显示 */
+export type KeysMode = 'always' | 'auto' | 'never';
+
+export interface ViewPrefs {
+  dock: DockMode;
+  keys: KeysMode;
+  /** 挡住终端底部 Claude 自己的输入框和状态栏 */
+  hideClaudeInput: boolean;
+  fontSize: number;
+}
+
+const KEY = 'ccremote.view';
+const DEFAULTS: ViewPrefs = { dock: 'panel', keys: 'auto', hideClaudeInput: true, fontSize: 12 };
+const listeners = new Set<() => void>();
+
+function read(): ViewPrefs {
+  try {
+    const j = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<ViewPrefs> | null;
+    // 旧版本单独存的字号
+    const legacyFont = Number(localStorage.getItem('ccremote.fontSize')) || undefined;
+    return { ...DEFAULTS, ...(legacyFont ? { fontSize: legacyFont } : {}), ...(j ?? {}) };
+  } catch {
+    return DEFAULTS;
+  }
+}
+
+let current = read();
+
+export function setViewPrefs(patch: Partial<ViewPrefs>): void {
+  current = { ...current, ...patch };
+  localStorage.setItem(KEY, JSON.stringify(current));
+  for (const l of listeners) l();
+}
+
+export function useViewPrefs(): ViewPrefs {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => current,
+  );
+}

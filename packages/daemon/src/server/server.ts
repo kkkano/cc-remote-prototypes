@@ -51,6 +51,9 @@ const MIME: Record<string, string> = {
 };
 
 const MAX_BODY = 256 * 1024;
+/** 一条命令回车之后、下一条开始之前的间隔 */
+const CMD_GAP_MS = 150;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const BACKPRESSURE_BYTES = 1024 * 1024;
 
 function isLoopback(req: IncomingMessage): boolean {
@@ -125,6 +128,8 @@ export class AppServer {
   private readonly o: ServerOptions;
   readonly devices: DeviceStore;
   private readonly warnedOrigins = new Set<string>();
+  /** 每个会话的命令队列（队尾） */
+  private readonly queues = new Map<string, Promise<void>>();
 
   constructor(o: ServerOptions) {
     this.o = o;
@@ -176,6 +181,17 @@ export class AppServer {
       this.o.log.warn('origin.rejected', { origin, hint: this.o.publicOrigin ? `只允许 ${this.o.publicOrigin}` : '没有配置 public_origin；手机通过 HTTPS 访问时要在 config.yaml 里写上这个地址' });
     }
     return ok;
+  }
+
+  /** 同一会话的命令按到达顺序一条条执行 */
+  private inOrder(sid: string, step: () => unknown): Promise<void> {
+    const run = (this.queues.get(sid) ?? Promise.resolve()).then(async () => void (await step()));
+    const tail = run.catch(() => undefined);
+    this.queues.set(sid, tail);
+    void tail.then(() => {
+      if (this.queues.get(sid) === tail) this.queues.delete(sid);
+    });
+    return run;
   }
 
   /** Authorization: Bearer <令牌> → 设备 */
@@ -474,7 +490,7 @@ export class AppServer {
       return;
     }
     // 审计：记录哪台设备对哪个会话做了什么（不记提示词正文和按键内容）
-    if (m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'term.resize' && m.t !== 'term.input') {
+    if (m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'term.resize' && m.t !== 'term.input' && m.t !== 'ping') {
       const d = m.data as { sid?: string; kind?: string; key?: string };
       this.o.log.info('audit', { device: c.deviceId, type: m.t, sid: d.sid, kind: d.kind, key: d.key });
     }
@@ -493,18 +509,24 @@ export class AppServer {
       case 'term.resize':
         mgr.pty(m.data.sid)?.resize(m.data.cols, m.data.rows);
         return;
+      case 'ping':
+        this.send(c, msg('pong', {}));
+        return;
       case 'cmd': {
         const d = m.data;
         const delay = this.o.submitDelayMs ?? 80;
-        if (d.kind === 'key') mgr.write(d.sid, KEY_BYTES[d.key]);
-        else if (d.kind === 'slash') {
+        // 同一会话的命令排队：上一条的文字和回车都写完，再写下一条。
+        // 否则几条命令几乎同时到（手机网络卡住后一起送达）时，文字会粘在一起，比如 /usage/usage/usage。
+        await this.inOrder(d.sid, async () => {
+          if (d.kind === 'key') return mgr.write(d.sid, KEY_BYTES[d.key]);
           // 先写文本再单独发回车，避免被当成粘贴的一部分（M0 S6 的做法）
-          mgr.write(d.sid, d.value);
-          setTimeout(() => mgr.write(d.sid, '\r'), delay);
-        } else {
-          mgr.write(d.sid, bracketedPaste(d.value, false));
-          if (d.submit) setTimeout(() => mgr.write(d.sid, '\r'), submitDelay(d.value, delay));
-        }
+          mgr.write(d.sid, d.kind === 'slash' ? d.value : bracketedPaste(d.value, false));
+          if (d.kind === 'paste' && !d.submit) return;
+          await sleep(d.kind === 'slash' ? delay : submitDelay(d.value, delay));
+          mgr.write(d.sid, '\r');
+          // 给 claude 一点时间处理回车，下一条再来
+          await sleep(CMD_GAP_MS);
+        });
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }

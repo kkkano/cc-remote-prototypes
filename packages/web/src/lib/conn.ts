@@ -1,6 +1,8 @@
-// WebSocket 连接：认证、断线重连（带 lastSeq 补发）、会话与额度状态。
+// WebSocket 连接：认证、断线重连（带 lastSeq 补发）、心跳、会话与额度状态。
+// 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
+// 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
-import type { CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -34,6 +36,14 @@ export function captureToken(): string | null {
 
 let noticeId = 0;
 
+/** 心跳间隔；之后这么久没收到任何消息就认为连接已经卡死 */
+const PING_EVERY_MS = 10_000;
+const PONG_WITHIN_MS = 5_000;
+/** 命令多久没有 ack 算失败（电脑那边排队执行通常不到 1 秒） */
+const CMD_TIMEOUT_MS = 8_000;
+
+export type CmdData = Extract<ClientMessage, { t: 'cmd' }>['data'];
+
 class Conn {
   private ws: WebSocket | null = null;
   private listeners = new Set<() => void>();
@@ -42,6 +52,10 @@ class Conn {
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
   private retry = 0;
   private reqId = 0;
+  private lastRecv = 0;
+  private heartbeat: number | undefined;
+  /** 在途的命令（同样的命令不重复发） */
+  private inflight = new Map<string, Promise<void>>();
   state: ConnState = { status: 'connecting', serverVersion: null, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
@@ -94,11 +108,16 @@ class Conn {
     this.ws = ws;
     this.set({ status: 'connecting' });
     ws.onopen = () => ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token } }));
-    ws.onmessage = (ev) => this.onMessage(JSON.parse(String(ev.data)) as ServerMessage);
+    ws.onmessage = (ev) => {
+      this.lastRecv = Date.now();
+      this.onMessage(JSON.parse(String(ev.data)) as ServerMessage);
+    };
+    clearInterval(this.heartbeat);
+    this.heartbeat = window.setInterval(() => this.probe(PONG_WITHIN_MS), PING_EVERY_MS);
     ws.onclose = (ev) => {
       this.ws = null;
-      for (const p of this.pending.values()) p.reject(new Error('连接已断开'));
-      this.pending.clear();
+      clearInterval(this.heartbeat);
+      this.rejectPending();
       if (ev.code === 4003) {
         // 令牌失效或设备被吊销：清掉，回到配对页
         this._token = null;
@@ -111,12 +130,48 @@ class Conn {
     };
   }
 
-  /** 手机切回前台时立即重连，不等退避计时 */
+  private rejectPending(): void {
+    for (const p of this.pending.values()) p.reject(new Error('连接已断开'));
+    this.pending.clear();
+  }
+
+  /** 手机切回前台：没连着就立即重连；看起来连着也先 ping 一下，卡住了就重连 */
   wake(): void {
-    if (!this.ws && this._token) {
+    if (!this._token) return;
+    if (!this.ws) {
       this.retry = 0;
       this.start();
+    } else this.probe(3_000);
+  }
+
+  /** 发 ping，within 毫秒内什么都没收到就断开重连 */
+  private probe(within: number): void {
+    const ws = this.ws;
+    if (!ws || this.state.status !== 'open') return;
+    const sentAt = Date.now();
+    if (!this.raw('ping', {})) return;
+    setTimeout(() => {
+      if (this.ws === ws && this.lastRecv < sentAt) this.reconnectNow();
+    }, within);
+  }
+
+  /** 丢掉卡住的连接，马上重连（不等它自己超时，可能要好几分钟） */
+  private reconnectNow(): void {
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = null;
+    ws.onclose = null;
+    ws.onmessage = null;
+    clearInterval(this.heartbeat);
+    try {
+      ws.close();
+    } catch {
+      // 忽略
     }
+    this.rejectPending();
+    this.set({ status: 'closed' });
+    this.retry = 0;
+    this.start();
   }
 
   private onMessage(m: ServerMessage): void {
@@ -177,15 +232,37 @@ class Conn {
   }
 
   /** 需要确认结果的请求（启动会话、命令） */
-  request(t: string, data: unknown): Promise<string | undefined> {
+  request(t: string, data: unknown, timeoutMs = 60_000): Promise<string | undefined> {
     const id = `r${++this.reqId}`;
     return new Promise((resolve, reject) => {
       if (!this.raw(t, data, id)) return reject(new Error('未连接'));
       this.pending.set(id, { resolve, reject });
       setTimeout(() => {
         if (this.pending.delete(id)) reject(new Error('请求超时'));
-      }, 60000);
+      }, timeoutMs);
     });
+  }
+
+  /**
+   * 发一条命令，电脑执行完（ack）才算成功。同样的命令还在途时直接返回那一条，不重复发。
+   * 超时说明连接卡住了：主动重连，并提示用户命令可能没发出。
+   */
+  cmd(data: CmdData): Promise<void> {
+    const key = JSON.stringify(data);
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+    const p = this.request('cmd', data, CMD_TIMEOUT_MS)
+      .then(() => undefined)
+      .catch((e: Error) => {
+        if (e.message === '请求超时') {
+          this.reconnectNow();
+          throw new Error('电脑没有回应（网络可能卡住了），命令可能没有发出，正在重新连接');
+        }
+        throw new Error(e.message === '未连接' ? '没有连上电脑，命令没有发出' : `命令没有发出：${e.message}`);
+      })
+      .finally(() => this.inflight.delete(key));
+    this.inflight.set(key, p);
+    return p;
   }
 
   send(t: string, data: unknown): boolean {

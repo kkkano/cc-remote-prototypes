@@ -1,8 +1,10 @@
 // 命令坞：压缩、effort 拖拽条、模型、/usage、/rewind、更多，以及用户自定义的按钮（可在"按钮…"里隐藏或添加）。
+// 两种摆法：常驻一行（row），或收进输入框旁的 / 按钮、点开是一个面板（panel，默认）。
+// 命令等电脑 ack 才算发出；在途时按钮显示“发送中”，再点不会重复发。
 // effort 和模型先乐观显示，再以 statusLine 回报为准；超时没确认就回滚并提示。
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { CommandCount, ProfileSummary, SessionInfo } from '@ccremote/protocol';
-import { conn } from '../lib/conn.ts';
+import { conn, type CmdData } from '../lib/conn.ts';
 import { effortCmd, modelCmd, modelMatches, rankCommands } from '../lib/commands.ts';
 import { useOptimistic } from '../lib/optimistic.ts';
 import { buttonId, useButtonPrefs, type CustomButton, type DockId } from '../lib/buttons.ts';
@@ -18,19 +20,47 @@ const MODEL_ALIASES = ['opus', 'sonnet', 'haiku'];
 
 const short = (m: string | null) => (m ? m.replace(/^claude-/, '') : '');
 
-export function Dock({ session, profile, commands }: { session: SessionInfo; profile: ProfileSummary | undefined; commands: CommandCount[] }) {
+export interface DockProps {
+  session: SessionInfo;
+  profile: ProfileSummary | undefined;
+  commands: CommandCount[];
+  /** 常驻一行时是否显示（打字时收起） */
+  showRow: boolean;
+  /** 面板模式：面板是否打开 */
+  panel: boolean;
+  onPanel: (open: boolean) => void;
+  mode: 'row' | 'panel';
+}
+
+export function Dock({ session, profile, commands, showRow, panel, onPanel, mode }: DockProps) {
   const sid = session.sid;
   const alive = session.state !== 'exited';
   const [effortOpen, setEffortOpen] = useState(false);
   const [sheet, setSheet] = useState<'model' | 'more' | 'buttons' | null>(null);
+  const [sending, setSending] = useState<string[]>([]);
   const prefs = useButtonPrefs();
   const show = (id: DockId) => !prefs.hidden.includes(buttonId.dock(id));
-
-  const slash = (value: string): boolean => {
-    if (conn.send('cmd', { kind: 'slash', sid, value })) return true;
-    conn.notify('error', '未连接，命令没有发出');
-    return false;
+  /** 从面板里打开另一个面板时，先把命令面板关掉 */
+  const openSheet = (s: 'model' | 'more' | 'buttons') => {
+    onPanel(false);
+    setSheet(s);
   };
+
+  /** 发命令；成功返回 true。tag 用来在按钮上显示“发送中” */
+  const run = async (data: CmdData, tag: string): Promise<boolean> => {
+    setSending((s) => [...s, tag]);
+    try {
+      await conn.cmd(data);
+      return true;
+    } catch (e) {
+      conn.notify('error', (e as Error).message);
+      return false;
+    } finally {
+      setSending((s) => s.filter((x) => x !== tag));
+    }
+  };
+  const slash = (value: string): Promise<boolean> => run({ kind: 'slash', sid, value }, value);
+  const busy = (tag: string) => sending.includes(tag);
 
   const [effort, setEffort, effortPending] = useOptimistic(session.effort, {
     timeoutMs: EFFORT_TIMEOUT_MS,
@@ -48,32 +78,32 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
 
   const commitEffort = (v: string) => {
     if (!v || v === effort) return;
-    if (slash(effortCmd(v))) setEffort(v);
+    void slash(effortCmd(v)).then((ok) => ok && setEffort(v));
   };
   const pickModel = (m: string) => {
     setSheet(null);
     if (!m.trim() || modelMatches(m, model)) return;
-    if (slash(modelCmd(m))) setModel(m.trim());
+    void slash(modelCmd(m)).then((ok) => ok && setModel(m.trim()));
   };
 
-  const custom = (b: CustomButton) => {
-    if (b.value.startsWith('/')) return void slash(b.value);
-    if (!conn.send('cmd', { kind: 'paste', sid, value: b.value, submit: true })) conn.notify('error', '未连接，没有发出');
-  };
+  /** 面板里点了直接发送的命令：发出后关掉面板 */
+  const fire = (p: Promise<boolean>) => void p.then((ok) => ok && onPanel(false));
+  const custom = (b: CustomButton) => fire(b.value.startsWith('/') ? slash(b.value) : run({ kind: 'paste', sid, value: b.value, submit: true }, b.id));
+  const cls = (tag: string, extra = '') => `cmd${extra}${busy(tag) ? ' sending' : ''}`;
 
   const hotCtx = (session.ctx ?? 0) >= 80;
 
-  return (
-    <>
-      {effortOpen && (
-        <div className="effort-pop" id="effort-pop">
-          <EffortSlider value={drag} onChange={setDrag} onCommit={commitEffort} withDefault={false} pending={effortPending} />
-          <p className="pop-note">松手就发送 /effort；这个值也会成为该账号新会话的默认值。</p>
-        </div>
-      )}
-      <div className="dock" aria-label="常用命令">
+  const effortPop = effortOpen && (
+    <div className="effort-pop" id="effort-pop">
+      <EffortSlider value={drag} onChange={setDrag} onCommit={commitEffort} withDefault={false} pending={effortPending} />
+      <p className="pop-note">松手就发送 /effort；这个值也会成为该账号新会话的默认值。</p>
+    </div>
+  );
+
+  const buttons: ReactNode = (
+    <div className={mode === 'panel' ? 'dock dock-grid' : 'dock'} aria-label="常用命令">
         {show('compact') && (
-          <button type="button" className={`cmd${hotCtx ? ' hot' : ''}`} disabled={!alive} onClick={() => slash('/compact')}>
+          <button type="button" className={cls('/compact', hotCtx ? ' hot' : '')} disabled={!alive} onClick={() => fire(slash('/compact'))}>
             压缩 <span className="v">{session.ctx != null ? `${session.ctx}%` : ''}</span>
           </button>
         )}
@@ -83,34 +113,52 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
           </button>
         )}
         {show('model') && (
-          <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('model')}>
+          <button type="button" className="cmd" disabled={!alive} onClick={() => openSheet('model')}>
             模型 <span className={`v${modelPending ? ' wait' : ''}`}>{short(model)}</span>
           </button>
         )}
         {show('usage') && (
-          <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/usage')}>
+          <button type="button" className={cls('/usage')} disabled={!alive} onClick={() => fire(slash('/usage'))}>
             /usage
           </button>
         )}
         {show('rewind') && (
-          <button type="button" className="cmd" disabled={!alive} onClick={() => slash('/rewind')}>
+          <button type="button" className={cls('/rewind')} disabled={!alive} onClick={() => fire(slash('/rewind'))}>
             /rewind
           </button>
         )}
         {show('more') && (
-          <button type="button" className="cmd" disabled={!alive} onClick={() => setSheet('more')}>
+          <button type="button" className="cmd" disabled={!alive} onClick={() => openSheet('more')}>
             更多
           </button>
         )}
         {prefs.custom.map((b) => (
-          <button key={b.id} type="button" className="cmd" disabled={!alive} title={b.value} onClick={() => custom(b)}>
+          <button key={b.id} type="button" className={cls(b.value.startsWith('/') ? b.value : b.id)} disabled={!alive} title={b.value} onClick={() => custom(b)}>
             {b.label}
           </button>
         ))}
-        <button type="button" className="cmd ghost" onClick={() => setSheet('buttons')} aria-label="设置快捷按钮">
+        <button type="button" className="cmd ghost" onClick={() => openSheet('buttons')} aria-label="设置快捷按钮">
           按钮…
         </button>
-      </div>
+    </div>
+  );
+
+  return (
+    <>
+      {mode === 'row' && showRow && (
+        <>
+          {effortPop}
+          {buttons}
+        </>
+      )}
+      {mode === 'panel' && panel && (
+        <Sheet title="命令" note="点一下直接发送。要带参数就在输入框里打 /命令。" onClose={() => onPanel(false)}>
+          <div className="dock-panel">
+            {effortPop}
+            {buttons}
+          </div>
+        </Sheet>
+      )}
       {sheet === 'buttons' && (
         <Sheet title="快捷按钮" note="选择要显示的按钮，或添加自己的按钮" onClose={() => setSheet(null)}>
           <ButtonsEditor />
@@ -122,7 +170,7 @@ export function Dock({ session, profile, commands }: { session: SessionInfo; pro
           commands={commands}
           onPick={(name) => {
             setSheet(null);
-            slash(`/${name}`);
+            void slash(`/${name}`);
           }}
           onClose={() => setSheet(null)}
         />

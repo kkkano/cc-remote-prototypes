@@ -1,4 +1,5 @@
 // 输入框：普通 / btw 两种模式、草稿存在本机、历史回填、附图；空输入且会话在运行时按钮变成"停止"（发 Esc）。
+// 发送要等电脑 ack；没发出去时把文字放回输入框。命令坞收进面板时，这里多一个 / 按钮打开它。
 import { useEffect, useRef, useState } from 'react';
 import type { SessionInfo } from '@ccremote/protocol';
 import { composeCmd, type ComposeMode } from '../lib/commands.ts';
@@ -21,7 +22,14 @@ const IconHistory = () => (
   </svg>
 );
 
-export function Composer({ session }: { session: SessionInfo }) {
+const IconSlash = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="3" width="18" height="18" rx="5" />
+    <path d="m14.5 7-5 10" />
+  </svg>
+);
+
+export function Composer({ session, onCommands, onTyping }: { session: SessionInfo; onCommands?: () => void; onTyping?: (typing: boolean) => void }) {
   const sid = session.sid;
   const alive = session.state !== 'exited';
   const [text, setText] = useState('');
@@ -85,18 +93,24 @@ export function Composer({ session }: { session: SessionInfo }) {
   const submit = () => {
     const cmd = composeCmd(text, mode);
     if (!cmd) {
-      if (running) conn.send('cmd', { kind: 'key', sid, key: 'Esc' });
+      if (running) void conn.cmd({ kind: 'key', sid, key: 'Esc' }).catch((e: Error) => conn.notify('error', e.message));
       return;
     }
-    if (!conn.send('cmd', { ...cmd, sid })) {
-      conn.notify('error', '未连接，提示词还在输入框里');
-      return;
-    }
+    const sent = text;
     void pushHistory(text.trim()).then((list) => (history.current = { list, i: -1 }));
     saved.current = '';
     setText('');
-    setNote('');
+    setNote('发送中…');
     void kvDel(draftKey(sid));
+    conn.cmd({ ...cmd, sid }).then(
+      () => setNote((n) => (n === '发送中…' ? '已发送' : n)),
+      (e: Error) => {
+        // 没发出去：放回输入框（用户已经在打新的就不覆盖）
+        setText((t) => t || sent);
+        setNote('没有发出，已放回输入框');
+        conn.notify('error', e.message);
+      },
+    );
     if (mode === 'btw' && !btwHinted.current) {
       btwHinted.current = true;
       conn.notify('info', '回答显示在终端的浮层里，看完按一次 Esc 关闭');
@@ -158,6 +172,8 @@ export function Composer({ session }: { session: SessionInfo }) {
           placeholder={!alive ? '会话已结束' : mode === 'btw' ? '顺带问一句，不打断当前任务' : '发到当前终端'}
           disabled={!alive}
           onChange={(e) => setText(e.target.value)}
+          onFocus={() => onTyping?.(true)}
+          onBlur={() => onTyping?.(false)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
@@ -180,6 +196,11 @@ export function Composer({ session }: { session: SessionInfo }) {
           <button type="button" className="ic" aria-label="填入之前发过的提示词" disabled={!alive} onClick={recall}>
             <IconHistory />
           </button>
+          {onCommands && (
+            <button type="button" className="ic" aria-label="命令" disabled={!alive} onClick={onCommands}>
+              <IconSlash />
+            </button>
+          )}
           <span className="draft" aria-live="polite">
             {note}
           </span>

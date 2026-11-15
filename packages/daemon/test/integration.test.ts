@@ -92,6 +92,20 @@ describe('fake-claude 端到端', () => {
     c.send('cmd', { kind: 'slash', sid, value: '/effort high' });
     await until(() => c.sessions.get(sid)?.effort === 'high', 10000, 'effort high');
 
+    // 几条命令同时到（手机网络卡住后一起送达）：按会话排队，一条写完回车再写下一条，不会粘成 /aa/bb/cc
+    for (const [i, v] of ['/aa', '/bb', '/cc'].entries()) c.send('cmd', { kind: 'slash', sid, value: v }, `Q${i}`);
+    await until(() => c.find('ack', (m) => m.data.id === 'Q2'), 5000, 'burst acks');
+    const ackOrder = c.msgs.filter((m) => m.t === 'ack' && /^Q\d$/.test(m.data.id)).map((m) => (m as Extract<ServerMessage, { t: 'ack' }>).data.id);
+    expect(ackOrder).toEqual(['Q0', 'Q1', 'Q2']);
+    await until(() => c.text(sid).includes('[slash] /cc'), 5000, 'burst done');
+    expect(c.text(sid)).toContain('[slash] /aa');
+    expect(c.text(sid)).toContain('[slash] /bb');
+    expect(c.text(sid)).not.toContain('/aa/bb');
+
+    // 心跳
+    c.send('ping', {});
+    await until(() => c.find('pong'), 3000, 'pong');
+
     // 权限确认：needs_confirm → 按 Enter → 回到 running/idle
     c.send('cmd', { kind: 'paste', sid, value: 'please ASK', submit: true });
     await until(() => c.sessions.get(sid)?.state === 'needs_confirm', 10000, 'needs_confirm');

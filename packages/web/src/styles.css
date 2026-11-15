@@ -139,11 +139,16 @@ a { color: var(--blue); }
 .bar-top .title { flex: 1; min-width: 0; display: grid; }
 .bar-top .title b { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar-top .sub { font-size: 12px; color: var(--ov2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bar-top .font { display: flex; gap: 4px; }
-.bar-top .font button { border: 1px solid var(--s1); background: none; border-radius: 8px; padding: 2px 7px; font-size: 12px; color: var(--sub0); }
+.bar-top .more { flex: none; border: 0; background: none; color: var(--sub0); font-size: 22px; line-height: 1; padding: 4px 10px 8px; border-radius: 10px; }
+.bar-top .more:hover, .bar-top .more[aria-expanded="true"] { background: var(--s0); }
+.bar-top .sub .hot { color: var(--red); }
 
 .term { flex: 1; min-height: 0; padding: 6px 4px 0 8px; overflow: hidden; }
 .term .xterm { height: 100%; }
+.term-clip { position: relative; height: 100%; overflow: hidden; }
+.term-host { position: absolute; left: 0; right: 0; top: 0; }
+/* 挡住 Claude 自带的输入框和状态栏；不拦触摸，滑动照样滚动终端 */
+.term-cover { position: absolute; left: 0; right: 0; bottom: 0; background: var(--crust); pointer-events: none; z-index: 3; }
 .term .xterm-viewport { scrollbar-width: thin; }
 
 .dock { flex: none; display: flex; gap: 6px; padding: 8px 10px; background: var(--mantle); overflow-x: auto; scrollbar-width: none; border-top: 1px solid var(--s0); }
@@ -165,7 +170,16 @@ a { color: var(--blue); }
 
 /* 底部操作区：命令坞 + 按键 + 输入框，可整体收起 */
 .controls { flex: none; position: relative; display: flex; flex-direction: column; }
-.controls-peek { flex: none; border: 0; border-top: 1px solid var(--s0); background: var(--mantle); color: var(--sub0); font-size: 13px; padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); }
+.cmd.sending { opacity: .55; }
+.cmd.sending::after { content: "…"; }
+.dock-grid { flex-wrap: wrap; overflow: visible; border-top: 0; background: none; padding: 2px 4px 8px; }
+.dock-panel .effort-pop { position: static; box-shadow: none; border-top: 0; background: none; padding: 4px 8px 10px; }
+.menu { display: grid; gap: 2px; }
+.menu-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 12px; font-size: 15px; }
+.menu-line .d { font-size: 13px; color: var(--sub0); }
+.menu .font { display: flex; gap: 10px; align-items: center; }
+.menu .font button { border: 1px solid var(--s1); background: none; border-radius: 8px; padding: 4px 12px; color: var(--text); font-size: 14px; }
+.row.mute.on .t { color: var(--peach); }
 .cmd.ghost { background: none; color: var(--sub0); border-style: dashed; }
 .composer.pinned { position: relative; }
 .composer.pinned .box { position: absolute; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 4; }
@@ -268,5 +282,4 @@ a { color: var(--blue); }
 .settings-foot { margin: 18px 20px 0; font-size: 13px; color: var(--ov2); }
 
 /* 详情页：会话通知静音 */
-.bar-top .font button.mute.on { color: var(--peach); border-color: color-mix(in srgb, var(--peach) 50%, transparent); }
 .panel-pad { padding: 0 20px; }

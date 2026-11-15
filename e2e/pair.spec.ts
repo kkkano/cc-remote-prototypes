@@ -101,8 +101,11 @@ test('需要确认时推送；静音的会话不推', async ({ page }) => {
   await expect.poll(confirms).toBe(1);
   await approve();
 
+  await page.getByRole('button', { name: '会话选项' }).click();
   await page.getByRole('button', { name: '静音这个会话的通知' }).click();
   await expect(page.getByRole('button', { name: /已静音/ })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '关闭' }).click();
+  await expect(page.locator('.bar-top .sub')).toContainText('已静音');
   await ask();
   await page.waitForTimeout(500);
   expect(confirms()).toBe(1);

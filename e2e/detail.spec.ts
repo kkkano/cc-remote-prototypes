@@ -9,6 +9,12 @@ const screen = (page: Page) => page.locator('.xterm-rows');
 const state = (page: Page) => page.locator('.bar-top .st');
 const dockValue = (page: Page, name: string) => page.locator('.dock .cmd', { hasText: name }).locator('.v');
 
+/** 快捷命令默认收在输入框旁的 / 按钮里 */
+async function openDock(page: Page): Promise<void> {
+  if (!(await page.locator('.dock').isVisible())) await page.getByRole('button', { name: '命令', exact: true }).click();
+  await expect(page.locator('.dock')).toBeVisible();
+}
+
 /** 首页 → 新会话面板 → 启动 fake 会话 → 进入详情页，等到"等你回复" */
 async function openSession(page: Page): Promise<void> {
   await page.goto(`/#token=${E2E_TOKEN}`);
@@ -22,6 +28,7 @@ async function openSession(page: Page): Promise<void> {
 
 test('拖动 effort → fake-claude 收到 /effort high，界面以状态栏回报为准', async ({ page }) => {
   await openSession(page);
+  await openDock(page);
   await expect(dockValue(page, 'effort')).toHaveText('xhigh');
   await page.locator('.dock .cmd', { hasText: 'effort' }).click();
   const range = page.locator('.effort-pop input[type="range"]');
@@ -79,16 +86,20 @@ test('运行中输入框为空时按钮变成停止，Esc 能打断', async ({ p
 test('模型面板：切换成功以状态栏为准；没生效时回滚并提示', async ({ page }) => {
   test.setTimeout(90_000);
   await openSession(page);
+  await openDock(page);
   await page.locator('.dock .cmd', { hasText: '模型' }).click();
   await page.getByLabel('其他模型名').fill('claude-fake-2');
   await page.getByRole('button', { name: '切换', exact: true }).click();
   await expect.poll(inputLog).toContain('/model claude-fake-2\r');
+  await expect(page.locator('.bar-top .sub')).toContainText('fake-2');
+  await openDock(page);
   await expect(dockValue(page, '模型')).toHaveText('fake-2');
 
   // fake-claude 不认含 bad 的模型名：界面先显示新值，20 秒没确认后回滚
   await page.locator('.dock .cmd', { hasText: '模型' }).click();
   await page.getByLabel('其他模型名').fill('claude-bad');
   await page.getByRole('button', { name: '切换', exact: true }).click();
+  await openDock(page);
   await expect(dockValue(page, '模型')).toHaveText('bad');
   await expect(dockValue(page, '模型')).toHaveClass(/wait/);
   await expect(page.locator('.toast')).toContainText('模型没有切换成 claude-bad', { timeout: 25_000 });
@@ -97,6 +108,7 @@ test('模型面板：切换成功以状态栏为准；没生效时回滚并提�
 
 test('更多命令：搜索后点一下直接发送', async ({ page }) => {
   await openSession(page);
+  await openDock(page);
   await page.locator('.dock .cmd', { hasText: '更多' }).click();
   await page.getByLabel('搜索命令').fill('cont');
   await page.getByRole('button', { name: /\/context/ }).click();
@@ -143,4 +155,38 @@ test('长按终端弹出一屏文字（触屏）', async ({ page }) => {
   });
   await expect(page.getByRole('dialog', { name: '复制屏幕文字' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: '屏幕文字' })).toHaveValue(/FAKE CLAUDE/);
+});
+
+test('连点同一个命令只发一次；发出后面板自动关上', async ({ page }) => {
+  await openSession(page);
+  const before = (inputLog().match(/\/usage\r/g) ?? []).length;
+  await openDock(page);
+  await page.locator('.dock .cmd', { hasText: '/usage' }).dblclick();
+  await expect(page.locator('.dock')).toBeHidden();
+  await expect(screen(page)).toContainText('[slash] /usage');
+  await page.waitForTimeout(500);
+  expect((inputLog().match(/\/usage\r/g) ?? []).length - before).toBe(1);
+  expect(inputLog()).not.toContain('/usage/usage');
+});
+
+test('默认布局：顶栏显示模型和上下文；按键行平时不显示，打字时连同命令一起收起', async ({ page }) => {
+  await openSession(page);
+  await expect(page.locator('.bar-top .sub')).toContainText('fake');
+  // fake-claude 没有 Claude 那样的输入框，认不出来时按键行照常显示（退回老样子）
+  await expect(page.locator('.keys')).toBeVisible();
+  await page.getByLabel('提示词', { exact: true }).focus();
+  await expect(page.locator('.keys')).toBeHidden();
+  await page.getByLabel('提示词', { exact: true }).blur();
+  await expect(page.locator('.keys')).toBeVisible();
+
+  // ⋯ 里改成常驻一行 / 不显示按键
+  await page.getByRole('button', { name: '会话选项' }).click();
+  await page.getByRole('radio', { name: /常驻一行/ }).click();
+  await page.getByRole('radio', { name: /^不显示/ }).click();
+  await page.getByRole('button', { name: '关闭' }).click();
+  await expect(page.locator('.dock')).toBeVisible();
+  await expect(page.locator('.keys')).toBeHidden();
+  await expect(page.getByRole('button', { name: '命令', exact: true })).toHaveCount(0);
+  // 恢复默认，免得影响后面的测试
+  await page.evaluate(() => localStorage.removeItem('ccremote.view'));
 });
