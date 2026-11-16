@@ -10,6 +10,7 @@ spikes/out/
 spikes/work/spike.txt
 test-results/
 playwright-report/
+.playwright-mcp/
 .dev-home/
 .artifacts/
 /packages/daemon/web/

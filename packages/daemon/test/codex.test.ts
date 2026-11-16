@@ -176,6 +176,25 @@ const info = (over: Partial<SessionInfo> = {}): SessionInfo => ({
 const ev = (type: string, payload: Record<string, unknown> = {}): RolloutLine => ({ type: 'event_msg', payload: { type, ...payload } });
 
 describe('rollout 事件 → 状态', () => {
+  it.each(['画面先到', 'rollout 先到'])('审批与 task_started 顺序：%s；工具输出后恢复运行', (order) => {
+    const cur = info();
+    const apply = (line: RolloutLine) => Object.assign(cur, applyRollout(cur, line, 1).patch);
+    const screen = () => {
+      const next = codexScreenState('Press enter to confirm or esc to cancel', { state: cur.state, turnActive: order === 'rollout 先到' });
+      if (next) cur.state = next;
+    };
+    if (order === '画面先到') screen();
+    apply(ev('task_started'));
+    if (order === 'rollout 先到') screen();
+    apply({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"echo fake-tool-ran"}' } });
+    expect(cur.state).toBe('needs_confirm');
+    expect(cur.activity).toBe('exec_command: echo fake-tool-ran');
+    apply({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c1', output: 'fake-tool-ran' } });
+    expect(cur.state).toBe('running');
+    apply(ev('task_complete'));
+    expect(cur.state).toBe('idle');
+  });
+
   it('开始、工具、完成、打断、出错', () => {
     expect(applyRollout(info(), { type: 'session_meta', payload: { id: 'U1' } }, 1).patch.agentSessionId).toBe('U1');
     expect(applyRollout(info(), { type: 'turn_context', payload: { model: 'gpt-x', effort: 'high' } }, 1).patch).toMatchObject({ model: 'gpt-x', effort: 'high' });
@@ -360,8 +379,14 @@ describe('fake-codex 会话', () => {
     await until(() => state(sid) === 'needs_confirm', 10000, 'needs_confirm');
     // 画面先出现审批提示，rollout 里的工具调用要等下一次轮询才读到
     await until(() => manager.get(sid)!.activity === 'exec_command: echo fake-tool-ran', 5000, 'activity');
+    expect(state(sid)).toBe('needs_confirm');
+    // 同一次 rollout 轮询可能连续发出 running / idle，用事件观察，避免采样错过运行中。
+    const approved: string[] = [];
+    manager.on('session', ({ sid: s, patch }) => s === sid && patch.state && approved.push(patch.state));
     manager.write(sid, 'y');
     await until(() => state(sid) === 'idle', 10000, 'idle after approve');
+    expect(approved).toContain('running');
+    expect(approved.at(-1)).toBe('idle');
   });
 
   it('Esc 打断：turn_aborted → 等你回复，并发出 interrupted', async () => {

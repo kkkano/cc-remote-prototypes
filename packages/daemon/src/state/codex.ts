@@ -100,7 +100,8 @@ export function applyRollout(
   if (line.type === 'event_msg') {
     switch (sub) {
       case 'task_started':
-        to('running');
+        // rollout 可能晚于审批画面到达；任务开始不表示审批已获通过。
+        if (cur.state !== 'needs_confirm') to('running');
         set('activity', null);
         if (cur.limit) patch.limit = null;
         break;
