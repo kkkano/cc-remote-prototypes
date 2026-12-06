@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Home } from '../home/Home.tsx';
+import { QuotaView } from '../home/QuotaView.tsx';
 import { PairView, codeFromHash } from '../pair/PairView.tsx';
 import { Settings } from '../settings/Settings.tsx';
 import { SessionView } from '../session/SessionView.tsx';
@@ -39,6 +40,8 @@ export function App() {
     <PairView revoked={st.status === 'unauthorized'} />
   ) : hash.startsWith('#/settings') ? (
     <Settings />
+  ) : hash.startsWith('#/quotas') ? (
+    <QuotaView />
   ) : m ? (
     session ? (
       <SessionView key={session.sid} session={session} />

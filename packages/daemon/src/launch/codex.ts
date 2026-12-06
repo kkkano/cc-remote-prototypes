@@ -75,6 +75,7 @@ export function buildCodexLaunch(profile: Profile, req: LaunchRequest, ctx: Laun
   env.set('CODEX_HOME', home);
   if (!env.get('PYTHONUTF8')) env.set('PYTHONUTF8', '1');
   if (!env.get('PYTHONIOENCODING')) env.set('PYTHONIOENCODING', 'utf-8');
+  if (!env.get('COLORTERM')) env.set('COLORTERM', 'truecolor');
 
   // Profile 的 args 在最前（exec 是解释器时它们是脚本路径；否则是 codex 的全局选项）
   const args: string[] = [...profile.args];

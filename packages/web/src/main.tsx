@@ -3,9 +3,11 @@ import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
 import { conn } from './lib/conn.ts';
 import { registerServiceWorker } from './lib/pwa.ts';
+import { initTheme } from './lib/theme.ts';
 import { trackViewport } from './lib/viewport.ts';
 import './styles.css';
 
+initTheme();
 trackViewport();
 registerServiceWorker();
 conn.start();

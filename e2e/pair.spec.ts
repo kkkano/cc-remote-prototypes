@@ -94,7 +94,7 @@ test('需要确认时推送；静音的会话不推', async ({ page }) => {
     await expect(state).toHaveText('需要确认', { timeout: 20_000 });
   };
   const approve = async () => {
-    await page.locator('.keys button', { hasText: '⏎' }).click();
+    await page.getByRole('button', { name: '允许一次' }).click();
     await expect(state).toHaveText('等你回复');
   };
 

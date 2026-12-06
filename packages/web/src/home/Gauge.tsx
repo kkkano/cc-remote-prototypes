@@ -1,12 +1,12 @@
-// 一个账号的额度仪表：外圈 5 小时、内圈 7 天；颜色和终端状态栏同一套阈值。
+// 账号额度卡片：外圈 5 小时、内圈 7 天，适配 Kettu 浅色/深色双主题。
 import { useEffect, useState } from 'react';
 import type { AgentKind, QuotaGroupInfo, QuotaSnapshot } from '@ccremote/protocol';
 import { agoText, heat, resetText } from '../lib/time.ts';
+import { AgentMark } from '../ui/Icons.tsx';
 
-const STROKE = { ok: 'var(--green)', warm: 'var(--yellow)', hot: 'var(--red)' };
+const STROKE = { ok: 'var(--done)', warm: 'var(--warn)', hot: 'var(--danger)' };
 
 function Ring({ five, seven }: { five: number | null; seven: number | null }) {
-  // 打开页面时从 0 画到当前值，只画这一次
   const [drawn, setDrawn] = useState(false);
   useEffect(() => {
     const r = requestAnimationFrame(() => requestAnimationFrame(() => setDrawn(true)));
@@ -16,15 +16,15 @@ function Ring({ five, seven }: { five: number | null; seven: number | null }) {
   const common = { transform: 'rotate(-90 50 50)', pathLength: 100, fill: 'none', strokeLinecap: 'round' as const };
   const label = [five != null ? `5 小时额度已用 ${five}%` : null, seven != null ? `7 天额度已用 ${seven}%` : null].filter(Boolean).join('，');
   return (
-    <svg width="92" height="92" viewBox="0 0 100 100" role="img" aria-label={label}>
-      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--s0)" strokeWidth="8" />
-      {five != null && <circle className="arc" cx="50" cy="50" r="42" stroke={STROKE[heat(five)]} strokeWidth="8" strokeDasharray={arc(five)} {...common} />}
-      <circle cx="50" cy="50" r="30" fill="none" stroke="var(--s0)" strokeWidth="6" />
-      {seven != null && <circle className="arc" cx="50" cy="50" r="30" stroke={STROKE[heat(seven)]} strokeWidth="6" strokeDasharray={arc(seven)} opacity=".75" {...common} />}
-      <text x="50" y="54" textAnchor="middle" className="big">
+    <svg width="96" height="96" viewBox="0 0 100 100" role="img" aria-label={label}>
+      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--ring-track)" strokeWidth="7.5" />
+      {five != null && <circle className="arc" cx="50" cy="50" r="42" stroke={STROKE[heat(five)]} strokeWidth="7.5" strokeDasharray={arc(five)} {...common} />}
+      <circle cx="50" cy="50" r="30" fill="none" stroke="var(--ring-track)" strokeWidth="5.5" />
+      {seven != null && <circle className="arc" cx="50" cy="50" r="30" stroke={STROKE[heat(seven)]} strokeWidth="5.5" strokeDasharray={arc(seven)} opacity=".8" {...common} />}
+      <text x="50" y="53" textAnchor="middle" className="big">
         {five != null ? `${Math.round(five)}%` : seven != null ? `${Math.round(seven)}%` : ''}
       </text>
-      <text x="50" y="67" textAnchor="middle" className="small">
+      <text x="50" y="66" textAnchor="middle" className="small">
         {five != null ? '5h' : '7d'}
       </text>
     </svg>
@@ -33,9 +33,9 @@ function Ring({ five, seven }: { five: number | null; seven: number | null }) {
 
 function Empty({ text }: { text: string }) {
   return (
-    <svg width="92" height="92" viewBox="0 0 100 100" aria-hidden="true">
-      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--s1)" strokeWidth="8" strokeDasharray="2 4" />
-      <text x="50" y="56" textAnchor="middle" className="big none">
+    <svg width="96" height="96" viewBox="0 0 100 100" aria-hidden="true">
+      <circle cx="50" cy="50" r="42" fill="none" stroke="var(--ring-track)" strokeWidth="7.5" strokeDasharray="3 4" />
+      <text x="50" y="55" textAnchor="middle" className="big none">
         {text}
       </text>
     </svg>
@@ -48,8 +48,9 @@ export function Gauge({ group, quota, now, agent = 'claude' }: { group: QuotaGro
   const hasData = !!(five || seven);
   return (
     <div className={`gauge agent-${agent}${hasData ? '' : ' none'}`}>
-      <div className="name" title={group.profiles.join('、')}>
-        {group.label}
+      <div className="gauge-head" title={group.profiles.join('、')}>
+        <AgentMark agent={agent} size={16} />
+        <span className="name">{group.label}</span>
       </div>
       {hasData ? <Ring five={five?.usedPercentage ?? null} seven={seven?.usedPercentage ?? null} /> : <Empty text={quota ? '无数据' : '—'} />}
       <div className="legend">
@@ -75,7 +76,7 @@ export function Gauge({ group, quota, now, agent = 'claude' }: { group: QuotaGro
         ) : (
           <>
             <span>还没有数据</span>
-            <span>这个账号有请求后更新</span>
+            <span>产生请求后自动更新</span>
           </>
         )}
       </div>

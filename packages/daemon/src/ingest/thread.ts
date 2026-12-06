@@ -1,0 +1,1039 @@
+// 会话结构化对话流聚合器：把 Claude transcript/hooks 与 Codex rollout/screen 统一成手机端可直接渲染的 ThreadItem 与 PendingPrompt。
+import type { AgentKind, DiffBlock, PendingPrompt, QuestionItem, ThreadItem, TodoItem, ToolCategory, WebSource } from '@ccremote/protocol';
+import type { RolloutLine } from './rollout.ts';
+import type { HookPayload } from '../state/machine.ts';
+import { buildTextDiff, buildWriteDiff, parseApplyPatch, shortPath } from './diff.ts';
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null);
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
+const MAX_ITEMS = 400;
+const MAX_OUTPUT_CHARS = 8000;
+const MAX_THINKING_CHARS = 12000;
+
+function clip(s: string, max: number): string {
+  return s.length > max ? s.slice(0, max) + '\n…（已截断）' : s;
+}
+
+function parseTs(v: unknown, fallback: number): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return fallback;
+}
+
+function safeJsonObj(v: unknown): Obj | null {
+  if (typeof v === 'string') {
+    try {
+      return obj(JSON.parse(v));
+    } catch {
+      return null;
+    }
+  }
+  return obj(v);
+}
+
+/** 从思考全文提取一句干净的可读标题（对标 Kettu thoughtTitle） */
+export function extractThoughtTitle(text: string): string | undefined {
+  const first = text
+    .split('\n')
+    .map((l) => l.replace(/^#+\s*/, '').replace(/^\*\*|\*\*$/g, '').trim())
+    .find(Boolean);
+  if (!first) return undefined;
+  return first.length > 72 ? first.slice(0, 72) + '…' : first;
+}
+
+/** 把 URL 缩短成可读的 host + path 形式 */
+function shortUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const path = u.pathname === '/' ? '' : u.pathname;
+    const out = `${u.hostname}${path}`;
+    return out.length > 64 ? out.slice(0, 64) + '…' : out;
+  } catch {
+    return raw.slice(0, 64);
+  }
+}
+
+/** 从工具输出里提取网页搜索 / 抓取的来源链接（去重，最多 8 条） */
+export function extractWebSources(raw: unknown, formattedOutput?: string): WebSource[] {
+  const out: WebSource[] = [];
+  const seen = new Set<string>();
+  const push = (url: string, title?: string) => {
+    const clean = url.trim().replace(/[),.;]+$/, '');
+    if (!/^https?:\/\//i.test(clean) || seen.has(clean) || out.length >= 8) return;
+    seen.add(clean);
+    const t = title?.trim();
+    out.push({ url: clean, ...(t && t !== clean ? { title: t.slice(0, 90) } : {}) });
+  };
+
+  const walk = (v: unknown, depth = 0) => {
+    if (depth > 4 || out.length >= 8 || !v) return;
+    if (typeof v === 'string') {
+      // Markdown 链接 [title](https://...)
+      for (const m of v.matchAll(/\[([^\]\n]{1,100})\]\((https?:\/\/[^\s)]+)\)/g)) {
+        push(m[2]!, m[1]);
+      }
+      // 裸链接兜底
+      for (const m of v.matchAll(/https?:\/\/[^\s<>"'`)\]]+/g)) {
+        push(m[0]);
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item, depth + 1);
+      return;
+    }
+    const o = obj(v);
+    if (!o) return;
+    if (typeof o.url === 'string') push(o.url, str(o.title) || str(o.name));
+    if (Array.isArray(o.results)) walk(o.results, depth + 1);
+    if (Array.isArray(o.content)) walk(o.content, depth + 1);
+    if (typeof o.text === 'string') walk(o.text, depth + 1);
+  };
+
+  walk(raw);
+  if (!out.length && formattedOutput) walk(formattedOutput);
+  return out;
+}
+
+/** 提取 TodoWrite / update_plan 列表 */
+function extractTodos(input: Obj | null): TodoItem[] | undefined {
+  const list = Array.isArray(input?.todos) ? input!.todos : Array.isArray(input?.plan) ? input!.plan : null;
+  if (!list) return undefined;
+  const out: TodoItem[] = [];
+  for (const raw of list) {
+    const o = obj(raw);
+    if (!o) continue;
+    const content = str(o.content) || str(o.step) || str(o.title);
+    if (!content) continue;
+    const rawStatus = str(o.status).toLowerCase();
+    const status: TodoItem['status'] =
+      rawStatus === 'completed' || rawStatus === 'done'
+        ? 'completed'
+        : rawStatus === 'in_progress' || rawStatus === 'running'
+          ? 'in_progress'
+          : 'pending';
+    const activeForm = str(o.activeForm) || undefined;
+    out.push({ content, status, ...(activeForm ? { activeForm } : {}) });
+  }
+  return out.length ? out : undefined;
+}
+
+/** 从命令输出中尽量识别退出码 */
+function extractExitCode(raw: unknown, output?: string): number | undefined {
+  const o = obj(raw);
+  const direct = num(o?.exitCode) ?? num(o?.exit_code) ?? num(o?.code);
+  if (direct !== undefined) return direct;
+  if (output) {
+    const m = /(?:^|\n)Exit code[: ]+(\d+)/i.exec(output) ?? /Process exited with code (\d+)/i.exec(output);
+    if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
+/** 解析 MCP 工具名：mcp__<server>__<tool> */
+function parseMcpName(tool: string): { server: string; tool: string } | null {
+  if (!tool.startsWith('mcp__')) return null;
+  const rest = tool.slice(5);
+  const idx = rest.indexOf('__');
+  if (idx <= 0) return null;
+  const server = rest.slice(0, idx).replace(/^plugin_/, '').replace(/_/g, ' ');
+  const fn = rest.slice(idx + 2).replace(/_/g, ' ');
+  return { server, tool: fn };
+}
+
+export interface ToolDescription {
+  category: ToolCategory;
+  verb: string;
+  target?: string;
+  summary: string;
+  detail?: string;
+  diff?: DiffBlock;
+  questions?: QuestionItem[];
+  todos?: TodoItem[];
+  subagent?: { type?: string; description: string };
+  web?: { query?: string; url?: string; sources?: WebSource[] };
+  skill?: { name: string; args?: string };
+  mcp?: { server: string; tool: string };
+}
+
+/** 工具的一行可读摘要和精细分类元数据（对标 Kettu toolLabel + 专项卡片） */
+export function describeTool(tool: string, rawInput: unknown, cwd?: string): ToolDescription {
+  const input = safeJsonObj(rawInput);
+  const s = (k: string) => str(input?.[k]);
+  const patchText = typeof rawInput === 'string' && rawInput.includes('*** ') ? rawInput : s('patch') || s('input');
+
+  if (tool === 'apply_patch' || (patchText && patchText.includes('*** Begin Patch'))) {
+    const diff = parseApplyPatch(patchText, cwd) ?? undefined;
+    const target = diff?.filePath;
+    return {
+      category: 'edit',
+      verb: '编辑',
+      ...(target ? { target } : {}),
+      summary: target ? `编辑 ${target}` : '应用补丁',
+      detail: target ?? clip(patchText, 600),
+      ...(diff ? { diff } : {}),
+    };
+  }
+
+  // MCP 工具识别（如 mcp__tavily__tavily_search、mcp__plugin_playwright__browser_click）
+  const mcp = parseMcpName(tool);
+  if (mcp) {
+    const q = s('query') || s('url') || s('selector') || s('path') || s('file_path');
+    const isWeb = /search|fetch|crawl|extract|browse|navigate/i.test(tool);
+    if (isWeb && (s('query') || s('url'))) {
+      const query = s('query');
+      const url = s('url');
+      const target = query ? query.slice(0, 70) : shortUrl(url);
+      const verb = query ? '网页搜索' : '抓取网页';
+      return {
+        category: 'fetch',
+        verb,
+        target,
+        summary: `${verb} ${target}`,
+        detail: query || url,
+        web: { ...(query ? { query } : {}), ...(url ? { url } : {}) },
+        mcp,
+      };
+    }
+    const target = q ? q.slice(0, 64) : mcp.tool;
+    return {
+      category: 'mcp',
+      verb: mcp.server,
+      target,
+      summary: q ? `${mcp.tool} · ${target}` : `${mcp.server} · ${mcp.tool}`,
+      detail: input ? clip(JSON.stringify(input, null, 2), 1200) : undefined,
+      mcp,
+    };
+  }
+
+  switch (tool) {
+    case 'Bash':
+    case 'PowerShell':
+    case 'exec_command':
+    case 'exec':
+    case 'shell':
+    case 'local_shell_call': {
+      const cmdRaw = input?.command ?? input?.cmd ?? (Array.isArray(obj(input?.action)?.command) ? obj(input?.action)!.command : undefined);
+      const cmd = Array.isArray(cmdRaw) ? cmdRaw.map(String).join(' ') : str(cmdRaw) || (typeof rawInput === 'string' ? rawInput : '');
+      const oneLine = cmd.replace(/\s+/g, ' ').trim();
+      const target = oneLine ? oneLine.slice(0, 90) : tool;
+      return {
+        category: 'execute',
+        verb: '运行',
+        target,
+        summary: oneLine ? oneLine.slice(0, 90) : tool,
+        ...(cmd ? { detail: clip(cmd, 2000) } : {}),
+      };
+    }
+    case 'Read': {
+      const fp = shortPath(s('file_path'), cwd);
+      const offset = num(input?.offset);
+      const limit = num(input?.limit);
+      const range = offset && limit ? `:${offset}-${offset + limit - 1}` : offset ? `:${offset}+` : '';
+      const target = fp ? `${fp}${range}` : undefined;
+      return {
+        category: 'read',
+        verb: '读取',
+        ...(target ? { target } : {}),
+        summary: target ? `读取 ${target}` : '读取文件',
+        ...(target ? { detail: target } : {}),
+      };
+    }
+    case 'Edit': {
+      const fp = shortPath(s('file_path'), cwd);
+      const oldS = s('old_string');
+      const newS = s('new_string');
+      const diff = fp && (oldS || newS) ? buildTextDiff(fp, oldS, newS, cwd) : undefined;
+      return {
+        category: 'edit',
+        verb: '编辑',
+        ...(fp ? { target: fp } : {}),
+        summary: fp ? `编辑 ${fp}` : '编辑文件',
+        ...(fp ? { detail: fp } : {}),
+        ...(diff ? { diff } : {}),
+      };
+    }
+    case 'MultiEdit': {
+      const fp = shortPath(s('file_path'), cwd);
+      const edits = Array.isArray(input?.edits) ? input!.edits : [];
+      const first = obj(edits[0]);
+      const diff = fp && first ? buildTextDiff(fp, str(first.old_string), str(first.new_string), cwd) : undefined;
+      return {
+        category: 'edit',
+        verb: '批量编辑',
+        ...(fp ? { target: fp } : {}),
+        summary: fp ? `批量编辑 ${fp}` : '批量编辑文件',
+        ...(fp ? { detail: fp } : {}),
+        ...(diff ? { diff } : {}),
+      };
+    }
+    case 'Write': {
+      const fp = shortPath(s('file_path'), cwd);
+      const content = s('content');
+      const diff = fp && content ? buildWriteDiff(fp, content, cwd) : undefined;
+      return {
+        category: 'edit',
+        verb: '写入',
+        ...(fp ? { target: fp } : {}),
+        summary: fp ? `写入 ${fp}` : '写入文件',
+        ...(fp ? { detail: fp } : {}),
+        ...(diff ? { diff } : {}),
+      };
+    }
+    case 'Grep': {
+      const pat = s('pattern');
+      const scope = s('path') ? ` · ${shortPath(s('path'), cwd)}` : '';
+      const target = pat ? `${pat.slice(0, 52)}${scope}` : undefined;
+      return {
+        category: 'search',
+        verb: '搜索',
+        ...(target ? { target } : {}),
+        summary: pat ? `搜索 ${pat.slice(0, 60)}` : '搜索内容',
+        ...(pat ? { detail: `${pat}${scope}` } : {}),
+      };
+    }
+    case 'Glob': {
+      const pat = s('pattern');
+      const target = pat ? pat.slice(0, 60) : undefined;
+      return {
+        category: 'search',
+        verb: '查找',
+        ...(target ? { target } : {}),
+        summary: pat ? `查找 ${pat.slice(0, 60)}` : '查找文件',
+        ...(pat ? { detail: pat } : {}),
+      };
+    }
+    case 'WebSearch':
+    case 'web_search': {
+      const q = s('query');
+      const target = q ? q.slice(0, 72) : undefined;
+      return {
+        category: 'fetch',
+        verb: '网页搜索',
+        ...(target ? { target } : {}),
+        summary: q ? `网页搜索 ${q.slice(0, 60)}` : '网页搜索',
+        ...(q ? { detail: q } : {}),
+        web: { ...(q ? { query: q } : {}) },
+      };
+    }
+    case 'WebFetch':
+    case 'web_fetch': {
+      const url = s('url');
+      const target = url ? shortUrl(url) : undefined;
+      return {
+        category: 'fetch',
+        verb: '抓取网页',
+        ...(target ? { target } : {}),
+        summary: url ? `抓取 ${url.slice(0, 60)}` : '抓取网页',
+        ...(url ? { detail: url } : {}),
+        web: { ...(url ? { url } : {}) },
+      };
+    }
+    case 'Skill': {
+      const name = s('skill') || s('name') || 'skill';
+      const args = s('args') || undefined;
+      return {
+        category: 'skill',
+        verb: '加载技能',
+        target: name,
+        summary: args ? `加载技能 ${name} · ${args.slice(0, 40)}` : `加载技能 ${name}`,
+        ...(args ? { detail: args } : {}),
+        skill: { name, ...(args ? { args } : {}) },
+      };
+    }
+    case 'Agent':
+    case 'Task': {
+      const desc = s('description') || s('prompt').slice(0, 60) || '后台子任务';
+      const type = s('subagent_type') || undefined;
+      return {
+        category: 'agent',
+        verb: '委派子任务',
+        target: desc.slice(0, 68),
+        summary: desc ? `子任务：${desc.slice(0, 60)}` : '启动子任务',
+        detail: s('prompt') ? clip(s('prompt'), 1200) : desc,
+        subagent: { ...(type ? { type } : {}), description: desc },
+      };
+    }
+    case 'TodoWrite':
+    case 'update_plan': {
+      const todos = extractTodos(input);
+      const done = todos?.filter((t) => t.status === 'completed').length ?? 0;
+      const total = todos?.length ?? 0;
+      const target = total ? `${done}/${total} 项` : '任务计划';
+      return {
+        category: 'todo',
+        verb: '更新计划',
+        target,
+        summary: total ? `更新计划 (${done}/${total})` : '更新任务计划',
+        ...(todos ? { todos } : {}),
+      };
+    }
+    case 'ToolSearch': {
+      const q = s('query');
+      return {
+        category: 'search',
+        verb: '加载工具',
+        ...(q ? { target: q.slice(0, 60) } : {}),
+        summary: q ? `加载工具 ${q.slice(0, 60)}` : '加载扩展工具',
+        ...(q ? { detail: q } : {}),
+      };
+    }
+    case 'AskUserQuestion': {
+      const qs = extractQuestions(input);
+      const firstQ = qs[0]?.question ?? '等待你的选择';
+      return {
+        category: 'other',
+        verb: '向你提问',
+        target: firstQ.slice(0, 70),
+        summary: firstQ.slice(0, 70),
+        detail: firstQ,
+        ...(qs.length ? { questions: qs } : {}),
+      };
+    }
+    default: {
+      const fp = s('file_path') || s('path');
+      const target = fp ? shortPath(fp, cwd) : undefined;
+      const detail = fp ? shortPath(fp, cwd) : input ? clip(JSON.stringify(input, null, 2), 600) : '';
+      return {
+        category: 'other',
+        verb: tool,
+        ...(target ? { target } : {}),
+        summary: fp ? `${tool} ${shortPath(fp, cwd)}` : tool,
+        ...(detail ? { detail } : {}),
+      };
+    }
+  }
+}
+
+export function extractQuestions(input: Obj | null): QuestionItem[] {
+  if (!input || !Array.isArray(input.questions)) return [];
+  const out: QuestionItem[] = [];
+  for (const raw of input.questions) {
+    const q = obj(raw);
+    if (!q || typeof q.question !== 'string' || !Array.isArray(q.options)) continue;
+    const options = q.options
+      .map((o) => obj(o))
+      .filter((o): o is Obj => !!o && typeof o.label === 'string')
+      .map((o) => ({ label: str(o.label), ...(typeof o.description === 'string' ? { description: o.description } : {}) }));
+    if (!options.length) continue;
+    out.push({
+      ...(typeof q.header === 'string' ? { header: q.header } : {}),
+      question: q.question,
+      ...(typeof q.multiSelect === 'boolean' ? { multiSelect: q.multiSelect } : {}),
+      options,
+    });
+  }
+  return out;
+}
+
+export function formatToolOutput(raw: unknown): string {
+  if (typeof raw === 'string') return clip(raw.trim(), MAX_OUTPUT_CHARS);
+  if (Array.isArray(raw)) {
+    const texts = raw
+      .map((p) => {
+        const o = obj(p);
+        return typeof p === 'string' ? p : o && typeof o.text === 'string' ? o.text : '';
+      })
+      .filter(Boolean);
+    return clip(texts.join('\n').trim(), MAX_OUTPUT_CHARS);
+  }
+  const o = obj(raw);
+  if (!o) return '';
+  if (typeof o.stdout === 'string' || typeof o.stderr === 'string') {
+    const combined = [str(o.stdout), str(o.stderr)].filter(Boolean).join('\n').trim();
+    return clip(combined, MAX_OUTPUT_CHARS);
+  }
+  if (typeof o.content === 'string') return clip(o.content.trim(), MAX_OUTPUT_CHARS);
+  if (typeof o.text === 'string') return clip(o.text.trim(), MAX_OUTPUT_CHARS);
+  try {
+    return clip(JSON.stringify(o, null, 2), MAX_OUTPUT_CHARS);
+  } catch {
+    return '';
+  }
+}
+
+/** 构造审批卡片数据 */
+export function buildApprovalPrompt(
+  agent: AgentKind,
+  tool: string,
+  rawInput: unknown,
+  cwd: string | undefined,
+  now: number,
+  fallbackMessage?: string,
+): PendingPrompt {
+  const actor = agent === 'codex' ? 'Codex' : 'Claude Code';
+  const info = describeTool(tool, rawInput, cwd);
+  const verb =
+    tool === 'Edit' || tool === 'MultiEdit' || tool === 'apply_patch'
+      ? '想编辑文件'
+      : tool === 'Write'
+        ? '想写入文件'
+        : tool === 'Bash' || tool === 'PowerShell' || tool === 'exec_command' || tool === 'exec' || tool === 'shell'
+          ? '想运行命令'
+          : `想使用 ${tool}`;
+  return {
+    kind: 'approval',
+    id: `apr-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    tool,
+    title: `${actor} ${verb}`,
+    detail: info.detail || fallbackMessage || info.summary || '请确认是否允许继续执行',
+    ...(info.diff ? { diff: info.diff } : {}),
+    allowAlways: true,
+    createdAt: now,
+  };
+}
+
+/** 从 Codex 或 Claude 终端审批画面提取可读的命令行/提示，作为审批卡兜底。 */
+export function extractScreenApproval(agent: AgentKind, screen: string, now: number): PendingPrompt {
+  const lines = screen
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const cmdLine = lines.find((l) => /^\$\s+\S/.test(l));
+  const detail = cmdLine
+    ? cmdLine.replace(/^\$\s+/, '')
+    : lines
+        .filter((l) => !/^(›|❯|\d+\.|Press enter|enter select)/i.test(l))
+        .slice(-4)
+        .join('\n')
+        .slice(0, 300);
+  const actor = agent === 'codex' ? 'Codex' : 'Claude Code';
+  return {
+    kind: 'approval',
+    id: `apr-${now}-${Math.random().toString(36).slice(2, 6)}`,
+    tool: cmdLine ? 'Bash' : 'Permission',
+    title: cmdLine ? `${actor} 想运行命令` : `${actor} 等待确认`,
+    detail: detail || '请确认是否允许执行当前操作',
+    allowAlways: agent === 'claude',
+    createdAt: now,
+  };
+}
+
+/** 过滤内部注入的 XML 系统标签（如 <command-name>、<local-command-caveat>、<turn_aborted>） */
+function cleanUserText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^<(?:local-command-caveat|system-reminder|turn_aborted|environment_context|permissions instructions)\b/i.test(trimmed)) return '';
+  const cmd = /<command-name>([^<]+)<\/command-name>/.exec(trimmed);
+  if (cmd) {
+    const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(trimmed)?.[1]?.trim() ?? '';
+    return args ? `${cmd[1]!.trim()} ${args}` : cmd[1]!.trim();
+  }
+  return trimmed;
+}
+
+export interface IngestResult {
+  changed: ThreadItem[];
+  branch?: string;
+  pending?: PendingPrompt | null;
+  lastPreview?: string;
+}
+
+export class ThreadStore {
+  private readonly items: ThreadItem[] = [];
+  private readonly byId = new Map<string, number>();
+  private readonly byCallId = new Map<string, string>();
+  private seq = 0;
+  /** 最近一条待执行或运行中的工具信息，用来在 permission_prompt 到达时填充审批卡片 */
+  private lastTool: { name: string; input: unknown; callId?: string } | null = null;
+  /** 记录已写入的文本指纹，避免 hook 与 transcript 重复追加同一条消息 */
+  private recentUsers: { text: string; ts: number; id: string }[] = [];
+  private recentAssistants: { text: string; ts: number; id: string }[] = [];
+  private lastHookToolId: string | null = null;
+
+  constructor(private readonly agent: AgentKind, private readonly cwd: string) {}
+
+  snapshot(): ThreadItem[] {
+    return this.items.slice();
+  }
+
+  getLastTool(): { name: string; input: unknown; callId?: string } | null {
+    return this.lastTool;
+  }
+
+  private nextId(prefix: string): string {
+    return `${prefix}-${++this.seq}`;
+  }
+
+  upsert(item: ThreadItem): ThreadItem[] {
+    const existingIdx = this.byId.get(item.id);
+    if (existingIdx !== undefined) {
+      this.items[existingIdx] = item;
+      return [item];
+    }
+    this.byId.set(item.id, this.items.length);
+    this.items.push(item);
+    if (this.items.length > MAX_ITEMS) {
+      const drop = this.items.length - MAX_ITEMS;
+      this.items.splice(0, drop);
+      this.byId.clear();
+      this.items.forEach((it, i) => this.byId.set(it.id, i));
+    }
+    return [item];
+  }
+
+  /** 将当前所有未结束的流式思考/回复收尾（以及在中断/失败时收尾悬空的 running 工具） */
+  finishStreaming(opts: { finalizeToolsAs?: 'done' | 'error' | 'denied'; now?: number } = {}): ThreadItem[] {
+    const changed: ThreadItem[] = [];
+    const now = opts.now ?? Date.now();
+    for (let i = 0; i < this.items.length; i++) {
+      const it = this.items[i]!;
+      if ((it.kind === 'assistant' || it.kind === 'thinking') && it.streaming) {
+        const next: ThreadItem = { ...it, streaming: false };
+        this.items[i] = next;
+        changed.push(next);
+      } else if (opts.finalizeToolsAs && it.kind === 'tool' && it.status === 'running') {
+        const durationMs = it.durationMs ?? (it.startedAt ? Math.max(1, now - it.startedAt) : undefined);
+        const next: ThreadItem = {
+          ...it,
+          status: opts.finalizeToolsAs,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+        };
+        this.items[i] = next;
+        changed.push(next);
+      }
+    }
+    return changed;
+  }
+
+  /** 添加用户消息，与近期相同文本自动去重 */
+  addUser(text: string, ts: number, explicitId?: string): ThreadItem[] {
+    const clean = cleanUserText(text);
+    if (!clean) return [];
+    const dup = this.recentUsers.find((r) => r.text === clean && Math.abs(ts - r.ts) < 15_000);
+    if (dup) return [];
+    const id = explicitId ?? this.nextId('u');
+    this.recentUsers.push({ text: clean, ts, id });
+    if (this.recentUsers.length > 20) this.recentUsers.shift();
+    return this.upsert({ id, ts, kind: 'user', text: clean });
+  }
+
+  /** 添加助手消息，与近期相同文本自动去重（若已有流式版本，原地更新并取消 streaming） */
+  addAssistant(text: string, ts: number, opts: { id?: string; model?: string; durationMs?: number; streaming?: boolean } = {}): ThreadItem[] {
+    const clean = text.trim();
+    if (!clean) return [];
+    const dup = this.recentAssistants.find((r) => r.text === clean && Math.abs(ts - r.ts) < 15_000);
+    if (dup) {
+      const idx = this.byId.get(dup.id);
+      const prev = idx !== undefined ? this.items[idx] : undefined;
+      if (prev && prev.kind === 'assistant' && prev.streaming && !opts.streaming) {
+        return this.upsert({ ...prev, streaming: false, ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}) });
+      }
+      return [];
+    }
+    const id = opts.id ?? this.nextId('a');
+    this.recentAssistants.push({ text: clean, ts, id });
+    if (this.recentAssistants.length > 20) this.recentAssistants.shift();
+    return this.upsert({
+      id,
+      ts,
+      kind: 'assistant',
+      text: clean,
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+      ...(opts.streaming ? { streaming: true } : {}),
+    });
+  }
+
+  addNotice(level: 'info' | 'warn' | 'error', text: string, ts: number): ThreadItem[] {
+    const clean = text.trim();
+    if (!clean) return [];
+    return this.upsert({ id: this.nextId('n'), ts, kind: 'notice', level, text: clean });
+  }
+
+  private upsertTool(params: {
+    id?: string;
+    callId?: string;
+    name: string;
+    input: unknown;
+    ts: number;
+    status?: 'running' | 'done' | 'denied' | 'error';
+  }): { changed: ThreadItem[]; questions?: QuestionItem[] } {
+    const info = describeTool(params.name, params.input, this.cwd);
+    this.lastTool = { name: params.name, input: params.input, ...(params.callId ? { callId: params.callId } : {}) };
+    let id = params.id;
+    if (!id && params.callId) id = this.byCallId.get(params.callId);
+    if (!id && this.lastHookToolId) {
+      // 如果刚通过 PreToolUse 创建了同名工具，合并到同一条，避免重复行
+      const prevIdx = this.byId.get(this.lastHookToolId);
+      const prev = prevIdx !== undefined ? this.items[prevIdx] : undefined;
+      if (prev && prev.kind === 'tool' && prev.name === params.name && prev.summary === info.summary && Math.abs(params.ts - prev.ts) < 10_000) {
+        id = prev.id;
+        this.lastHookToolId = null;
+      }
+    }
+    if (!id) id = params.callId ? `tool-${params.callId}` : this.nextId('t');
+    if (params.callId) this.byCallId.set(params.callId, id);
+
+    const prevIdx = this.byId.get(id);
+    const prev = prevIdx !== undefined ? this.items[prevIdx] : undefined;
+    const prevTool = prev?.kind === 'tool' ? prev : undefined;
+    const status = params.status ?? prevTool?.status ?? 'running';
+    const item: ThreadItem = {
+      id,
+      ts: prevTool?.ts ?? params.ts,
+      kind: 'tool',
+      ...(params.callId ? { callId: params.callId } : {}),
+      name: params.name,
+      category: info.category,
+      verb: info.verb,
+      ...(info.target ? { target: info.target } : {}),
+      summary: info.summary,
+      status,
+      startedAt: prevTool?.startedAt ?? params.ts,
+      ...(info.detail ? { detail: info.detail } : {}),
+      ...(info.diff ? { diff: info.diff } : {}),
+      ...(info.todos ? { todos: info.todos } : {}),
+      ...(info.subagent ? { subagent: info.subagent } : {}),
+      ...(info.web ? { web: { ...info.web, ...(prevTool?.web?.sources ? { sources: prevTool.web.sources } : {}) } } : {}),
+      ...(info.skill ? { skill: info.skill } : {}),
+      ...(info.mcp ? { mcp: info.mcp } : {}),
+      ...(prevTool?.output ? { output: prevTool.output } : {}),
+      ...(prevTool?.durationMs !== undefined ? { durationMs: prevTool.durationMs } : {}),
+      ...(prevTool?.exitCode !== undefined ? { exitCode: prevTool.exitCode } : {}),
+    };
+    return { changed: this.upsert(item), ...(info.questions ? { questions: info.questions } : {}) };
+  }
+
+  private completeTool(params: {
+    callId?: string;
+    id?: string;
+    name?: string;
+    rawOutput?: unknown;
+    output?: string;
+    status: 'done' | 'denied' | 'error';
+    durationMs?: number;
+    now?: number;
+  }): ThreadItem[] {
+    let id = params.id ?? (params.callId ? this.byCallId.get(params.callId) : undefined);
+    if (!id && params.name) {
+      for (let i = this.items.length - 1; i >= 0; i--) {
+        const it = this.items[i]!;
+        if (it.kind === 'tool' && it.name === params.name && it.status === 'running') {
+          id = it.id;
+          break;
+        }
+      }
+    }
+    if (!id) return [];
+    const idx = this.byId.get(id);
+    const prev = idx !== undefined ? this.items[idx] : undefined;
+    if (!prev || prev.kind !== 'tool') return [];
+
+    const now = params.now ?? Date.now();
+    const durationMs = params.durationMs ?? prev.durationMs ?? (prev.startedAt ? Math.max(1, now - prev.startedAt) : undefined);
+    const exitCode = prev.category === 'execute' ? extractExitCode(params.rawOutput, params.output) ?? prev.exitCode : prev.exitCode;
+    const finalStatus: 'done' | 'denied' | 'error' = exitCode !== undefined && exitCode !== 0 && params.status === 'done' ? 'error' : params.status;
+
+    let web = prev.web;
+    if (prev.category === 'fetch') {
+      const sources = extractWebSources(params.rawOutput, params.output);
+      if (sources.length) web = { ...(prev.web ?? {}), sources };
+    }
+
+    const updated: ThreadItem = {
+      ...prev,
+      status: finalStatus,
+      ...(params.output ? { output: params.output } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(web ? { web } : {}),
+    };
+    return this.upsert(updated);
+  }
+
+  /** 解析一条 Claude transcript.jsonl 记录 */
+  ingestClaudeLine(line: Record<string, unknown>, now = Date.now(), replay = false): IngestResult {
+    const out: IngestResult = { changed: [] };
+    if (line.isSidechain === true || line.isMeta === true) return out;
+    const branch = str(line.gitBranch);
+    if (branch) out.branch = branch;
+
+    const ts = parseTs(line.timestamp, now);
+    const type = str(line.type);
+    const msg = obj(line.message);
+
+    if (type === 'user' && msg?.role === 'user') {
+      const content = msg.content;
+      if (typeof content === 'string') {
+        out.changed.push(...this.addUser(content, ts, str(line.uuid) ? `cu-${str(line.uuid)}` : undefined));
+      } else if (Array.isArray(content)) {
+        const textParts: string[] = [];
+        for (const rawPart of content) {
+          const part = obj(rawPart);
+          if (!part) continue;
+          const pt = str(part.type);
+          if (pt === 'text' && typeof part.text === 'string') {
+            textParts.push(part.text);
+          } else if (pt === 'tool_result') {
+            const callId = str(part.tool_use_id);
+            const output = formatToolOutput(part.content);
+            const isErr = part.is_error === true;
+            out.changed.push(
+              ...this.completeTool({ callId, rawOutput: part.content, output, status: isErr ? 'error' : 'done', now: ts }),
+            );
+            if (!replay) out.pending = null;
+          }
+        }
+        const joined = textParts.join('\n').trim();
+        if (joined) {
+          out.changed.push(...this.addUser(joined, ts, str(line.uuid) ? `cu-${str(line.uuid)}` : undefined));
+        }
+      }
+    } else if (type === 'assistant' && msg?.role === 'assistant') {
+      const content = msg.content;
+      const model = str(msg.model) || str(line.requestedModel) || undefined;
+      const msgId = str(msg.id);
+      const baseUuid = msgId || str(line.uuid) || this.nextId('ca');
+      const isStreaming = !replay && (msg.stop_reason === null || msg.stop_reason === undefined);
+      if (typeof content === 'string') {
+        out.changed.push(...this.addAssistant(content, ts, { id: `ca-${baseUuid}`, ...(model ? { model } : {}), streaming: isStreaming }));
+        out.lastPreview = content.replace(/\s+/g, ' ').trim().slice(0, 100);
+      } else if (Array.isArray(content)) {
+        content.forEach((rawPart, i) => {
+          const part = obj(rawPart);
+          if (!part) return;
+          const pt = str(part.type);
+          if (pt === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim()) {
+            const durationMs = num(line.thinkingDurationMs);
+            const thinkingText = clip(part.thinking.trim(), MAX_THINKING_CHARS);
+            const title = extractThoughtTitle(thinkingText);
+            out.changed.push(
+              ...this.upsert({
+                id: `cth-${baseUuid}-${i}`,
+                ts,
+                kind: 'thinking',
+                text: thinkingText,
+                ...(title ? { title } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {}),
+                ...(isStreaming ? { streaming: true } : {}),
+              }),
+            );
+          } else if (pt === 'text' && typeof part.text === 'string' && part.text.trim()) {
+            out.changed.push(
+              ...this.addAssistant(part.text, ts, { id: `ca-${baseUuid}-${i}`, ...(model ? { model } : {}), streaming: isStreaming }),
+            );
+            out.lastPreview = part.text.replace(/\s+/g, ' ').trim().slice(0, 100);
+          } else if (pt === 'tool_use') {
+            const name = str(part.name) || 'Tool';
+            const callId = str(part.id) || undefined;
+            const r = this.upsertTool({ ...(callId ? { callId } : {}), name, input: part.input, ts, status: replay ? 'done' : 'running' });
+            out.changed.push(...r.changed);
+            if (!replay && r.questions?.length) {
+              out.pending = {
+                kind: 'question',
+                id: callId ? `q-${callId}` : this.nextId('q'),
+                questions: r.questions,
+                createdAt: now,
+              };
+            }
+          }
+        });
+      }
+    }
+    return out;
+  }
+
+  /** 解析一条 Claude hook 事件（在 transcript 尚未落盘或测试假进程无 transcript 时实时补充流） */
+  ingestClaudeHook(h: HookPayload & { prompt?: string; tool_response?: unknown; duration_ms?: number }, now: number): IngestResult {
+    const out: IngestResult = { changed: [] };
+    switch (h.hook_event_name) {
+      case 'UserPromptSubmit': {
+        out.pending = null;
+        out.changed.push(...this.finishStreaming({ now }));
+        if (typeof h.prompt === 'string' && h.prompt.trim()) {
+          out.changed.push(...this.addUser(h.prompt, now));
+        }
+        break;
+      }
+      case 'PreToolUse': {
+        out.changed.push(...this.finishStreaming({ now }));
+        if (h.tool_name) {
+          const r = this.upsertTool({ name: h.tool_name, input: h.tool_input, ts: now, status: 'running' });
+          out.changed.push(...r.changed);
+          if (r.changed[0]) this.lastHookToolId = r.changed[0].id;
+          if (r.questions?.length) {
+            out.pending = {
+              kind: 'question',
+              id: this.nextId('q'),
+              questions: r.questions,
+              createdAt: now,
+            };
+          }
+        }
+        break;
+      }
+      case 'PermissionRequest': {
+        const tool = h.tool_name || this.lastTool?.name || 'Permission';
+        const input = h.tool_input ?? this.lastTool?.input;
+        const qs = tool === 'AskUserQuestion' ? extractQuestions(safeJsonObj(input)) : [];
+        if (qs.length) {
+          out.pending = { kind: 'question', id: this.nextId('q'), questions: qs, createdAt: now };
+        } else {
+          out.pending = buildApprovalPrompt('claude', tool, input, this.cwd, now, h.message);
+        }
+        break;
+      }
+      case 'Notification': {
+        if (h.notification_type === 'permission_prompt') {
+          const tool = h.tool_name || this.lastTool?.name || 'Permission';
+          const input = h.tool_input ?? this.lastTool?.input;
+          const qs = tool === 'AskUserQuestion' ? extractQuestions(safeJsonObj(input)) : [];
+          if (qs.length) {
+            out.pending = { kind: 'question', id: this.nextId('q'), questions: qs, createdAt: now };
+          } else {
+            out.pending = buildApprovalPrompt('claude', tool, input, this.cwd, now, h.message);
+          }
+        }
+        break;
+      }
+      case 'PostToolUse': {
+        out.pending = null;
+        this.lastHookToolId = null;
+        const output = formatToolOutput(h.tool_response);
+        out.changed.push(
+          ...this.completeTool({
+            ...(h.tool_name ? { name: h.tool_name } : {}),
+            rawOutput: h.tool_response,
+            ...(output ? { output } : {}),
+            status: 'done',
+            ...(typeof h.duration_ms === 'number' ? { durationMs: h.duration_ms } : {}),
+            now,
+          }),
+        );
+        break;
+      }
+      case 'Stop': {
+        out.pending = null;
+        this.lastTool = null;
+        out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'done', now }));
+        if (typeof h.last_assistant_message === 'string' && h.last_assistant_message.trim()) {
+          out.changed.push(...this.addAssistant(h.last_assistant_message, now));
+          out.lastPreview = h.last_assistant_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+        }
+        break;
+      }
+      case 'StopFailure': {
+        out.pending = null;
+        this.lastTool = null;
+        out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'error', now }));
+        const text = h.last_assistant_message || h.error || '任务执行出错';
+        out.changed.push(...this.addNotice(h.error === 'rate_limit' ? 'warn' : 'error', text, now));
+        out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+        break;
+      }
+    }
+    return out;
+  }
+
+  /** 解析一条 Codex rollout JSONL 记录 */
+  ingestCodexLine(line: RolloutLine, now = Date.now(), replay = false): IngestResult {
+    const out: IngestResult = { changed: [] };
+    const ts = parseTs(line.timestamp, now);
+    const p = obj(line.payload) ?? {};
+    const sub = str(p.type);
+
+    if (line.type === 'session_meta') {
+      const git = obj(p.git);
+      const branch = str(git?.branch);
+      if (branch) out.branch = branch;
+      return out;
+    }
+
+    if (line.type === 'response_item') {
+      if (sub === 'message') {
+        const role = str(p.role);
+        const text = extractCodexContentText(p.content);
+        if (role === 'user' && text) {
+          out.changed.push(...this.addUser(text, ts));
+        } else if (role === 'assistant' && text) {
+          out.changed.push(...this.addAssistant(text, ts));
+          out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+        }
+      } else if (sub === 'reasoning') {
+        const summary = Array.isArray(p.summary)
+          ? p.summary
+              .map((s) => obj(s))
+              .map((s) => str(s?.text))
+              .filter(Boolean)
+              .join('\n')
+          : str(p.text);
+        if (summary.trim()) {
+          const text = clip(summary.trim(), MAX_THINKING_CHARS);
+          const title = extractThoughtTitle(text);
+          out.changed.push(
+            ...this.upsert({
+              id: str(p.id) ? `xr-${str(p.id)}` : this.nextId('xr'),
+              ts,
+              kind: 'thinking',
+              text,
+              ...(title ? { title } : {}),
+            }),
+          );
+        }
+      } else if (sub === 'function_call' || sub === 'custom_tool_call' || sub === 'local_shell_call') {
+        const name = str(p.name) || sub;
+        const callId = str(p.call_id) || str(p.id) || undefined;
+        const r = this.upsertTool({
+          ...(callId ? { callId } : {}),
+          name,
+          input: p.arguments ?? p.input ?? p.action,
+          ts,
+          status: replay ? 'done' : 'running',
+        });
+        out.changed.push(...r.changed);
+      } else if (sub === 'function_call_output' || sub === 'custom_tool_call_output') {
+        const callId = str(p.call_id);
+        const output = formatToolOutput(p.output);
+        out.changed.push(...this.completeTool({ callId, rawOutput: p.output, ...(output ? { output } : {}), status: 'done', now: ts }));
+        if (!replay) out.pending = null;
+      }
+      return out;
+    }
+
+    if (line.type === 'event_msg' && !replay) {
+      if (sub === 'task_complete') {
+        out.pending = null;
+        this.lastTool = null;
+        const err = obj(p.error);
+        out.changed.push(...this.finishStreaming({ finalizeToolsAs: err ? 'error' : 'done', now: ts }));
+        if (err) {
+          const msg = str(err.message) || str(err.codex_error_info) || '执行出错';
+          const isLimit = /usage_limit/.test(str(err.codex_error_info));
+          out.changed.push(...this.addNotice(isLimit ? 'warn' : 'error', msg, ts));
+          out.lastPreview = msg.slice(0, 100);
+        } else if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
+          out.changed.push(...this.addAssistant(p.last_agent_message, ts));
+          out.lastPreview = p.last_agent_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+        }
+      } else if (sub === 'turn_aborted') {
+        out.pending = null;
+        this.lastTool = null;
+        out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'denied', now: ts }));
+        out.changed.push(...this.addNotice('info', '已中断当前回复', ts));
+      }
+    }
+    return out;
+  }
+}
+
+function extractCodexContentText(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const raw of content) {
+    const o = obj(raw);
+    if (!o) continue;
+    const t = str(o.type);
+    if ((t === 'input_text' || t === 'output_text' || t === 'text') && typeof o.text === 'string') {
+      parts.push(o.text);
+    }
+  }
+  return parts.join('\n').trim();
+}

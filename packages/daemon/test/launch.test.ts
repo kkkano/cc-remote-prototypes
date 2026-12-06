@@ -22,17 +22,19 @@ describe('buildClaudeLaunch', () => {
     const plan = buildClaudeLaunch(
       profile({ name: 'p', exec: process.execPath, env_clear: ['anthropic_base_url'] }),
       { cwd: tmp() },
-      ctx({ ...base(), CLAUDECODE: '1', CLAUDE_CODE_CHILD_SESSION: '1', CLAUDE_CODE_MESSAGING_TOKEN: 'x', ANTHROPIC_BASE_URL: 'http://relay', KEEP: 'yes' }),
+      ctx({ ...base(), CLAUDECODE: '1', CLAUDE_CODE_CHILD_SESSION: '1', CLAUDE_CODE_MESSAGING_TOKEN: 'x', NO_COLOR: '1', ANTHROPIC_BASE_URL: 'http://relay', KEEP: 'yes' }),
     );
     const keys = Object.keys(plan.env).map((k) => k.toUpperCase());
     expect(keys).not.toContain('CLAUDECODE');
     expect(keys).not.toContain('CLAUDE_CODE_CHILD_SESSION');
     expect(keys).not.toContain('CLAUDE_CODE_MESSAGING_TOKEN');
+    expect(keys).not.toContain('NO_COLOR');
     if (process.platform === 'win32') expect(keys).not.toContain('ANTHROPIC_BASE_URL'); // Windows 下不区分大小写
     expect(plan.env.KEEP).toBe('yes');
     expect(plan.env.CCREMOTE_SID).toBe('S1');
     expect(plan.env.CCREMOTE_SECRET).toBe('sek');
     expect(plan.env.PYTHONUTF8).toBe('1');
+    expect(plan.env.COLORTERM).toBe('truecolor');
   });
 
   it('model_all 展开成 8 个变量，auto_auth 按前缀选变量，config_dir 生效', () => {

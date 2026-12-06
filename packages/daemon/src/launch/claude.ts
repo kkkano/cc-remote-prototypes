@@ -48,8 +48,8 @@ export interface ClaudeInjectedSettings {
 
 type InjectedHook = { type: 'http'; url: string; headers: Record<string, string>; allowedEnvVars: string[] } | { type: 'command'; command: string; timeout: number };
 
-export const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const;
-const MATCHER_EVENTS = new Set(['PreToolUse', 'PostToolUse']);
+export const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'] as const;
+const MATCHER_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PermissionRequest']);
 /**
  * 真实 claude 不给这两个事件发 http hook（M3 实测：历史日志里 SessionStart 一次都没到过），
  * 改用 command hook，由中转脚本转发；只在会话开始和结束各启动一次 node，开销可以接受。
@@ -127,9 +127,10 @@ export function buildClaudeLaunch(profile: Profile, req: LaunchRequest, ctx: Lau
   const orig = findOriginalStatusLine(cwd, configDir);
   if (orig) env.set('CCREMOTE_ORIG_STATUSLINE', orig);
   else env.delete('CCREMOTE_ORIG_STATUSLINE');
-  // 子进程 Python 工具默认 UTF-8（Windows 中文环境的老坑）
+  // 子进程 Python 工具默认 UTF-8（Windows 中文环境的老坑）；补齐 COLORTERM 确保终端 24-bit 彩色输出
   if (!env.get('PYTHONUTF8')) env.set('PYTHONUTF8', '1');
   if (!env.get('PYTHONIOENCODING')) env.set('PYTHONIOENCODING', 'utf-8');
+  if (!env.get('COLORTERM')) env.set('COLORTERM', 'truecolor');
 
   const args = [...profile.args, '--settings', ctx.settingsPath.replace(/\\/g, '/')];
   const model = req.model ?? profile.model;

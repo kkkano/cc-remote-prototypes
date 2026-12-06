@@ -27,14 +27,105 @@ export interface LimitInfo {
   fallback?: string | null;
 }
 
+export interface DiffLine {
+  type: 'ctx' | 'add' | 'del';
+  text: string;
+}
+
+export interface DiffBlock {
+  filePath: string;
+  added: number;
+  removed: number;
+  lines: DiffLine[];
+  truncated?: boolean;
+}
+
+export type ToolCategory = 'read' | 'edit' | 'search' | 'execute' | 'fetch' | 'skill' | 'agent' | 'todo' | 'mcp' | 'think' | 'other';
+
+export interface TodoItem {
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  activeForm?: string;
+}
+
+export interface WebSource {
+  title?: string;
+  url: string;
+}
+
+export type ThreadItem =
+  | { id: string; ts: number; kind: 'user'; text: string }
+  | { id: string; ts: number; kind: 'assistant'; text: string; model?: string; durationMs?: number; streaming?: boolean }
+  | { id: string; ts: number; kind: 'thinking'; text: string; title?: string; durationMs?: number; streaming?: boolean }
+  | {
+      id: string;
+      ts: number;
+      kind: 'tool';
+      callId?: string;
+      name: string;
+      category?: ToolCategory;
+      verb?: string;
+      target?: string;
+      summary: string;
+      status: 'running' | 'done' | 'denied' | 'error';
+      startedAt?: number;
+      detail?: string;
+      output?: string;
+      diff?: DiffBlock;
+      durationMs?: number;
+      exitCode?: number;
+      todos?: TodoItem[];
+      subagent?: { type?: string; description: string };
+      web?: { query?: string; url?: string; sources?: WebSource[] };
+      skill?: { name: string; args?: string };
+      mcp?: { server: string; tool: string };
+    }
+  | { id: string; ts: number; kind: 'notice'; level: 'info' | 'warn' | 'error'; text: string };
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface QuestionItem {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: QuestionOption[];
+}
+
+export type PendingPrompt =
+  | {
+      kind: 'approval';
+      id: string;
+      tool: string;
+      title: string;
+      detail: string;
+      diff?: DiffBlock;
+      allowAlways?: boolean;
+      createdAt: number;
+    }
+  | {
+      kind: 'question';
+      id: string;
+      questions: QuestionItem[];
+      createdAt: number;
+    };
+
 export interface SessionInfo {
   sid: string;
   agent: AgentKind;
   profile: string;
   title: string;
   cwd: string;
+  /** 项目当前 Git 分支（可选，未检测到时为空） */
+  branch?: string | null;
   state: SessionState;
   activity: string | null;
+  /** 首页与详情页待处理的审批或提问卡片 */
+  pending?: PendingPrompt | null;
+  /** 最近一条有意义的摘要文本，用于首页列表预览 */
+  lastPreview?: string | null;
   agentSessionId: string | null;
   model: string | null;
   effort: string | null;
@@ -43,6 +134,8 @@ export interface SessionInfo {
   quotaGroup: string;
   startedAt: number; // Unix 毫秒
   lastEventAt: number;
+  /** 本轮任务开始时间（Unix 毫秒），running/needs_confirm 期间驱动前端活秒表 */
+  turnStartedAt?: number | null;
   limit: LimitInfo | null;
   exitCode: number | null;
   /** 后台程序重启时还在运行、被强制结束的会话；只能"恢复"或"移除"，没有终端可看 */
@@ -143,7 +236,15 @@ const sid = z.string().min(1).max(64);
 
 export const ClientMessage = z.discriminatedUnion('t', [
   z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512) }) }),
-  z.object({ v: z.literal(1), t: z.literal('sub'), data: z.object({ sid, lastSeq: z.number().int().nonnegative().optional() }) }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('sub'),
+    data: z.object({
+      sid,
+      lastSeq: z.number().int().nonnegative().optional(),
+      mode: z.enum(['thread', 'term', 'both']).optional(),
+    }),
+  }),
   z.object({ v: z.literal(1), t: z.literal('unsub'), data: z.object({ sid }) }),
   z.object({ v: z.literal(1), t: z.literal('term.input'), data: z.object({ sid, data: z.string().max(65536) }) }),
   z.object({ v: z.literal(1), t: z.literal('term.resize'), data: z.object({ sid, cols: z.number().int().min(20).max(500), rows: z.number().int().min(5).max(300) }) }),
@@ -156,6 +257,33 @@ export const ClientMessage = z.discriminatedUnion('t', [
       z.object({ kind: z.literal('slash'), sid, value: z.string().regex(/^\/[^\r\n]{1,2000}$/) }),
       z.object({ kind: z.literal('paste'), sid, value: z.string().min(1).max(200000), submit: z.boolean().default(true) }),
     ]),
+  }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('approval'),
+    id: z.string().max(64).optional(),
+    data: z.object({
+      sid,
+      action: z.enum(['allow', 'always', 'deny']),
+      reply: z.string().max(20000).optional(),
+    }),
+  }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('answer'),
+    id: z.string().max(64).optional(),
+    data: z.object({
+      sid,
+      answers: z
+        .array(
+          z.object({
+            indexes: z.array(z.number().int().nonnegative()).max(20),
+            custom: z.string().max(20000).optional(),
+          }),
+        )
+        .min(1)
+        .max(10),
+    }),
   }),
   z.object({
     v: z.literal(1),
@@ -199,6 +327,8 @@ export type ServerMessage =
   | { v: 1; t: 'quota'; data: QuotaSnapshot }
   | { v: 1; t: 'term.snapshot'; data: { sid: string; seq: number; data: string; cols: number; rows: number } }
   | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
+  | { v: 1; t: 'thread.snapshot'; data: { sid: string; items: ThreadItem[] } }
+  | { v: 1; t: 'thread.upsert'; data: { sid: string; items: ThreadItem[] } }
   | { v: 1; t: 'notice'; data: { level: 'info' | 'warn' | 'error'; text: string } }
   | { v: 1; t: 'ack'; data: { id: string; sid?: string } }
   | { v: 1; t: 'pong'; data: Record<string, never> }

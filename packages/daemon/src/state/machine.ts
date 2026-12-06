@@ -93,6 +93,10 @@ export function applyHook(cur: SessionInfo, h: HookPayload, now: number): Partia
     case 'PostToolUse':
       if (cur.state === 'needs_confirm') to('running');
       break;
+    case 'PermissionRequest':
+      to('needs_confirm');
+      patch.activity = activityOf(h.tool_name, h.tool_input) ?? cur.activity;
+      break;
     case 'Notification':
       if (h.notification_type === 'permission_prompt') to('needs_confirm');
       else if (h.notification_type === 'idle_prompt' && cur.state === 'running') to('idle');

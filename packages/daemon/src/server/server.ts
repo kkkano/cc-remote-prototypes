@@ -121,6 +121,7 @@ interface Client {
   authed: boolean;
   deviceId: string | null;
   subs: Set<string>;
+  threadSubs: Set<string>;
   /** 积压过多时暂停增量，恢复后补发快照 */
   stale: Set<string>;
 }
@@ -444,7 +445,7 @@ export class AppServer {
   }
 
   private onConnection(ws: WebSocket): void {
-    const c: Client = { ws, authed: false, deviceId: null, subs: new Set(), stale: new Set() };
+    const c: Client = { ws, authed: false, deviceId: null, subs: new Set(), threadSubs: new Set(), stale: new Set() };
     this.clients.add(c);
     const authTimer = setTimeout(() => {
       if (!c.authed) ws.close(4001, 'auth timeout');
@@ -507,12 +508,28 @@ export class AppServer {
     }
     switch (m.t) {
       case 'sub': {
+        const mode = m.data.mode ?? 'both';
+        if (!mgr.get(m.data.sid)) {
+          this.send(c, msg('error', { code: 'no_session', text: `会话 ${m.data.sid} 不存在` }));
+          return;
+        }
+        if (mode === 'thread' || mode === 'both') {
+          c.threadSubs.add(m.data.sid);
+          this.send(c, msg('thread.snapshot', { sid: m.data.sid, items: mgr.threadSnapshot(m.data.sid) }));
+        }
+        if (mode === 'thread') {
+          c.subs.delete(m.data.sid);
+          c.stale.delete(m.data.sid);
+          return;
+        }
         c.subs.add(m.data.sid);
         await this.catchUp(c, m.data.sid, m.data.lastSeq);
         return;
       }
       case 'unsub':
         c.subs.delete(m.data.sid);
+        c.threadSubs.delete(m.data.sid);
+        c.stale.delete(m.data.sid);
         return;
       case 'term.input':
         mgr.write(m.data.sid, m.data.data);
@@ -530,6 +547,7 @@ export class AppServer {
         // 否则几条命令几乎同时到（手机网络卡住后一起送达）时，文字会粘在一起，比如 /usage/usage/usage。
         await this.inOrder(d.sid, async () => {
           if (d.kind === 'key') return mgr.write(d.sid, KEY_BYTES[d.key]);
+          if (d.kind === 'paste' && d.submit) mgr.recordSubmittedPrompt(d.sid, d.value);
           // 先写文本再单独发回车，避免被当成粘贴的一部分（M0 S6 的做法）
           mgr.write(d.sid, d.kind === 'slash' ? d.value : bracketedPaste(d.value, false));
           if (d.kind === 'paste' && !d.submit) return;
@@ -538,6 +556,18 @@ export class AppServer {
           // 给 claude 一点时间处理回车，下一条再来
           await sleep(CMD_GAP_MS);
         });
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
+        return;
+      }
+      case 'approval': {
+        const d = m.data;
+        await this.inOrder(d.sid, () => mgr.respondApproval(d.sid, d.action, d.reply));
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
+        return;
+      }
+      case 'answer': {
+        const d = m.data;
+        await this.inOrder(d.sid, () => mgr.respondAnswer(d.sid, d.answers));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }
@@ -594,6 +624,10 @@ export class AppServer {
     mgr.on('quota', (q) => this.broadcast(msg('quota', q)));
     mgr.on('commands', (list) => this.broadcast(msg('commands', { list })));
     mgr.on('notice', (n) => this.broadcast(msg('notice', n)));
+    mgr.on('thread', (sid, items) => {
+      const m = msg('thread.upsert', { sid, items });
+      for (const c of this.clients) if (c.authed && c.threadSubs.has(sid)) this.send(c, m);
+    });
     mgr.on('frame', (sid, f) => {
       for (const c of this.clients) {
         if (!c.authed || !c.subs.has(sid)) continue;

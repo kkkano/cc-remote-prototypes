@@ -2,15 +2,17 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import type { CommandCount, LimitInfo, ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { bracketedPaste, KEY_BYTES, type CommandCount, type LimitInfo, type ProfileSummary, type QuotaGroupInfo, type QuotaSnapshot, type SessionInfo, type ThreadItem } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
-import { recordDirKey, recordDirOf } from '../ingest/browse.ts';
+import { projectKey, recordDirKey, recordDirOf } from '../ingest/browse.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
 import { buildCodexLaunch } from '../launch/codex.ts';
 import { RolloutRegistry, RolloutTail, type RolloutLine } from '../ingest/rollout.ts';
+import { TranscriptTail } from '../ingest/transcript.ts';
+import { ThreadStore, buildApprovalPrompt, extractScreenApproval, type IngestResult } from '../ingest/thread.ts';
 import { applyRollout, codexFooter, codexScreenState } from '../state/codex.ts';
 import { dirExists } from '../launch/resolve.ts';
 import { appHome, paths, expandHome } from '../paths.ts';
@@ -23,6 +25,37 @@ import type { Logger } from '../log.ts';
 
 import { relayPath } from '../assets.ts';
 
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** 向上查找 .git/HEAD 读取当前分支名（纯文件读取，不启子进程）。 */
+function detectGitBranch(cwd: string): string | null {
+  let dir = cwd;
+  for (let i = 0; i < 6; i++) {
+    const gitPath = join(dir, '.git');
+    try {
+      if (existsSync(gitPath)) {
+        let headFile = join(gitPath, 'HEAD');
+        if (!existsSync(headFile)) {
+          // worktree / submodule 的 .git 是文本文件："gitdir: ..."
+          const ptr = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitPath, 'utf8'));
+          if (ptr) headFile = join(dir, ptr[1]!.trim(), 'HEAD');
+        }
+        if (existsSync(headFile)) {
+          const head = readFileSync(headFile, 'utf8').trim();
+          const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+          return m ? m[1]! : head.slice(0, 7);
+        }
+      }
+    } catch {
+      return null;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 interface Entry {
   info: SessionInfo;
   secret: string;
@@ -32,6 +65,10 @@ interface Entry {
   /** 启动时实际使用的记录目录，只在后台内部比较，不下发手机。 */
   recordDir?: string;
   watch: InterruptWatch;
+  /** 结构化对话流状态（用于手机端对话视图） */
+  thread: ThreadStore;
+  /** claude：跟踪 transcript.jsonl */
+  transcript?: TranscriptTail;
   /** 用户要求结束（stop），退出不算意外 */
   stopRequested?: boolean;
   /** codex：跟踪 rollout 文件 */
@@ -49,6 +86,7 @@ export interface ManagerEvents {
   quota: [QuotaSnapshot];
   commands: [CommandCount[]];
   frame: [string, Frame];
+  thread: [string, ThreadItem[]];
   notice: [{ level: 'info' | 'warn' | 'error'; text: string }];
   /** 进程退出；unexpected = 不是用户结束、不是 claude 自己正常退出、退出码非 0 */
   exit: [{ info: SessionInfo; unexpected: boolean }];
@@ -166,6 +204,18 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return this.entries.get(sid)?.pty ?? null;
   }
 
+  threadSnapshot(sid: string): ThreadItem[] {
+    return this.entries.get(sid)?.thread.snapshot() ?? [];
+  }
+
+  /** 记录从手机发送的普通提示词，实现对话流即时回显（后续 transcript/rollout 落盘时自动去重）。 */
+  recordSubmittedPrompt(sid: string, text: string): void {
+    const e = this.entries.get(sid);
+    if (!e || !text.trim() || text.trim().startsWith('/')) return;
+    const changed = e.thread.addUser(text, Date.now());
+    if (changed.length) this.emit('thread', sid, changed);
+  }
+
   checkSecret(sid: string, given: string | undefined): boolean {
     const e = this.entries.get(sid);
     if (!e?.secret || !given) return false;
@@ -197,7 +247,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const state = loadState(this.opts.stateFile);
     for (const q of state.quotas) this.quotas.set(q.group, q);
     const { sessions, orphans } = restoreSessions(state.sessions, now);
-    for (const s of sessions) this.entries.set(s.info.sid, { info: s.info, secret: '', pty: null, pid: null, runDir: s.runDir, watch: new InterruptWatch() });
+    for (const s of sessions) {
+      this.entries.set(s.info.sid, {
+        info: { ...s.info, pending: null },
+        secret: '',
+        pty: null,
+        pid: null,
+        runDir: s.runDir,
+        watch: new InterruptWatch(),
+        thread: new ThreadStore(s.info.agent, s.info.cwd),
+      });
+    }
     // 不再登记的会话目录（被裁掉的旧会话、崩溃前没来得及登记的）
     for (const root of [join(appHome(), 'run'), join(appHome(), 'uploads')]) {
       if (!existsSync(root)) continue;
@@ -289,8 +349,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       profile: profile.name,
       title: basename(cwd) || cwd,
       cwd,
+      branch: detectGitBranch(cwd),
       state: 'starting',
       activity: null,
+      pending: null,
+      lastPreview: null,
       agentSessionId: req.resume ?? null,
       model: req.model ?? profile.model ?? null,
       effort: req.effort ?? profile.effort ?? null,
@@ -299,12 +362,23 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       quotaGroup: quotaGroupOf(profile),
       startedAt: now,
       lastEventAt: now,
+      turnStartedAt: null,
       limit: null,
       exitCode: null,
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
-    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, recordDir: recordDirKey(plan.configDir), watch: new InterruptWatch() };
+    const thread = new ThreadStore(profile.agent, cwd);
+    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, recordDir: recordDirKey(plan.configDir), watch: new InterruptWatch(), thread };
     this.entries.set(sid, entry);
+    if (profile.agent === 'claude') {
+      const transcript = new TranscriptTail();
+      transcript.on('line', (line, replay) => this.applyThreadIngest(sid, entry.thread.ingestClaudeLine(line, Date.now(), replay)));
+      entry.transcript = transcript;
+      if (req.resume) {
+        const candidate = join(plan.configDir, 'projects', projectKey(cwd), `${req.resume}.jsonl`);
+        if (existsSync(candidate)) transcript.attach(candidate, true);
+      }
+    }
     host.on('frame', (f) => {
       this.emit('frame', sid, f);
       const now = Date.now();
@@ -312,7 +386,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         // 打断不触发 Stop hook，靠终端提示回到"等你回复"
         this.opts.log.info('session.interrupted', { sid });
         this.emit('interrupted', sid);
-        this.patch(sid, { state: 'idle', activity: null, lastEventAt: now });
+        const changed = [
+          ...entry.thread.finishStreaming({ finalizeToolsAs: 'denied', now }),
+          ...entry.thread.addNotice('info', '已中断当前任务', now),
+        ];
+        if (changed.length) this.emit('thread', sid, changed);
+        this.patch(sid, { state: 'idle', activity: null, pending: null, lastEventAt: now });
       }
     });
     if (profile.agent === 'codex') this.watchCodex(entry, plan, now, req.resume ?? null);
@@ -323,10 +402,16 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         entry.tail.pollNow();
         entry.tail.stop();
       }
+      if (entry.transcript) {
+        entry.transcript.pollNow();
+        entry.transcript.stop();
+      }
       if (entry.screenTimer) clearTimeout(entry.screenTimer);
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
+      const finished = entry.thread.finishStreaming({ finalizeToolsAs: e.exitCode ? 'error' : 'done' });
+      if (finished.length) this.emit('thread', sid, finished);
       const already = this.entries.get(sid)?.info.state === 'exited';
-      this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, lastEventAt: Date.now() });
+      this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, pending: null, lastEventAt: Date.now() });
       this.emit('exit', { info: entry.info, unexpected: !entry.stopRequested && !already && e.exitCode !== 0 });
     });
     this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display, resume: !!req.resume });
@@ -376,9 +461,15 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     });
   }
 
-  private patch(sid: string, patch: Partial<SessionInfo>): void {
+  private patch(sid: string, rawPatch: Partial<SessionInfo>): void {
     const e = this.entries.get(sid);
-    if (!e || !Object.keys(patch).length) return;
+    if (!e || !Object.keys(rawPatch).length) return;
+    const patch: Partial<SessionInfo> = { ...rawPatch };
+    if (patch.state === 'running' && e.info.state !== 'running' && e.info.state !== 'needs_confirm' && patch.turnStartedAt === undefined) {
+      patch.turnStartedAt = Date.now();
+    } else if (patch.state && patch.state !== 'running' && patch.state !== 'needs_confirm' && e.info.turnStartedAt != null && patch.turnStartedAt === undefined) {
+      patch.turnStartedAt = null;
+    }
     Object.assign(e.info, patch);
     // 监听者在事件里又改了会话（如续跑计划随状态补全）时，排在当前事件之后发出，
     // 否则后面的监听者（发给手机的）会先发新补丁、再发旧补丁，手机上留下旧值
@@ -395,13 +486,35 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.save();
   }
 
+  private applyThreadIngest(sid: string, res: IngestResult): void {
+    const e = this.entries.get(sid);
+    if (!e) return;
+    if (res.changed.length) this.emit('thread', sid, res.changed);
+    const patch: Partial<SessionInfo> = {};
+    if (res.branch && res.branch !== e.info.branch) patch.branch = res.branch;
+    if (res.lastPreview && res.lastPreview !== e.info.lastPreview) patch.lastPreview = res.lastPreview;
+    if (res.pending !== undefined) {
+      patch.pending = res.pending;
+      if (res.pending && e.info.state !== 'needs_confirm') patch.state = 'needs_confirm';
+    }
+    if (Object.keys(patch).length) this.patch(sid, patch);
+  }
+
   onHook(sid: string, payload: HookPayload): void {
     const e = this.entries.get(sid);
     if (!e) return;
+    const now = Date.now();
+    if (payload.transcript_path && e.transcript) {
+      e.transcript.attach(payload.transcript_path, true);
+      e.transcript.pollNow();
+    }
     const prev = e.info.state;
-    const patch = applyHook(e.info, payload, Date.now());
+    const patch = applyHook(e.info, payload, now);
+    if (patch?.state && patch.state !== 'needs_confirm' && e.info.pending) patch.pending = null;
     if (patch) this.patch(sid, patch);
     if (patch?.state && patch.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: patch.state, event: payload.hook_event_name });
+    this.applyThreadIngest(sid, e.thread.ingestClaudeHook(payload as never, now));
+    e.transcript?.pollNow();
   }
 
   onStatusLine(sid: string, s: StatusLineInput): void {
@@ -435,8 +548,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
           if (f?.effort && f.effort !== entry.info.effort) patch.effort = f.effort;
           const next = codexScreenState(text, { state: entry.info.state, turnActive: !!entry.turnActive });
           if (next && next !== entry.info.state) {
+            const now = Date.now();
             this.opts.log.info('session.state', { sid, from: entry.info.state, to: next, event: 'screen' });
-            Object.assign(patch, { state: next, ...(next === 'idle' ? { activity: null } : {}), lastEventAt: Date.now() });
+            Object.assign(patch, { state: next, ...(next === 'idle' ? { activity: null, pending: null } : {}), lastEventAt: now });
+            if (next === 'needs_confirm' && !entry.info.pending) {
+              const lastTool = entry.thread.getLastTool();
+              patch.pending = lastTool
+                ? buildApprovalPrompt('codex', lastTool.name, lastTool.input, entry.info.cwd, now)
+                : extractScreenApproval('codex', text, now);
+            } else if (next !== 'needs_confirm' && entry.info.pending) {
+              patch.pending = null;
+            }
           }
           this.patch(sid, patch);
         });
@@ -447,17 +569,115 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
   onRollout(sid: string, line: RolloutLine, replay = false): void {
     const e = this.entries.get(sid);
     if (!e) return;
+    const now = Date.now();
     const sub = typeof line.payload?.type === 'string' ? line.payload.type : null;
     if (!replay && line.type === 'event_msg') {
       if (sub === 'task_started') e.turnActive = true;
       else if (sub === 'task_complete' || sub === 'turn_aborted') e.turnActive = false;
     }
     const prev = e.info.state;
-    const { patch, quota } = applyRollout(e.info, line, Date.now(), replay, this.quotas.get(e.info.quotaGroup) ?? null);
+    const { patch, quota } = applyRollout(e.info, line, now, replay, this.quotas.get(e.info.quotaGroup) ?? null);
+    if (patch.state && patch.state !== 'needs_confirm' && e.info.pending) patch.pending = null;
     this.applyQuota(quota);
     this.patch(sid, patch);
     if (patch.state && patch.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: patch.state, event: sub ?? line.type });
+    this.applyThreadIngest(sid, e.thread.ingestCodexLine(line, now, replay));
     if (!replay && sub === 'turn_aborted' && line.payload?.reason === 'interrupted') this.emit('interrupted', sid);
+  }
+
+  /** 手机端一键审批（首页 Needs you 或会话详情审批卡片）。 */
+  async respondApproval(sid: string, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
+    const e = this.entries.get(sid);
+    const p = e?.pty;
+    if (!e || !p?.alive) throw new Error('会话已结束，无法审批');
+    this.patch(sid, { pending: null, ...(action === 'deny' ? {} : { state: 'running' }) });
+    if (action === 'allow') {
+      p.write('\r');
+      return;
+    }
+    if (action === 'always') {
+      // Claude TUI / Codex TUI 中"始终允许"通常是第 2 项：先下移一行再确认
+      p.write(KEY_BYTES.Down);
+      await sleep(70);
+      p.write('\r');
+      return;
+    }
+    // deny：发 Esc 取消审批；若附带回复文字，则稍等退出审批框后直接提交回复
+    p.write(KEY_BYTES.Esc);
+    const trimmed = reply?.trim();
+    if (trimmed) {
+      await sleep(240);
+      if (p.alive) {
+        this.recordSubmittedPrompt(sid, trimmed);
+        p.write(bracketedPaste(trimmed, false));
+        await sleep(80);
+        p.write('\r');
+      }
+    }
+  }
+
+  /** 手机端提交结构化提问卡片（AskUserQuestion）答案。 */
+  async respondAnswer(sid: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
+    const e = this.entries.get(sid);
+    const p = e?.pty;
+    if (!e || !p?.alive) throw new Error('会话已结束，无法提交回答');
+    const pending = e.info.pending?.kind === 'question' ? e.info.pending : null;
+    const questions = pending?.questions ?? [];
+    this.patch(sid, { pending: null, state: 'running' });
+
+    const summaryLines: string[] = [];
+    for (let qi = 0; qi < answers.length; qi++) {
+      const ans = answers[qi]!;
+      const q = questions[qi];
+      const optCount = q?.options.length ?? 0;
+      const custom = ans.custom?.trim();
+
+      if (q?.multiSelect) {
+        // 多选题：按索引顺序移动到各选项按空格勾选，最后按回车提交
+        let cur = 0;
+        const sorted = [...new Set(ans.indexes)].sort((a, b) => a - b);
+        for (const target of sorted) {
+          for (let s = cur; s < target; s++) {
+            p.write(KEY_BYTES.Down);
+            await sleep(35);
+          }
+          cur = target;
+          p.write(' ');
+          await sleep(45);
+        }
+        p.write('\r');
+        summaryLines.push(sorted.map((i) => q.options[i]?.label ?? `#${i + 1}`).join('、'));
+      } else if (custom) {
+        for (let s = 0; s < optCount; s++) {
+          p.write(KEY_BYTES.Down);
+          await sleep(35);
+        }
+        p.write('\r');
+        await sleep(100);
+        p.write(bracketedPaste(custom, false));
+        await sleep(80);
+        p.write('\r');
+        summaryLines.push(custom);
+      } else {
+        const target = ans.indexes[0] ?? 0;
+        for (let s = 0; s < target; s++) {
+          p.write(KEY_BYTES.Down);
+          await sleep(35);
+        }
+        p.write('\r');
+        summaryLines.push(q?.options[target]?.label ?? `#${target + 1}`);
+      }
+      await sleep(140);
+    }
+    if (questions.length > 1) {
+      // 多题 AskUserQuestion 最后有确认提交页
+      p.write('\r');
+    }
+    const text = summaryLines.filter(Boolean).join('\n');
+    if (text) {
+      const changed = e.thread.addUser(text, Date.now());
+      if (changed.length) this.emit('thread', sid, changed);
+    }
   }
 
   private applyQuota(quota: QuotaSnapshot | null): void {
@@ -499,6 +719,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const e = this.entries.get(sid);
     if (!e) return;
     e.tail?.stop();
+    e.transcript?.stop();
     if (e.screenTimer) clearTimeout(e.screenTimer);
     e.pty?.dispose();
     this.entries.delete(sid);
@@ -525,8 +746,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     for (const e of this.entries.values()) {
       if (e.pty) e.pty.removeAllListeners('exit');
       e.tail?.stop();
+      e.transcript?.stop();
       if (e.screenTimer) clearTimeout(e.screenTimer);
-      if (e.info.state !== 'exited') Object.assign(e.info, { state: 'exited', activity: null, interrupted: true, lastEventAt: now });
+      if (e.info.state !== 'exited') Object.assign(e.info, { state: 'exited', activity: null, pending: null, interrupted: true, lastEventAt: now });
       e.pty?.dispose();
       e.pty = null;
     }

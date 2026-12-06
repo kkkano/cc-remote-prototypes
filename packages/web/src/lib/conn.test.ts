@@ -35,8 +35,23 @@ describe('升级重连', () => {
     second.receive('hello', { serverVersion: '0.2.0', profiles: [], quotaGroups: [], device: null, push: null });
     expect(c.state.refreshRequired).toBe(true);
     expect(c.state.sessions[0]!.title).toBe('既有会话');
-    expect(second.send).toHaveBeenCalledWith(JSON.stringify({ v: 1, t: 'sub', data: { sid: 'one' } }));
+    expect(second.send).toHaveBeenCalledWith(JSON.stringify({ v: 1, t: 'sub', data: { sid: 'one', mode: 'term' } }));
     expect(reload).not.toHaveBeenCalled();
     detach();
+
+    // 对话流订阅与增量 upsert
+    const detachThread = c.attachThread('one');
+    expect(second.send).toHaveBeenCalledWith(JSON.stringify({ v: 1, t: 'sub', data: { sid: 'one', mode: 'thread' } }));
+    second.receive('thread.snapshot', { sid: 'one', items: [{ id: 'u-1', ts: 1, kind: 'user', text: 'hi' }] });
+    second.receive('thread.upsert', {
+      sid: 'one',
+      items: [
+        { id: 't-1', ts: 2, kind: 'tool', name: 'Read', summary: '读取 a.ts', status: 'running' },
+        { id: 't-1', ts: 2, kind: 'tool', name: 'Read', summary: '读取 a.ts', status: 'done', output: 'ok' },
+      ],
+    });
+    expect(c.state.threads['one']).toHaveLength(2);
+    expect(c.state.threads['one']![1]).toMatchObject({ status: 'done', output: 'ok' });
+    detachThread();
   });
 });

@@ -178,12 +178,83 @@ async function submit(text) {
       cancelAuto = () => clearTimeout(t);
     }
   } else {
+    if (text.includes('RICH_FLOW')) {
+      await fire('PreToolUse', { tool_name: 'Skill', tool_input: { skill: 'frontend-design', args: 'kettu-mobile' } }, 'Skill');
+      await fire('PostToolUse', { tool_name: 'Skill', tool_input: { skill: 'frontend-design' }, tool_response: 'Loaded frontend-design skill', duration_ms: 140 }, 'Skill');
+      await fire('PreToolUse', { tool_name: 'WebSearch', tool_input: { query: 'Kettu mobile thread design' } }, 'WebSearch');
+      await fire(
+        'PostToolUse',
+        {
+          tool_name: 'WebSearch',
+          tool_input: { query: 'Kettu mobile thread design' },
+          tool_response: 'Top results:\n- [Kettu GitHub](https://github.com/KettuAI/Kettu)\n- [Design Guide](https://kettu.sh/docs)',
+          duration_ms: 420,
+        },
+        'WebSearch',
+      );
+      await fire(
+        'PreToolUse',
+        {
+          tool_name: 'TodoWrite',
+          tool_input: {
+            todos: [
+              { content: '加载设计技能', status: 'completed' },
+              { content: '实现流式工具时间线', status: 'in_progress', activeForm: '正在实现流式工具时间线' },
+              { content: '回归验证', status: 'pending' },
+            ],
+          },
+        },
+        'TodoWrite',
+      );
+      await fire('PostToolUse', { tool_name: 'TodoWrite', tool_input: {}, tool_response: 'Plan updated', duration_ms: 40 }, 'TodoWrite');
+      await fire('PreToolUse', { tool_name: 'Agent', tool_input: { subagent_type: 'Explore', description: '检查对话流组件' } }, 'Agent');
+      await fire('PostToolUse', { tool_name: 'Agent', tool_input: {}, tool_response: 'Found 3 components', duration_ms: 310 }, 'Agent');
+    }
     if (text.includes('TOOL')) {
       await fire('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'echo fake-tool', description: 'fake' } }, 'Bash');
       out('● Bash(echo fake-tool)\r\n  ⎿  fake-tool\r\n');
       await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'echo fake-tool' }, tool_response: { stdout: 'fake-tool' } }, 'Bash');
     }
-    if (text.includes('ASK')) {
+    if (text.includes('EDIT_ASK')) {
+      const editInput = {
+        file_path: 'src/usage/usage-store.ts',
+        old_string: 'export function dayKey(ts: number) {\n  return new Date(ts).toISOString().slice(0, 10);\n}',
+        new_string: 'export function dayKey(ts: number) {\n  const d = new Date(ts);\n  return format(d, "yyyy-MM-dd");\n}',
+      };
+      await fire('PreToolUse', { tool_name: 'Edit', tool_input: editInput }, 'Edit');
+      await fire('PermissionRequest', { tool_name: 'Edit', tool_input: editInput }, 'Edit');
+      await fire('Notification', { notification_type: 'permission_prompt', message: 'Claude needs your permission to edit src/usage/usage-store.ts' });
+      out('  Allow Edit? (y/n) ');
+      const ok = await new Promise((r) => (waitingConfirm = r));
+      out(ok ? 'allowed\r\n' : 'denied\r\n');
+      await fire('PostToolUse', { tool_name: 'Edit', tool_input: editInput, tool_response: ok ? 'Updated src/usage/usage-store.ts' : 'Denied' }, 'Edit');
+    } else if (text.includes('QUESTION')) {
+      const qInput = {
+        questions: [
+          {
+            header: 'Note IDs',
+            question: 'How should note IDs be generated?',
+            options: [
+              { label: 'UUID v7 (Recommended)', description: 'Time-ordered, collision-free without coordination.' },
+              { label: 'Auto-increment integer', description: 'Compact 1, 2, 3... sequence in SQLite.' },
+              { label: 'Short URL-safe slug', description: '12-char base62 string via randomBytes.' },
+            ],
+          },
+          {
+            header: 'Storage',
+            question: 'Where should notes be persisted?',
+            options: [
+              { label: 'SQLite file', description: 'Zero setup local database.' },
+              { label: 'JSON lines log', description: 'Append-only text file.' },
+            ],
+          },
+        ],
+      };
+      await fire('PreToolUse', { tool_name: 'AskUserQuestion', tool_input: qInput }, 'AskUserQuestion');
+      out('  Waiting for answer...\r\n');
+      await new Promise((r) => (waitingConfirm = r));
+      await fire('PostToolUse', { tool_name: 'AskUserQuestion', tool_input: qInput, tool_response: 'Answered' }, 'AskUserQuestion');
+    } else if (text.includes('ASK')) {
       await fire('Notification', { notification_type: 'permission_prompt', message: 'Claude needs your permission to use Bash' });
       out('  Allow Bash? (y/n) ');
       const ok = await new Promise((r) => (waitingConfirm = r));

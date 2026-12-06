@@ -1,18 +1,29 @@
-// 设置页：通知开关、已配对的设备（吊销）、在电脑上配对新设备。
+// 设置页：外观主题（跟随系统/浅色/深色）、通知开关、快捷按钮、配对新设备与已配对设备列表。
 import { useCallback, useEffect, useState } from 'react';
 import type { DeviceSummary } from '@ccremote/protocol';
+import { BottomNav } from '../home/BottomNav.tsx';
+import { NewSessionSheet } from '../home/NewSessionSheet.tsx';
+import { needsAttention } from '../home/SessionCard.tsx';
 import { conn, useConn } from '../lib/conn.ts';
 import { disablePush, enablePush, pushSupport } from '../lib/pwa.ts';
+import { setThemeMode, useThemeMode, type ThemeMode } from '../lib/theme.ts';
 import { ago, useNow } from '../lib/time.ts';
 import { ButtonsEditor } from './ButtonsEditor.tsx';
 
 const CHANNEL_LABEL: Record<string, string> = { webpush: '网页推送', feishu: '飞书机器人' };
+const THEME_OPTIONS: { id: ThemeMode; label: string }[] = [
+  { id: 'system', label: '跟随系统' },
+  { id: 'light', label: '浅色' },
+  { id: 'dark', label: '深色' },
+];
 
 export function Settings() {
   const st = useConn();
   const now = useNow();
+  const theme = useThemeMode();
   const [devices, setDevices] = useState<DeviceSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sheet, setSheet] = useState(false);
 
   const load = useCallback(() => {
     conn
@@ -34,59 +45,95 @@ export function Settings() {
     }
   };
 
+  const attentionCount = st.sessions.filter((s) => needsAttention(s, now)).length;
+
   return (
-    <div className="home settings">
-      <header className="bar-top">
-        <a className="back" href="#/" aria-label="返回会话列表">
-          ‹
-        </a>
-        <div className="title">
-          <b>设置</b>
-          <span className="sub">{st.device ? `当前设备：${st.device.name}` : ''}</span>
+    <div className="home kettu-home settings">
+      <section className="k-hero k-hero-compact">
+        <h1>设置</h1>
+        <div className="k-summary">
+          <span className="k-sum-item k-sum-muted">{st.device ? `当前设备：${st.device.name}` : '设备与偏好配置'}</span>
         </div>
-      </header>
+      </section>
 
-      <h2 className="sec">通知</h2>
-      <PushPanel />
+      <section className="k-section">
+        <h2 className="k-sec-title">外观主题</h2>
+        <div className="panel">
+          <div className="k-seg" role="radiogroup" aria-label="外观主题">
+            {THEME_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={theme === opt.id}
+                onClick={() => setThemeMode(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
 
-      <h2 className="sec">会话页快捷按钮</h2>
-      <div className="panel-pad">
-        <ButtonsEditor />
-      </div>
+      <section className="k-section">
+        <h2 className="k-sec-title">通知</h2>
+        <PushPanel />
+      </section>
 
       {st.device?.local && (
-        <>
-          <h2 className="sec">配对新设备</h2>
+        <section className="k-section">
+          <h2 className="k-sec-title">配对新设备</h2>
           <PairPanel />
-        </>
+        </section>
       )}
 
-      <h2 className="sec">已配对的设备</h2>
-      {error && <p className="empty err-text">{error}</p>}
-      <ul className="devices">
-        {devices?.map((d) => (
-          <li key={d.id} className="row">
-            <span className="stack">
-              <span className="t">
-                {d.name}
-                {d.current && <span className="tag">当前</span>}
-              </span>
-              <span className="d">
-                {d.local ? '用本机令牌访问，不能吊销' : `${ago(d.lastSeenAt, now)}用过`}
-                {d.push ? '，通知已开' : ''}
-              </span>
-            </span>
-            {!d.local && (
-              <button type="button" className="cmd danger" onClick={() => revoke(d)}>
-                吊销
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
+      <section className="k-section">
+        <h2 className="k-sec-title">已配对的设备</h2>
+        {error && <p className="empty err-text">{error}</p>}
+        <div className="panel panel-flush">
+          <ul className="devices">
+            {devices?.map((d) => (
+              <li key={d.id} className="row">
+                <span className="stack">
+                  <span className="t">
+                    {d.name}
+                    {d.current && <span className="tag">当前</span>}
+                  </span>
+                  <span className="d">
+                    {d.local ? '用本机令牌访问，不能吊销' : `${ago(d.lastSeenAt, now)}用过`}
+                    {d.push ? '，通知已开' : ''}
+                  </span>
+                </span>
+                {!d.local && (
+                  <button type="button" className="cmd danger" onClick={() => revoke(d)}>
+                    吊销
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      <section className="k-section">
+        <h2 className="k-sec-title">会话快捷按钮</h2>
+        <div className="panel">
+          <ButtonsEditor />
+        </div>
+      </section>
+
       <p className="settings-foot">
         ccremote {st.serverVersion ?? ''}。手机丢了：在电脑上运行 <code>ccremote devices</code> 找到它，再 <code>ccremote devices revoke &lt;id&gt;</code>。
       </p>
+
+      <BottomNav
+        active="settings"
+        attentionCount={attentionCount}
+        canLaunch={st.status === 'open' && st.profiles.length > 0}
+        onNew={() => setSheet(true)}
+      />
+
+      {sheet && <NewSessionSheet profiles={st.profiles} onClose={() => setSheet(false)} />}
     </div>
   );
 }
@@ -122,7 +169,12 @@ function PushPanel() {
       <p className="panel-text">需要确认、长任务跑完、额度用尽、会话出错或意外退出时通知你。同一会话同一类通知 1 分钟内只发一条；单个会话可以在详情页静音。</p>
       {support.ok ? (
         <div className="panel-actions">
-          <button type="button" className={`cmd${on ? '' : ' primary'}`} disabled={busy || !st.push?.vapidKey} onClick={() => run(() => (on ? disablePush() : enablePush(st.push!.vapidKey)), on ? '这台设备的通知已关闭' : '这台设备的通知已开启')}>
+          <button
+            type="button"
+            className={`cmd${on ? '' : ' primary'}`}
+            disabled={busy || !st.push?.vapidKey}
+            onClick={() => run(() => (on ? disablePush() : enablePush(st.push!.vapidKey)), on ? '这台设备的通知已关闭' : '这台设备的通知已开启')}
+          >
             {on ? '关闭这台设备的通知' : '开启这台设备的通知'}
           </button>
           <button type="button" className="cmd" disabled={busy || !channels.length} onClick={test}>

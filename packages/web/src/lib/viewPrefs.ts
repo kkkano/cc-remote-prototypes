@@ -6,16 +6,20 @@ export type DockMode = 'row' | 'panel';
 /** always：一直显示；auto：Claude 在等你选择（权限确认、选项列表）时才显示；never：不显示 */
 export type KeysMode = 'always' | 'auto' | 'never';
 
+/** thread：Kettu 风格对话视图（默认）；term：原始终端兜底 */
+export type SessionViewMode = 'thread' | 'term';
+
 export interface ViewPrefs {
   dock: DockMode;
   keys: KeysMode;
   /** 挡住终端底部 Claude 自己的输入框和状态栏 */
   hideClaudeInput: boolean;
   fontSize: number;
+  defaultView: SessionViewMode;
 }
 
 const KEY = 'ccremote.view';
-const DEFAULTS: ViewPrefs = { dock: 'panel', keys: 'auto', hideClaudeInput: true, fontSize: 12 };
+const DEFAULTS: ViewPrefs = { dock: 'panel', keys: 'auto', hideClaudeInput: true, fontSize: 12, defaultView: 'thread' };
 const listeners = new Set<() => void>();
 
 function read(): ViewPrefs {

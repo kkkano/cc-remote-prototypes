@@ -2,7 +2,7 @@
 // 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
-import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
 
 const TOKEN_KEY = 'ccremote.token';
@@ -18,6 +18,7 @@ export interface ConnState {
   commands: CommandCount[];
   sessions: SessionInfo[];
   quotas: Record<string, QuotaSnapshot>;
+  threads: Record<string, ThreadItem[]>;
   notices: { id: number; level: string; text: string }[];
   /** 当前设备（hello 里下发） */
   device: DeviceHello | null;
@@ -50,6 +51,7 @@ export class Conn {
   private ws: WebSocket | null = null;
   private listeners = new Set<() => void>();
   private sinks = new Map<string, TermSink>();
+  private threadSubs = new Set<string>();
   private lastSeq = new Map<string, number>();
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
   private retry = 0;
@@ -58,7 +60,7 @@ export class Conn {
   private heartbeat: number | undefined;
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
-  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, notices: [], device: null, push: null };
+  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -178,22 +180,44 @@ export class Conn {
 
   private onMessage(m: ServerMessage): void {
     switch (m.t) {
-      case 'hello':
+      case 'hello': {
         this.retry = 0;
         this.set({ status: 'open', serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
-        // 重连后恢复终端订阅，只补增量
-        for (const sid of this.sinks.keys()) this.sendSub(sid);
+        // 重连后恢复订阅（按当前需要选择 thread / term / both）
+        const sids = new Set([...this.sinks.keys(), ...this.threadSubs]);
+        for (const sid of sids) this.sendSub(sid);
         return;
+      }
       case 'sessions':
         return this.set({ sessions: m.data.list });
       case 'commands':
         return this.set({ commands: m.data.list });
       case 'session':
         return this.set({ sessions: this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s)) });
-      case 'session.removed':
-        return this.set({ sessions: this.state.sessions.filter((s) => s.sid !== m.data.sid) });
+      case 'session.removed': {
+        const nextThreads = { ...this.state.threads };
+        delete nextThreads[m.data.sid];
+        return this.set({ sessions: this.state.sessions.filter((s) => s.sid !== m.data.sid), threads: nextThreads });
+      }
       case 'quota':
         return this.set({ quotas: { ...this.state.quotas, [m.data.group]: m.data } });
+      case 'thread.snapshot':
+        return this.set({ threads: { ...this.state.threads, [m.data.sid]: m.data.items } });
+      case 'thread.upsert': {
+        const cur = this.state.threads[m.data.sid] ?? [];
+        const next = cur.slice();
+        const indexById = new Map<string, number>();
+        next.forEach((it, idx) => indexById.set(it.id, idx));
+        for (const item of m.data.items) {
+          const idx = indexById.get(item.id);
+          if (idx !== undefined) next[idx] = item;
+          else {
+            indexById.set(item.id, next.length);
+            next.push(item);
+          }
+        }
+        return this.set({ threads: { ...this.state.threads, [m.data.sid]: next } });
+      }
       case 'term.snapshot':
         this.lastSeq.set(m.data.sid, m.data.seq);
         this.sinks.get(m.data.sid)?.snapshot(m.data.data, m.data.cols, m.data.rows);
@@ -271,14 +295,36 @@ export class Conn {
     return this.raw(t, data);
   }
 
+  async approve(sid: string, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
+    await this.request('approval', { sid, action, ...(reply ? { reply } : {}) }, CMD_TIMEOUT_MS);
+  }
+
+  async answer(sid: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
+    await this.request('answer', { sid, answers }, 15_000);
+  }
+
   /** 本地更新当前设备的信息（开关推送之后） */
   patchDevice(patch: Partial<DeviceHello>): void {
     if (this.state.device) this.set({ device: { ...this.state.device, ...patch } });
   }
 
   private sendSub(sid: string): void {
-    const lastSeq = this.lastSeq.get(sid);
-    this.raw('sub', lastSeq !== undefined ? { sid, lastSeq } : { sid });
+    const hasTerm = this.sinks.has(sid);
+    const hasThread = this.threadSubs.has(sid);
+    if (!hasTerm && !hasThread) return;
+    const mode = hasTerm && hasThread ? 'both' : hasTerm ? 'term' : 'thread';
+    const lastSeq = hasTerm ? this.lastSeq.get(sid) : undefined;
+    this.raw('sub', { sid, mode, ...(lastSeq !== undefined ? { lastSeq } : {}) });
+  }
+
+  attachThread(sid: string): () => void {
+    this.threadSubs.add(sid);
+    this.sendSub(sid);
+    return () => {
+      this.threadSubs.delete(sid);
+      if (this.sinks.has(sid)) this.sendSub(sid);
+      else this.raw('unsub', { sid });
+    };
   }
 
   attach(sid: string, sink: TermSink): () => void {
@@ -288,7 +334,8 @@ export class Conn {
     return () => {
       this.sinks.delete(sid);
       this.lastSeq.delete(sid);
-      this.raw('unsub', { sid });
+      if (this.threadSubs.has(sid)) this.sendSub(sid);
+      else this.raw('unsub', { sid });
     };
   }
 }
