@@ -2,7 +2,7 @@
 // 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
-import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo, ThreadItem } from '@ccremote/protocol';
+import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
 
 const TOKEN_KEY = 'ccremote.token';
@@ -19,6 +19,7 @@ export interface ConnState {
   sessions: SessionInfo[];
   quotas: Record<string, QuotaSnapshot>;
   threads: Record<string, ThreadItem[]>;
+  sides: Record<string, SideChatState>;
   notices: { id: number; level: string; text: string }[];
   /** 当前设备（hello 里下发） */
   device: DeviceHello | null;
@@ -54,13 +55,17 @@ export class Conn {
   private threadSubs = new Set<string>();
   private lastSeq = new Map<string, number>();
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
+  private sidePending = new Set<string>();
+  /** 连接到的后台进程尚未升级到支持 t:'side' 协议时，自动降级为传统命令通道 */
+  private legacyNoSide = false;
+  private legacySideNotified = false;
   private retry = 0;
   private reqId = 0;
   private lastRecv = 0;
   private heartbeat: number | undefined;
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
-  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, notices: [], device: null, push: null };
+  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, sides: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -137,6 +142,7 @@ export class Conn {
   private rejectPending(): void {
     for (const p of this.pending.values()) p.reject(new Error('连接已断开'));
     this.pending.clear();
+    this.sidePending.clear();
   }
 
   /** 手机切回前台：没连着就立即重连；看起来连着也先 ping 一下，卡住了就重连 */
@@ -182,6 +188,8 @@ export class Conn {
     switch (m.t) {
       case 'hello': {
         this.retry = 0;
+        this.legacyNoSide = false;
+        this.legacySideNotified = false;
         this.set({ status: 'open', serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
         // 重连后恢复订阅（按当前需要选择 thread / term / both）
         const sids = new Set([...this.sinks.keys(), ...this.threadSubs]);
@@ -196,13 +204,17 @@ export class Conn {
         return this.set({ sessions: this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s)) });
       case 'session.removed': {
         const nextThreads = { ...this.state.threads };
+        const nextSides = { ...this.state.sides };
         delete nextThreads[m.data.sid];
-        return this.set({ sessions: this.state.sessions.filter((s) => s.sid !== m.data.sid), threads: nextThreads });
+        delete nextSides[m.data.sid];
+        return this.set({ sessions: this.state.sessions.filter((s) => s.sid !== m.data.sid), threads: nextThreads, sides: nextSides });
       }
       case 'quota':
         return this.set({ quotas: { ...this.state.quotas, [m.data.group]: m.data } });
       case 'thread.snapshot':
         return this.set({ threads: { ...this.state.threads, [m.data.sid]: m.data.items } });
+      case 'side.state':
+        return this.set({ sides: { ...this.state.sides, [m.data.sid]: m.data.side } });
       case 'thread.upsert': {
         const cur = this.state.threads[m.data.sid] ?? [];
         const next = cur.slice();
@@ -238,8 +250,22 @@ export class Conn {
         const p = m.data.id ? this.pending.get(m.data.id) : undefined;
         if (p && m.data.id) {
           this.pending.delete(m.data.id);
+          this.sidePending.delete(m.data.id);
           p.reject(new Error(m.data.text));
-        } else this.notify('error', m.data.text);
+          return;
+        }
+        // 连接的电脑后台进程仍是未重启的旧版（schema 尚无 'side'）：拦截原始 zod 英文报错，触发前端兼容降级
+        if (!m.data.id && /invalid discriminator value/i.test(m.data.text) && this.sidePending.size > 0) {
+          this.legacyNoSide = true;
+          for (const id of this.sidePending) {
+            const sp = this.pending.get(id);
+            this.pending.delete(id);
+            sp?.reject(new Error('LEGACY_NO_SIDE'));
+          }
+          this.sidePending.clear();
+          return;
+        }
+        this.notify('error', m.data.text);
         return;
       }
     }
@@ -301,6 +327,94 @@ export class Conn {
 
   async answer(sid: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
     await this.request('answer', { sid, answers }, 15_000);
+  }
+
+  private notifyLegacySideOnce(): void {
+    if (this.legacySideNotified) return;
+    this.legacySideNotified = true;
+    this.notify('info', '后台服务版本较旧，已自动以兼容模式发送；重启电脑端 ccremote 后可启用侧边回答同步与焦点切换');
+  }
+
+  private requestSide(data: Record<string, unknown>): Promise<void> {
+    if (this.legacyNoSide) return Promise.reject(new Error('LEGACY_NO_SIDE'));
+    const id = `r${++this.reqId}`;
+    return new Promise<void>((resolve, reject) => {
+      if (!this.raw('side', data, id)) return reject(new Error('未连接'));
+      this.sidePending.add(id);
+      this.pending.set(id, {
+        resolve: () => {
+          this.sidePending.delete(id);
+          resolve();
+        },
+        reject: (e) => {
+          this.sidePending.delete(id);
+          reject(e);
+        },
+      });
+      setTimeout(() => {
+        if (this.pending.delete(id)) {
+          this.sidePending.delete(id);
+          reject(new Error('请求超时'));
+        }
+      }, CMD_TIMEOUT_MS);
+    });
+  }
+
+  private agentOf(sid: string): 'claude' | 'codex' {
+    return this.state.sessions.find((s) => s.sid === sid)?.agent ?? 'claude';
+  }
+
+  async sideAsk(sid: string, text: string): Promise<void> {
+    try {
+      await this.requestSide({ action: 'ask', sid, text });
+    } catch (e) {
+      if ((e as Error).message !== 'LEGACY_NO_SIDE') throw e;
+      this.notifyLegacySideOnce();
+      const oneLine = text.trim().replace(/\s*\n\s*/g, ' ').slice(0, 1990);
+      const prefix = this.agentOf(sid) === 'codex' ? '/side' : '/btw';
+      await this.cmd({ kind: 'slash', sid, value: `${prefix} ${oneLine}` });
+    }
+  }
+
+  async sideOpen(sid: string): Promise<void> {
+    try {
+      await this.requestSide({ action: 'open', sid });
+    } catch (e) {
+      if ((e as Error).message !== 'LEGACY_NO_SIDE') throw e;
+      this.notifyLegacySideOnce();
+      if (this.agentOf(sid) === 'codex') await this.cmd({ kind: 'slash', sid, value: '/side' });
+    }
+  }
+
+  async sideFocus(sid: string, target: 'main' | 'side'): Promise<void> {
+    try {
+      await this.requestSide({ action: 'focus', sid, target });
+    } catch (e) {
+      if ((e as Error).message !== 'LEGACY_NO_SIDE') throw e;
+      this.notifyLegacySideOnce();
+      if (this.agentOf(sid) === 'codex') this.raw('term.input', { sid, data: target === 'main' ? '\x18c' : '\x18s' });
+    }
+  }
+
+  async sideClose(sid: string, hard = false): Promise<void> {
+    try {
+      await this.requestSide({ action: 'close', sid, ...(hard ? { hard: true } : {}) });
+    } catch (e) {
+      if ((e as Error).message !== 'LEGACY_NO_SIDE') throw e;
+      this.notifyLegacySideOnce();
+      if (this.agentOf(sid) === 'codex') this.raw('term.input', { sid, data: hard ? '\x18w' : '\x18-' });
+      else await this.cmd({ kind: 'key', sid, key: 'Esc' });
+    }
+  }
+
+  async sideClear(sid: string): Promise<void> {
+    try {
+      await this.requestSide({ action: 'clear', sid });
+    } catch (e) {
+      if ((e as Error).message !== 'LEGACY_NO_SIDE') throw e;
+      const cur = this.state.sides[sid];
+      if (cur) this.set({ sides: { ...this.state.sides, [sid]: { ...cur, messages: [], open: false, busy: false } } });
+    }
   }
 
   /** 本地更新当前设备的信息（开关推送之后） */

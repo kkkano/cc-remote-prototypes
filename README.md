@@ -1,99 +1,138 @@
 # ccremote
 
-用手机遥控电脑上的 Claude Code 和 Codex。电脑上跑一个后台程序托管原生的 `claude` / `codex` 终端，手机通过 PWA 查看所有会话和各账号额度，点进会话就是原样的终端。
+用手机遥控电脑上的 **Claude Code** 和 **Codex CLI**。电脑运行轻量后台（`ccremote`），通过原生 ConPTY 托管本地会话；手机打开 PWA 即可掌控所有会话状态、代码审批、侧边追问与账号额度，需要时一键切回 24-bit 真彩原始终端。
 
-> 状态：M7 代码与发布准备已实现；真实发布和真机验收尚未完成。命令叫 `ccremote`，npm 包名 `cc-remote`，当前版本 0.1.0。npm 尚未发布，不能直接从 registry 安装。
+> 当前命令名 `ccremote`，npm 包名 `cc-remote`（`0.1.0`，建议源码构建或本地 tarball 安装）。
 
-## 安装与连接手机
+## 界面预览
 
-电脑需要 Node.js 22 或更新版本，并已安装、登录可用的 Claude Code / Codex。先确认公司允许远程访问。当前可从源码使用：
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/images/home-light.png" alt="首页驾驶舱（浅色）" width="240" /><br />
+      <sub><b>首页驾驶舱</b> · 待处理审批与会话概览</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/home-dark.png" alt="额度监控（深色）" width="240" /><br />
+      <sub><b>额度监控</b> · 5h / 7d 窗口与深色主题</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/thread-chat.png" alt="结构化对话流与 Diff 审批" width="240" /><br />
+      <sub><b>结构化对话流</b> · Markdown 与内联 Diff 审批</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/images/side-chat.png" alt="独立侧边对话面板" width="240" /><br />
+      <sub><b>侧边对话</b> · Claude /btw 与 Codex /side</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/terminal-dark.png" alt="原始终端模式" width="240" /><br />
+      <sub><b>原始终端兜底</b> · Catppuccin 真彩与紧凑控制栏</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/new-session.png" alt="新会话与历史续聊" width="240" /><br />
+      <sub><b>新会话与续聊</b> · Profile 切换与历史搜索</sub>
+    </td>
+  </tr>
+</table>
+
+## 核心特性
+
+- **触屏优先的结构化对话流**：实时解析 Claude `transcript.jsonl` / HTTP Hooks 与 Codex `rollout.jsonl`，提供思考/工具时间线、Shell/Diff/WebSearch/Skill/Todo 专项卡片、一键审批与多步提问卡。
+- **双引擎侧边对话**：独立悬浮面板隔离主对话流——Claude Code 支持 `/btw` 单轮临时浮层问答，Codex CLI 支持 `/side` 多轮持续分屏与主/侧焦点切换。
+- **原生终端兜底**：随时切换 24-bit 真彩 `@xterm/xterm` 终端，紧凑单行深色控制栏，快捷键排按需展开；交互式 TUI 命令（`/diff`、`/review` 等）自动切入终端并可一键返回。
+- **多账号 / 多线路 Profile**：一份 `~/.ccremote/profiles.yaml` 统一管理 Claude 官方/中转、Codex 原生/`overlay`/独立 `files`，密钥走 `keychain:` / `file:` / `env:` 引用，不改原始配置文件。
+- **额度监控与自动续跑**：按账号分组追踪 5h / 7d 额度与上下文占比，触限支持自动等待续跑、切换备用线路或推送提醒（Web Push / 飞书）。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+  Phone["手机 PWA<br/>对话流 / 侧边对话 / xterm"] <-->|HTTPS + WSS| Tunnel["HTTPS 入口<br/>Tailscale / frp+Caddy / CF"]
+  Tunnel <-->|127.0.0.1:18765| Daemon["ccremote Daemon<br/>认证 · 会话管理 · 额度 · 推送"]
+  Daemon <-->|ConPTY + 按键/焦点| PTY["本地 CLI 进程<br/>claude / codex"]
+  PTY -->|JSONL + HTTP Hooks| Daemon
+```
+
+详细状态机与双引擎设计见 [架构说明](docs/architecture.md)。
+
+## 快速开始
+
+前置要求：**Node.js >= 22**、**pnpm 10+**，以及电脑上已登录可用的 `claude` 或 `codex`。
 
 ```sh
+# 1. 构建并启动后台（默认监听 127.0.0.1:18765）
 pnpm install --frozen-lockfile
 pnpm build
 node packages/daemon/dist/cli.js start
 ```
 
-最后一条命令在电脑上保持运行，并显示带本机令牌的地址。该地址用于**这台电脑**的浏览器，不要分享。本地开发的 HTTP 不满足手机 PWA 和推送的 HTTPS 前提。
+本机浏览器可直接打开终端打印的本地地址。如需手机远程访问：
 
-随后按 [远程访问](docs/remote-access.md) 建立 HTTPS 入口，设置 `public_origin` 并重启后台，再在另一个电脑终端执行：
+1. 按 [远程访问与配对](docs/remote-access.md) 配置 HTTPS 入口，在 `~/.ccremote/config.yaml` 写入 `public_origin: https://your-host`。
+2. 重启后台，另开终端执行配对并扫码：
 
 ```sh
 node packages/daemon/dist/cli.js pair
 ```
 
-手机扫码，iPhone 先添加到主屏幕再配对，安卓可直接配对后安装 PWA。单次配对码 5 分钟有效。HTTPS、隧道和 Agent 登录已经准备好时，启动到扫码只需几条命令；干净用户是否能在 10 分钟内完成仍需真机记录。
-
-主人发布后，registry 安装步骤才是 `npm install -g cc-remote@0.1.0`；当前可由主人先构建 tarball，再用 `npm install -g <本地 tgz 绝对路径>` 安装。全局安装、配置远程入口和服务注册都由用户主动执行，本次实施未执行这些操作。安装后以下命令可直接使用 `ccremote`。
-
-## start 与登录自启
-
-`ccremote start` 在前台运行，Ctrl+C 退出。需要登录自启时，先预览再主动安装：
+如需登录自启（Windows 计划任务 / macOS LaunchAgent / Linux `systemd --user`）：
 
 ```sh
-ccremote service install --dry-run   # 仅输出配置与命令，无系统写入或执行
-ccremote service install             # 下次登录启动，不立即启动
-ccremote service status
-ccremote doctor
-ccremote service uninstall           # 移除本程序自启，停止其服务实例；保留数据
+node packages/daemon/dist/cli.js service install --dry-run  # 预览计划
+node packages/daemon/dist/cli.js service install            # 安装自启
+node packages/daemon/dist/cli.js doctor                     # 环境自检
 ```
 
-源码使用时把 `ccremote` 换成 `node packages/daemon/dist/cli.js`。安装捕获绝对 Node/CLI 路径、当前工作目录、`CCREMOTE_HOME` 和 PATH；其他环境变量与令牌不会复制到服务配置。只在临时 shell 中设置的 API 密钥不会自动出现在登录自启环境，应在 Profile 中使用安全密钥引用。
+## Profile 配置示例
 
-Windows 用当前用户的登录计划任务（InteractiveToken、普通权限），macOS 用用户 LaunchAgent，Linux 用 `systemd --user`。电脑需保持登录和运行；不提供开机登录前的 SYSTEM 服务。安装时不启动新实例，下一次登录时现有实例锁仍会阻止同一 home 的重复后台。不要先用管理员身份安装。Node/CLI 路径变更后，主动卸载旧自启再重新安装；详见 [发布与服务维护](docs/releasing.md)。
-
-## 恢复电脑上的记录
-
-手机“新会话”选 Profile 后默认列出其全部项目的最近 Claude/Codex 记录，无需先输入 cwd；也可切到“当前项目记录”。记录包含标题、cwd 和修改时间。点“在这里继续”使用该 Profile 与会话 ID 启动托管会话。
-
-**先退出电脑终端里同一会话。** ccremote 无法接管仍在运行的外部终端，也无法可靠判断它是否已退出。后台会拒绝同一记录目录中已托管会话的重复恢复，包括并发请求；不同独立 home 的同名 ID 分开处理。浏览只读并有限扫描，超出范围的历史、损坏、空、sidechain 和子代理记录不会显示。
-
-## 开发
-
-```bash
-pnpm install
-pnpm build                 # 构建网页和后台程序
-pnpm test                  # 单元测试 + fake-claude 集成测试
-pnpm build && pnpm test:e2e   # 手机视口 E2E（用本机已装的 Chrome）
-node packages/daemon/dist/cli.js doctor
-node packages/daemon/dist/cli.js start      # 打印本机访问地址（含令牌）
-node packages/daemon/dist/cli.js pair       # 配对一台手机（二维码 + 配对码）
-node packages/daemon/dist/cli.js password set   # 可选：开启手机上的密码登录
-```
-
-手机远程访问（Tailscale Serve / frp + Caddy / Cloudflare Tunnel）、配对、安装成应用和通知，见 [远程访问](docs/remote-access.md)。
-
-启动配置写在 `~/.ccremote/profiles.yaml`（没有时默认运行 PATH 里的 `claude`）。例子：
+配置位于 `~/.ccremote/profiles.yaml`（不存在时默认启动 `PATH` 中的 `claude`）：
 
 ```yaml
 profiles:
-  - name: 原生账号 C
-    exec: claude
-    env_clear: [CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL]
+  - name: claude-pro
+    agent: claude
     config_dir: ~/.claude
-    auto_auth: { secret: "file:~/.claude-tokens/c.txt" }
-  - name: 我的 ccc
-    shell: { type: pwsh, run: ccc }
+    env_clear: [CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL]
+    cwd_presets: ["~/workspace"]
+
+  - name: claude-relay
+    agent: claude
+    config_dir: ~/.claude
+    env:
+      ANTHROPIC_BASE_URL: https://relay.example.com
+      ANTHROPIC_AUTH_TOKEN: { secret: "keychain:ccremote/claude-relay" }
+    model_all: claude-sonnet-5-5
+
+  - name: codex-native
+    agent: codex
+    cwd_presets: ["~/workspace"]
 ```
 
-- 首页：各账号的 5h / 7d 额度、上下文、提示缓存，哪个会话在等你
-- 会话详情：原样终端 + 实体按键（Esc、⇧Tab、↑↓、⏎、^C）+ 命令坞（压缩、effort 拖拽条、模型、btw）
-- 启动配置（Profile）：官方登录、中转、多账号沙箱、Codex 的 config 叠加，一套抽象
-- 额度用尽后按策略自动续跑
-- 配置限界：启动参数和子进程环境叠加，不直接改用户的 Agent 源配置；Agent 自己仍会保存历史、登录等数据，Codex files 模式在 ccremote home 内维护独立副本
+完整字段与 Codex `overlay` / `files` 用法见 [Profile 配置指南](docs/profiles.md)。
 
-## 文档
+## 常用命令
 
-- [实施计划](docs/plan.md)
-- [远程访问、配对和通知](docs/remote-access.md)
-- [官方、中转、多账号与 Codex Profile](docs/profiles.md)
-- [权限、隐私与安全边界](docs/security.md)
-- [发布与服务维护](docs/releasing.md)
-- [M7 自动化证据与待真机验收](docs/acceptance/m7.md)
-- [贡献指南](CONTRIBUTING.md)
-- [M0 技术验证记录](docs/spikes.md)
-- [交互原型](prototypes/index.html)（直接用浏览器打开）
+```sh
+pnpm typecheck          # 全仓库类型检查
+pnpm build              # 构建 web 与 daemon
+pnpm test               # 单元测试与集成测试
+pnpm test:e2e           # 移动端视口 Playwright E2E
+```
 
-## 许可
+## 文档导航
 
-MIT
+| 文档 | 内容 |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | 架构分层、会话状态机、双引擎摄取与侧边对话机制 |
+| [docs/profiles.md](docs/profiles.md) | Claude 多账号/中转、Codex 原生/overlay/files 与密钥引用 |
+| [docs/remote-access.md](docs/remote-access.md) | Tailscale / frp+Caddy / Cloudflare Tunnel、配对、密码登录与推送 |
+| [docs/security.md](docs/security.md) | 信任边界、认证机制、零侵入原则与日志脱敏 |
+| [docs/releasing.md](docs/releasing.md) | 打包验证、CI 发布流程与跨平台自启维护 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、测试规范与提交要求 |
+
+## 致谢与许可
+
+- 手机端视觉体系、浅/深双主题、结构化对话流与工具卡片交互参考自 **[Kettu](https://github.com/KettuAI/Kettu)**（`KettuAI/Kettu`），底层由本项目独立实现并保留本机 ConPTY 托管、Profile 抽象与原始终端兜底。
+- 基于 [MIT](LICENSE) 协议开源。

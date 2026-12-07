@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildTextDiff, buildWriteDiff, parseApplyPatch, shortPath } from '../src/ingest/diff.ts';
 import { TranscriptTail } from '../src/ingest/transcript.ts';
-import { ThreadStore, buildApprovalPrompt, extractScreenApproval } from '../src/ingest/thread.ts';
+import { ThreadStore, buildApprovalPrompt, extractScreenApproval, extractSlashScreenOutput } from '../src/ingest/thread.ts';
 import { tmp } from './helpers.ts';
 
 describe('diff 生成与解析', () => {
@@ -268,5 +268,79 @@ describe('ThreadStore 结构化流与待办卡片', () => {
     const done = store.finishStreaming({ finalizeToolsAs: 'done', now: 1200 });
     expect(done.some((x) => x.kind === 'assistant' && !x.streaming)).toBe(true);
     expect(done.some((x) => x.kind === 'thinking' && !x.streaming)).toBe(true);
+  });
+
+  it('过滤 Codex AGENTS.md / environment_context 系统注入，并能提取斜杠命令输出和信任目录审批', () => {
+    const store = new ThreadStore('codex', 'E:/ccremote');
+    // Codex 0.172 启动时注入的 AGENTS.md + environment_context 绝不应进入用户气泡
+    const sys = store.ingestCodexLine(
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: '# AGENTS.md instructions\n\n<INSTRUCTIONS>\n全局协作契约\n</INSTRUCTIONS>' },
+            { type: 'input_text', text: '<environment_context>\n  <cwd>E:\\ccremote</cwd>\n</environment_context>' },
+          ],
+        },
+      },
+      100,
+    );
+    expect(sys.changed).toHaveLength(0);
+
+    // 真实用户输入正常进入，紧随其后的 item_completed(UserMessage) 自动去重
+    const real = store.ingestCodexLine(
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'hi' }],
+          internal_chat_message_metadata_passthrough: {
+            content_item_metadata: [{ provenance: { type: 'user' } }],
+          },
+        },
+      },
+      200,
+    );
+    expect(real.changed).toHaveLength(1);
+    expect(real.changed[0]).toMatchObject({ kind: 'user', text: 'hi' });
+
+    const dupItem = store.ingestCodexLine(
+      {
+        type: 'event_msg',
+        payload: {
+          type: 'item_completed',
+          item: { type: 'UserMessage', content: [{ type: 'text', text: 'hi' }] },
+        },
+      },
+      210,
+    );
+    expect(dupItem.changed).toHaveLength(0);
+
+    // 提取 /status 终端新增输出，即使因滚屏重绘带入旧历史也能按命令回显行精准裁剪
+    const before = ['>_ OpenAI Codex', '› hi', '你好呀', '', '› Ask Codex to do anything', '  GPT-6.2 Sol xhigh fast·E:\\ccremote'].join('\n');
+    const after = [
+      '› hi',
+      '你好呀',
+      '/status',
+      '  Token usage: 18.4K total',
+      '  Context window: 99% left',
+      '',
+      '› Ask Codex to do anything',
+      '  GPT-6.2 Sol xhigh fast·E:\\ccremote',
+      '  ? for shortcuts',
+    ].join('\n');
+    const out = extractSlashScreenOutput(before, after, '/status');
+    expect(out).toContain('Token usage: 18.4K total');
+    expect(out).toContain('Context window: 99% left');
+    expect(out).not.toContain('你好呀');
+    expect(out).not.toContain('Ask Codex');
+    expect(out).not.toContain('GPT-6.2');
+
+    // Trust this folder? 识别为友好审批卡片
+    const trust = extractScreenApproval('codex', 'Folder access\nE:\\ccremote\nTrust this folder?\n› 1. Trust and continue\nenter continue · esc back', 300);
+    expect(trust.kind === 'approval' && trust.title).toContain('信任此文件夹');
   });
 });

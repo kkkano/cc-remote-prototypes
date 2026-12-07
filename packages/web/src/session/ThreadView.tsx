@@ -1,22 +1,26 @@
-// Kettu 风格手机对话流：用户气泡、流式 AI Markdown 回复（带狐狸橙色光标）、
-// 连续步骤轨道时间线分组、专项工具卡片（Shell / Diff / WebSearch / Skill / Subagent / Plan）、
-// 以及 Kettu 标志性 9 点阵 TurnStatus 实时状态行。
+// Kettu 风格黑白极简对话流：顶部浮动计划胶囊、浅灰用户气泡、流式 Markdown 回复、
+// 极简工具行与步骤时间线、内联一体化审批白卡（Deny / Always allow / 黑底 Allow once）+ 底部计时状态行。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { PendingPrompt, SessionInfo, ThreadItem } from '@ccremote/protocol';
+import type { PendingPrompt, SessionInfo, ThreadItem, TodoItem } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import {
   AgentMark,
   IconArrowDown,
   IconBranch,
   IconCheck,
+  IconCheckCircle,
+  IconChevronDown,
   IconCopy,
   IconFolder,
+  IconPencil,
+  IconShieldCheck,
   IconTerminal,
+  IconX,
 } from '../ui/Icons.tsx';
 import { DiffView } from './DiffView.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 import { QuestionCard } from './QuestionCard.tsx';
-import { PlanCard, RunGroup, SubagentCard, inferCategory, phaseFromCategory, type StepItem } from './ToolStepCard.tsx';
+import { PlanCard, RunGroup, StepCard, SubagentCard, inferCategory, phaseFromCategory, type StepItem } from './ToolStepCard.tsx';
 import { GlintText, TurnClock, TurnDots, formatElapsed, type RunningPhase } from './TurnDots.tsx';
 
 const TRUST_HINT_MS = 5000;
@@ -36,9 +40,10 @@ type RenderBlock =
   | { kind: 'item'; item: Extract<ThreadItem, { kind: 'user' | 'assistant' | 'notice' }> }
   | { kind: 'plan'; item: Extract<ThreadItem, { kind: 'tool' }> }
   | { kind: 'subagent'; item: Extract<ThreadItem, { kind: 'tool' }> }
+  | { kind: 'slash'; item: Extract<ThreadItem, { kind: 'tool' }> }
   | { kind: 'run'; key: string; steps: StepItem[] };
 
-/** 将连续的 thinking + 常规工具调用归并成 Kettu RunGroup，Plan / Subagent 保留为独立卡片 */
+/** 将连续的 thinking + 常规工具调用归并成 RunGroup，Plan / Subagent / SlashCommand 保留为独立卡片 */
 function groupThread(items: ThreadItem[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   let run: StepItem[] = [];
@@ -55,6 +60,11 @@ function groupThread(items: ThreadItem[]): RenderBlock[] {
       continue;
     }
     if (item.kind === 'tool') {
+      if (item.name === 'SlashCommand') {
+        flush();
+        blocks.push({ kind: 'slash', item });
+        continue;
+      }
       const cat = inferCategory(item);
       if (cat === 'todo' && item.todos?.length) {
         flush();
@@ -76,7 +86,7 @@ function groupThread(items: ThreadItem[]): RenderBlock[] {
   return blocks;
 }
 
-/** 推导当前轮次的 Kettu 9 点阵相态与扫光状态文案 */
+/** 推导当前轮次的 9 点阵相态与状态文案 */
 function deriveTurnPhase(session: SessionInfo, items: ThreadItem[]): { phase: RunningPhase; label: string; writing: boolean } {
   const last = items[items.length - 1];
   if (last?.kind === 'assistant' && last.streaming) {
@@ -115,6 +125,76 @@ function deriveTurnPhase(session: SessionInfo, items: ThreadItem[]): { phase: Ru
   return { phase: 'thinking', label: '正在思考…', writing: false };
 }
 
+/** 从对话流中提取最新的未全部完成 Todo 列表，用于顶部浮动进度胶囊（对齐 Kettu 顶部胶囊） */
+function latestActiveTodos(items: ThreadItem[]): TodoItem[] | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]!;
+    if (it.kind === 'tool' && it.todos?.length) {
+      const done = it.todos.filter((t) => t.status === 'completed').length;
+      if (done < it.todos.length) return it.todos;
+      return null;
+    }
+  }
+  return null;
+}
+
+function FloatingPlanPill({ todos }: { todos: TodoItem[] }) {
+  const [open, setOpen] = useState(false);
+  const done = todos.filter((t) => t.status === 'completed').length;
+  const total = todos.length;
+  const current = todos.find((t) => t.status === 'in_progress') ?? todos.find((t) => t.status !== 'completed') ?? todos[0]!;
+  const label = current.status === 'in_progress' && current.activeForm ? current.activeForm : current.content;
+  const pct = total ? done / total : 0;
+  const r = 6;
+  const c = 2 * Math.PI * r;
+
+  return (
+    <div className="k-plan-float-wrap">
+      <button type="button" className="k-plan-float" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <svg className="k-mini-ring" viewBox="0 0 16 16" width={15} height={15} aria-hidden="true">
+          <circle cx="8" cy="8" r={r} fill="none" stroke="currentColor" strokeOpacity="0.18" strokeWidth="2" />
+          <circle
+            cx="8"
+            cy="8"
+            r={r}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={`${c * pct} ${c}`}
+            transform="rotate(-90 8 8)"
+          />
+        </svg>
+        <span className="k-plan-float-text truncate">{label}</span>
+        <span className="k-plan-float-count">
+          {done}/{total}
+        </span>
+        <IconChevronDown size={12} />
+      </button>
+      {open && (
+        <div className="k-plan-float-panel" role="region" aria-label="当前执行计划">
+          <ul className="ks-plan-list">
+            {todos.map((t, i) => (
+              <li key={i} className={`ks-plan-item st-${t.status}`}>
+                <span className="ks-plan-mark" aria-hidden="true">
+                  {t.status === 'completed' ? (
+                    <IconCheckCircle size={14} />
+                  ) : t.status === 'in_progress' ? (
+                    <span className="ks-plan-live-dot" />
+                  ) : (
+                    <span className="ks-plan-idle-dot" />
+                  )}
+                </span>
+                <span className="ks-plan-text">{t.status === 'in_progress' && t.activeForm ? t.activeForm : t.content}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AssistantBlock({ item }: { item: Extract<ThreadItem, { kind: 'assistant' }> }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -150,28 +230,85 @@ function AssistantBlock({ item }: { item: Extract<ThreadItem, { kind: 'assistant
   );
 }
 
-function ApprovalCard({
+/** 复刻 Kettu 内联一体化审批卡片：官方 Logo + 语义标题 + 文件/Diff 或命令 + 横排三按钮（拒绝 / 始终允许 / 黑底允许一次） */
+function InlineApprovalCard({
+  sid,
   agent,
+  model,
   pending,
-  now,
+  alive,
 }: {
+  sid: string;
   agent: SessionInfo['agent'];
+  model: string | null;
   pending: Extract<PendingPrompt, { kind: 'approval' }>;
-  now: number;
+  alive: boolean;
 }) {
-  const waitSec = Math.max(0, Math.floor((now - pending.createdAt) / 1000));
+  const [busy, setBusy] = useState<'allow' | 'always' | 'deny' | null>(null);
+
+  const act = async (action: 'allow' | 'always' | 'deny') => {
+    setBusy(action);
+    try {
+      await conn.approve(sid, action);
+    } catch (e) {
+      conn.notify('error', (e as Error).message);
+      setBusy(null);
+    }
+  };
+
   return (
     <div className="apr-card-wrap">
       <div className="apr-card" role="region" aria-label="权限审批卡片">
         <div className="apr-card-head">
-          <AgentMark agent={agent} size={17} />
+          <AgentMark agent={agent} model={model} size={17} />
           <span className="apr-card-title">{pending.title}</span>
         </div>
-        {pending.diff ? <DiffView diff={pending.diff} /> : <div className="apr-cmd-box mono">{pending.detail}</div>}
+
+        {pending.diff ? (
+          <div className="apr-diff-body">
+            <div className="apr-file-row">
+              <IconPencil size={13} />
+              <span className="apr-file-path mono truncate">{pending.diff.filePath}</span>
+              <span className="diff-stats mono">
+                {pending.diff.added > 0 && <span className="diff-add-num">+{pending.diff.added}</span>}
+                {pending.diff.removed > 0 && <span className="diff-del-num">-{pending.diff.removed}</span>}
+              </span>
+            </div>
+            <DiffView diff={pending.diff} hideHeader />
+          </div>
+        ) : (
+          <div className="apr-cmd-box mono">{pending.detail}</div>
+        )}
+
+        {alive && (
+          <div className="apr-inline-actions" role="region" aria-label="权限审批操作">
+            <button type="button" className="apr-btn apr-btn-deny" disabled={busy !== null} onClick={() => void act('deny')}>
+              <span className="apr-ic-deny" aria-hidden="true">
+                <IconX size={13} />
+              </span>
+              <span>{busy === 'deny' ? '已拒绝' : '拒绝'}</span>
+            </button>
+            {pending.allowAlways && (
+              <button type="button" className="apr-btn apr-btn-always" disabled={busy !== null} onClick={() => void act('always')}>
+                <span className="apr-ic-always" aria-hidden="true">
+                  <IconShieldCheck size={14} />
+                </span>
+                <span>{busy === 'always' ? '处理中…' : '始终允许'}</span>
+              </button>
+            )}
+            <button type="button" className="apr-btn apr-btn-allow" disabled={busy !== null} onClick={() => void act('allow')}>
+              <IconCheck size={14} />
+              <span>{busy === 'allow' ? '处理中…' : '允许一次'}</span>
+            </button>
+          </div>
+        )}
       </div>
-      <div className="apr-wait-line">
-        <span className="apr-wait-dot" />
-        <span>{waitSec}s · 等待你的确认</span>
+
+      <div className="apr-wait-line" role="status">
+        <span className="apr-wait-dot" aria-hidden="true" />
+        <TurnClock since={pending.createdAt} />
+        <span>·</span>
+        <span>等待你的确认</span>
       </div>
     </div>
   );
@@ -194,6 +331,7 @@ export function ThreadView({
 
   const blocks = useMemo(() => groupThread(items), [items]);
   const turn = useMemo(() => deriveTurnPhase(session, items), [session, items]);
+  const activeTodos = useMemo(() => latestActiveTodos(items), [items]);
 
   const scrollToBottom = (smooth = false) => {
     const el = scroller.current;
@@ -226,7 +364,7 @@ export function ThreadView({
           id: 'fallback-apr',
           tool: 'Permission',
           title: `${session.agent === 'codex' ? 'Codex' : 'Claude Code'} 等待你的确认`,
-          detail: session.activity ?? '请在下方选择允许或拒绝，也可以打开终端查看完整提示。',
+          detail: session.activity ?? '请点击下方按钮确认，或直接回复补充说明。',
           allowAlways: session.agent === 'claude',
           createdAt: session.lastEventAt,
         }
@@ -240,7 +378,9 @@ export function ThreadView({
 
   return (
     <div className="thread-shell">
-      <div className="thread-scroll" ref={scroller} onScroll={onScroll}>
+      {activeTodos && <FloatingPlanPill todos={activeTodos} />}
+
+      <div className={`thread-scroll${activeTodos ? ' has-float-plan' : ''}`} ref={scroller} onScroll={onScroll}>
         <div className="thread-inner">
           {maybeTrust && (
             <div className="trust-card" role="status">
@@ -256,7 +396,7 @@ export function ThreadView({
           {!items.length && !activeApproval && !activeQuestion && !maybeTrust && (
             <div className="thread-empty">
               <div className="thread-empty-badge">
-                <AgentMark agent={session.agent} size={28} />
+                <AgentMark agent={session.agent} model={session.model} size={28} />
               </div>
               <h2>{session.title}</h2>
               <div className="thread-empty-meta">
@@ -271,22 +411,26 @@ export function ThreadView({
                   </span>
                 )}
               </div>
-              <p>{session.state === 'starting' ? '正在启动 Agent，请稍候…' : '在下方输入提示词开始对话，回复、工具执行与代码修改都会在这里以卡片方式呈现。'}</p>
+              <p>{session.state === 'starting' ? '正在启动 Agent，请稍候…' : '在下方输入消息开始对话，回复、工具步骤与代码修改都会在这里实时呈现。'}</p>
             </div>
           )}
 
           {blocks.map((block, idx) => {
             if (block.kind === 'plan') return <PlanCard key={block.item.id} item={block.item} />;
             if (block.kind === 'subagent') return <SubagentCard key={block.item.id} item={block.item} />;
+            if (block.kind === 'slash') return <StepCard key={block.item.id} item={block.item} defaultOpen />;
             if (block.kind === 'run') {
               const isLiveTail = idx === blocks.length - 1 && session.state === 'running';
               return <RunGroup key={block.key} steps={block.steps} isLiveTail={isLiveTail} />;
             }
             const item = block.item;
             if (item.kind === 'user') {
+              const hasFence = item.text.includes('```');
               return (
                 <div key={item.id} className="th-user-row">
-                  <div className="th-user-bubble">{item.text}</div>
+                  <div className="th-user-bubble">
+                    {hasFence ? <MarkdownView text={item.text} className="md-user" /> : item.text}
+                  </div>
                 </div>
               );
             }
@@ -300,9 +444,17 @@ export function ThreadView({
             );
           })}
 
-          {activeApproval && <ApprovalCard agent={session.agent} pending={activeApproval} now={now} />}
+          {activeApproval && (
+            <InlineApprovalCard
+              sid={session.sid}
+              agent={session.agent}
+              model={session.model}
+              pending={activeApproval}
+              alive={session.state !== 'exited'}
+            />
+          )}
 
-          {activeQuestion && <QuestionCard sid={session.sid} agent={session.agent} questions={activeQuestion.questions} />}
+          {activeQuestion && <QuestionCard sid={session.sid} agent={session.agent} model={session.model} questions={activeQuestion.questions} />}
 
           {showTurnStatus && (
             <div className="ks-status th-working" role="status" aria-live="polite" data-after-sent={afterSent ? '' : undefined}>

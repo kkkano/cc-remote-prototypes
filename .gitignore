@@ -6,8 +6,6 @@ coverage/
 .DS_Store
 .env
 .env.*
-spikes/out/
-spikes/work/spike.txt
 test-results/
 playwright-report/
 .playwright-mcp/
@@ -16,4 +14,3 @@ playwright-report/
 /packages/daemon/web/
 /packages/daemon/README.md
 /packages/daemon/LICENSE
-spikes/work/shot.png

@@ -104,9 +104,12 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
   private offset = 0;
   private rest: Buffer = Buffer.alloc(0);
   private timer: NodeJS.Timeout | null = null;
+  private readonly ignored = new Set<string>();
+  private discoverSince: number;
 
   constructor(private readonly o: RolloutTailOptions) {
     super();
+    this.discoverSince = o.since;
   }
 
   get path(): string | null {
@@ -114,7 +117,21 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
   }
 
   get since(): number {
-    return this.o.since;
+    return this.discoverSince;
+  }
+
+  /** 发送 /new 开启全新 Codex 对话时，忽略旧 rollout 并重新发现新文件 */
+  resetForNewSession(now = Date.now()): void {
+    if (this.file) {
+      this.ignored.add(this.file);
+      this.o.registry.claimed.delete(this.file);
+      this.file = null;
+    }
+    this.offset = 0;
+    this.rest = Buffer.alloc(0);
+    this.discoverSince = now - 1000;
+    this.o.resumeId = null;
+    this.o.registry.pending.add(this);
   }
 
   /** 等待认领的同一 CODEX_HOME + cwd 的会话 */
@@ -154,7 +171,8 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
   }
 
   private discover(): void {
-    const { home, since } = this.o;
+    const { home } = this.o;
+    const since = this.discoverSince;
     const { claimed, pending } = this.o.registry;
     const want = normPath(this.o.cwd);
     const now = Date.now();
@@ -168,7 +186,7 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
       }
       for (const n of names.sort()) {
         const f = join(dir, n);
-        if (claimed.has(f)) continue;
+        if (claimed.has(f) || this.ignored.has(f)) continue;
         try {
           if (statSync(f).mtimeMs < since - 5000) continue;
           const first = readFirstLine(f);

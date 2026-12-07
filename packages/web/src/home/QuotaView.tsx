@@ -63,7 +63,7 @@ export function QuotaView() {
                 <li key={s.sid} className="card attention-card">
                   <div className="att-head">
                     <span className="att-icon">
-                      <AgentMark agent={s.agent} size={18} />
+                      <AgentMark agent={s.agent} model={s.model} size={18} />
                     </span>
                     <div className="att-titles">
                       <a className="title" href={`#/s/${s.sid}`}>

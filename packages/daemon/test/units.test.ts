@@ -260,21 +260,32 @@ describe('打断识别', () => {
   });
 });
 
-describe('图片上传', () => {
+describe('附件上传', () => {
   const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16)]);
+  const PDF = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n');
 
-  it('保存到 uploads/<sid>/，返回正斜杠绝对路径', () => {
+  it('保存到 uploads/<sid>/，返回正斜杠绝对路径，并支持文本/代码/PDF 等通用附件与安全文件名', () => {
     process.env.CCREMOTE_HOME = tmp();
     const p = saveUpload('abc', 'image/png', PNG, new Date(2026, 10, 15, 9, 5, 7));
     expect(p).toMatch(/\/uploads\/abc\/20261115-090507-[0-9a-f]{6}\.png$/);
     expect(p).not.toContain('\\');
     expect(readFileSync(p).equals(PNG)).toBe(true);
+
+    const ts = saveUpload('abc', 'text/plain', Buffer.from('export const x = 1;\n'), new Date(2026, 10, 15, 9, 5, 8), '../../src/app demo.ts');
+    expect(ts).toMatch(/\/uploads\/abc\/20261115-090508-[0-9a-f]{6}-app-demo\.ts$/);
+    expect(readFileSync(ts, 'utf8')).toBe('export const x = 1;\n');
+
+    const pdf = saveUpload('abc', 'application/pdf', PDF, new Date(2026, 10, 15, 9, 5, 9), '需求文档.pdf');
+    expect(pdf).toMatch(/\/uploads\/abc\/20261115-090509-[0-9a-f]{6}-需求文档\.pdf$/);
+    expect(readFileSync(pdf).equals(PDF)).toBe(true);
   });
 
-  it('类型不支持、内容和类型不符、空文件都拒绝', () => {
+  it('类型不支持、内容和类型不符、可执行文件和空文件都拒绝', () => {
     process.env.CCREMOTE_HOME = tmp();
     expect(() => saveUpload('abc', 'text/plain', PNG)).toThrow(/只支持/);
     expect(() => saveUpload('abc', 'image/jpeg', PNG)).toThrow(/不符/);
+    expect(() => saveUpload('abc', 'application/pdf', Buffer.from('not a pdf'))).toThrow(/不符/);
+    expect(() => saveUpload('abc', 'application/octet-stream', Buffer.from('MZ'), new Date(), 'evil.exe')).toThrow(/不支持/);
     expect(() => saveUpload('abc', 'image/png', Buffer.alloc(0))).toThrow(/空/);
   });
 });

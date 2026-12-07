@@ -77,8 +77,15 @@ export function applyRollout(
     const id = str(p.id) ?? str(p.session_id);
     if (id) set('agentSessionId', id);
   } else if (line.type === 'turn_context') {
-    const m = str(p.model);
-    const e = str(p.effort);
+    const collab = obj(obj(p.collaboration_mode)?.settings);
+    const m = str(p.model) ?? str(collab?.model);
+    const e = str(p.effort) ?? str(p.reasoning_effort) ?? str(collab?.reasoning_effort);
+    if (m) set('model', m);
+    if (e) set('effort', e);
+  } else if (line.type === 'event_msg' && sub === 'thread_settings_applied') {
+    const ts = obj(p.thread_settings);
+    const m = str(ts?.model);
+    const e = str(ts?.reasoning_effort) ?? str(ts?.effort);
     if (m) set('model', m);
     if (e) set('effort', e);
   } else if (line.type === 'event_msg' && sub === 'token_count') {
@@ -155,9 +162,9 @@ export function applyRollout(
  * 登录和信任目录（Press enter to continue）、首次启动的沙盒设置（enter select · esc back）。
  * 只看底部几行：回复正文里出现 "Would you like to…" 这类话不算。
  */
-const PROMPT = /Press enter to confirm or esc to cancel|Press enter to continue/;
+const PROMPT = /Press enter to confirm or esc to cancel|Press enter to continue|Trust this folder\?|enter continue\s*·\s*esc back/i;
 /** 只在启动阶段算"需要确认"的选择（沙盒设置、有新版本）；会话中打开 /model 这类选择框不算 */
-const START_PROMPT = /enter select · esc back|enter continue · esc skip/;
+const START_PROMPT = /enter select\s*·\s*esc back|enter continue\s*·\s*esc skip/i;
 /** 输入框已经就绪 */
 const READY = /Ask Codex to do anything|\? for shortcuts|esc to interrupt/;
 
@@ -177,7 +184,7 @@ export interface CodexScreenState {
 }
 
 const EFFORTS = 'none|minimal|low|medium|high|xhigh|max|ultra|default';
-const FOOTER = new RegExp(`^\\s*([A-Za-z0-9][\\w.:/\\[\\] -]{0,48}?) (${EFFORTS})(?: [A-Za-z]+)? · `);
+const FOOTER = new RegExp(`^\\s*([A-Za-z0-9][\\w.:/\\[\\] -]{0,48}?) (${EFFORTS})(?: [A-Za-z]+)?\\s*·\\s*`);
 
 /**
  * 输入框下面的状态行："gpt-fake default · ~\work"、"GPT-6 Luna low Fast · ~\work"。/model 切换后立即变

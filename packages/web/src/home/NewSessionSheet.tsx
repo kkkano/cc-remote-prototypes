@@ -5,6 +5,7 @@ import type { ConversationSummary, ProfileSummary } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import { ago, useNow } from '../lib/time.ts';
 import { EffortSlider } from '../ui/EffortSlider.tsx';
+import { AgentMark, IconChevronDown, IconSearch, IconX } from '../ui/Icons.tsx';
 import { Sheet } from '../ui/Sheet.tsx';
 import { DirBrowser } from './DirBrowser.tsx';
 
@@ -39,10 +40,20 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
   const [browsing, setBrowsing] = useState(false);
   const [convos, setConvos] = useState<ConversationSummary[] | null>(null);
   const [scope, setScope] = useState<'all' | 'cwd'>('all');
+  const [convoQuery, setConvoQuery] = useState('');
+  const [convosOpen, setConvosOpen] = useState(true);
   const [convoError, setConvoError] = useState('');
   const now = useNow(60_000);
   const presets = useMemo(() => [...new Set([...(profile?.cwdPresets ?? []), ...recentCwds()])], [profile]);
   const skipPermissions = skip ?? profile?.skipPermissions ?? false;
+  const filteredConvos = useMemo(() => {
+    if (!convos) return [];
+    const q = convoQuery.trim().toLowerCase();
+    if (!q) return convos;
+    return convos.filter(
+      (c) => c.title.toLowerCase().includes(q) || c.cwd.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+    );
+  }, [convos, convoQuery]);
 
   useEffect(() => {
     const dir = cwd.trim();
@@ -90,6 +101,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
       <div role="radiogroup" aria-label="启动配置" className="profiles">
         {profiles.map((p) => (
           <button key={p.name} type="button" role="radio" aria-checked={p.name === picked} className="row" onClick={() => setPicked(p.name)}>
+            <AgentMark agent={p.agent} model={p.model} size={18} />
             <span className="stack">
               <span className="t">{p.name}</span>
               <span className="d">{describe(p)}</span>
@@ -119,7 +131,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
           <label className="field">
             <span>项目目录</span>
             <span className="cwd-row">
-              <input value={cwd} onChange={(e) => setCwd(e.target.value)} list="cwd-presets" placeholder="E:/projects/finsight" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
+              <input value={cwd} onChange={(e) => setCwd(e.target.value)} list="cwd-presets" placeholder="~/workspace/my-app" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
               <button type="button" className="cmd" onClick={() => setBrowsing(true)}>
                 浏览…
               </button>
@@ -138,18 +150,75 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
           {convoError && <p role="alert">{convoError}</p>}
           {convos?.length === 0 && <p className="field-note">所选范围内没有可恢复的最近记录</p>}
           {!!convos?.length && (
-            <div className="convos">
-              <span className="field-note">{profile.agent} · {scope === 'all' ? '全部项目最近记录' : '当前项目记录'}</span>
-              {convos.map((c) => (
-                <button key={c.id} type="button" className="row" disabled={busy} onClick={() => void launch(c)}>
-                  <span className="stack">
-                    <span className="t">{c.title}</span>
-                    <span className="d mono">{c.cwd}</span>
-                    <span className="d">在这里继续 · {c.id.slice(0, 8)}</span>
+            <div className={`convos convos-box${convosOpen ? ' open' : ''}`}>
+              <button
+                type="button"
+                className="convos-toggle"
+                aria-expanded={convosOpen}
+                onClick={() => setConvosOpen((o) => !o)}
+              >
+                <span className="convos-toggle-left">
+                  <span className="field-note">
+                    {profile.agent} · {scope === 'all' ? '全部项目最近记录' : '当前项目记录'}
                   </span>
-                  <span className="meta">{ago(c.updatedAt, now)}</span>
-                </button>
-              ))}
+                  <span className="convos-count">
+                    {convoQuery.trim() ? `${filteredConvos.length}/${convos.length}` : convos.length}
+                  </span>
+                </span>
+                <span className="convos-toggle-right">
+                  <span>{convosOpen ? '收起' : '展开'}</span>
+                  <IconChevronDown size={13} />
+                </span>
+              </button>
+              {convosOpen && (
+                <>
+                  <div className="convos-search-wrap">
+                    <IconSearch size={14} />
+                    <input
+                      type="search"
+                      className="convos-search"
+                      value={convoQuery}
+                      onChange={(e) => setConvoQuery(e.target.value)}
+                      placeholder="搜索历史对话标题、项目目录或会话 ID…"
+                      aria-label="搜索历史对话"
+                      spellCheck={false}
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                    />
+                    {convoQuery && (
+                      <button
+                        type="button"
+                        className="convos-search-clear"
+                        aria-label="清空搜索"
+                        onClick={() => setConvoQuery('')}
+                      >
+                        <IconX size={12} />
+                      </button>
+                    )}
+                  </div>
+                  <div className="convos-scroll" role="region" aria-label="可恢复的历史对话列表">
+                    {filteredConvos.length > 0 ? (
+                      filteredConvos.map((c) => (
+                        <button key={c.id} type="button" className="row convo-item" disabled={busy} onClick={() => void launch(c)}>
+                          <span className="stack">
+                            <span className="convo-top">
+                              <span className="t truncate">{c.title}</span>
+                              <span className="meta">{ago(c.updatedAt, now)}</span>
+                            </span>
+                            <span className="d convo-sub truncate">
+                              <span className="mono">{c.cwd}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>在这里继续 {c.id.slice(0, 8)}</span>
+                            </span>
+                          </span>
+                        </button>
+                      ))
+                    ) : (
+                      <p className="convos-empty">没有匹配「{convoQuery.trim()}」的历史对话</p>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
           <EffortSlider value={effort} onChange={setEffort} fallback={profile.effort} />
@@ -162,9 +231,11 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
             <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
           </label>
           <p className="hint">第一次在某个目录启动时，{profile.agent} 可能要求信任目录或登录，请在终端里确认。</p>
-          <button type="submit" className="primary" disabled={busy || !cwd.trim()}>
-            {busy ? '启动中…' : '启动'}
-          </button>
+          <div className="launch-sticky-foot">
+            <button type="submit" className="primary" disabled={busy || !cwd.trim()}>
+              {busy ? '启动中…' : '启动'}
+            </button>
+          </div>
         </form>
       )}
     </Sheet>

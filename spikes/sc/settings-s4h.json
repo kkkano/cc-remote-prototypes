@@ -1,7 +1,0 @@
-{
-  "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:18766", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-spike-dummy" },
-  "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "http", "url": "http://127.0.0.1:18766/hook/literal", "headers": { "X-Ccremote-Secret": "spike-secret-123" } }] }],
-    "StopFailure": [{ "hooks": [{ "type": "http", "url": "http://127.0.0.1:18766/hook/envvar", "headers": { "X-Ccremote-Secret": "$CCREMOTE_SECRET" }, "allowedEnvVars": ["CCREMOTE_SECRET"] }] }]
-  }
-}

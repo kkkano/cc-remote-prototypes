@@ -82,6 +82,29 @@ export type ThreadItem =
     }
   | { id: string; ts: number; kind: 'notice'; level: 'info' | 'warn' | 'error'; text: string };
 
+export interface SideMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  ts: number;
+  streaming?: boolean;
+}
+
+export interface SideChatState {
+  /** claude 为单次临时旁路问答；codex 为可持续多轮的官方侧边会话 */
+  mode: 'ephemeral' | 'persistent';
+  /** 终端内侧边视图当前是否打开 */
+  open: boolean;
+  /** 当前输入焦点位于主对话还是侧边对话（主要供 codex 分屏使用） */
+  focus: 'main' | 'side';
+  /** codex 是否处于左右分屏侧边布局 */
+  split?: boolean;
+  /** 侧边回答是否正在生成 */
+  busy: boolean;
+  /** 独立于主对话流的侧边消息记录 */
+  messages: SideMessage[];
+}
+
 export interface QuestionOption {
   label: string;
   description?: string;
@@ -229,7 +252,7 @@ export interface CommandCount {
 
 // ---------- 客户端 → 服务端 ----------
 
-export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Ctrl+C', 'Ctrl+V', 'Backspace'] as const;
+export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Right', 'Enter', 'Ctrl+C', 'Ctrl+V', 'Ctrl+X', 'Backspace'] as const;
 export type NamedKey = (typeof NAMED_KEYS)[number];
 
 const sid = z.string().min(1).max(64);
@@ -255,7 +278,19 @@ export const ClientMessage = z.discriminatedUnion('t', [
     data: z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('key'), sid, key: z.enum(NAMED_KEYS) }),
       z.object({ kind: z.literal('slash'), sid, value: z.string().regex(/^\/[^\r\n]{1,2000}$/) }),
-      z.object({ kind: z.literal('paste'), sid, value: z.string().min(1).max(200000), submit: z.boolean().default(true) }),
+      z.object({ kind: z.literal('paste'), sid, value: z.string().min(1).max(200000), submit: z.boolean().default(true), target: z.enum(['main', 'focused']).optional() }),
+    ]),
+  }),
+  z.object({
+    v: z.literal(1),
+    t: z.literal('side'),
+    id: z.string().max(64).optional(),
+    data: z.discriminatedUnion('action', [
+      z.object({ action: z.literal('ask'), sid, text: z.string().min(1).max(20000) }),
+      z.object({ action: z.literal('open'), sid }),
+      z.object({ action: z.literal('focus'), sid, target: z.enum(['main', 'side']) }),
+      z.object({ action: z.literal('close'), sid, hard: z.boolean().optional() }),
+      z.object({ action: z.literal('clear'), sid }),
     ]),
   }),
   z.object({
@@ -329,6 +364,7 @@ export type ServerMessage =
   | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
   | { v: 1; t: 'thread.snapshot'; data: { sid: string; items: ThreadItem[] } }
   | { v: 1; t: 'thread.upsert'; data: { sid: string; items: ThreadItem[] } }
+  | { v: 1; t: 'side.state'; data: { sid: string; side: SideChatState } }
   | { v: 1; t: 'notice'; data: { level: 'info' | 'warn' | 'error'; text: string } }
   | { v: 1; t: 'ack'; data: { id: string; sid?: string } }
   | { v: 1; t: 'pong'; data: Record<string, never> }
@@ -354,6 +390,8 @@ export const KEY_BYTES: Record<NamedKey, string> = {
   'Ctrl+C': '\x03',
   // claude 用 Ctrl+V 粘贴电脑剪贴板里的图片
   'Ctrl+V': '\x16',
+  // codex 终端工作区默认 leader 键（Ctrl+X c/s/-/w）
+  'Ctrl+X': '\x18',
   Backspace: '\x7f',
 };
 

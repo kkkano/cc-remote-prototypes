@@ -1,1 +1,0 @@
-{ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "node \"E:/ccremote/spikes/probe.mjs\" project-Stop" }] }] } }

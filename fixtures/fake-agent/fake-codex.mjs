@@ -73,6 +73,48 @@ function ready() {
 
 let turn = null; // { id, abort: () => void }
 let approval = null; // (ok:boolean) => void
+let sideOpen = false;
+let sideFocus = 'main';
+let sideTurns = [];
+let leader = false;
+
+function renderSideSplit() {
+  const cols = process.stdout.columns || 90;
+  const splitCol = Math.max(14, Math.min(46, Math.floor(cols * 0.48)));
+  const rightW = Math.max(12, cols - splitCol - 2);
+  const padRow = (left, right) => `${left.slice(0, splitCol).padEnd(splitCol, ' ')}│ ${right.slice(0, rightW)}`;
+  const rightRows = [];
+  for (const t of sideTurns.slice(-4)) {
+    rightRows.push(`› ${t.q}`);
+    rightRows.push(`• ${t.a}`);
+    rightRows.push('Worked for 1s · 12:00 AM');
+    rightRows.push('');
+  }
+  while (rightRows.length < 7) rightRows.push('');
+  rightRows.push('› Ask a follow-up question');
+  const leftRows = [
+    '> main session',
+    '• Ready in main thread',
+    '',
+    '',
+    '',
+    '',
+    `  ${model} ${effort}`,
+    '› Ask Codex to do anything',
+  ];
+  const rows = Math.max(leftRows.length, rightRows.length);
+  let frame = '\x1b[2J\x1b[H';
+  for (let i = 0; i < rows; i++) {
+    frame += padRow(leftRows[i] ?? '', rightRows[i] ?? '') + (i < rows - 1 ? '\r\n' : '');
+  }
+  const cursorCol = sideFocus === 'side' ? Math.min(cols, splitCol + 4) : 3;
+  frame += `\x1b[${rows};${cursorCol}H`;
+  process.stdout.write(frame);
+}
+
+process.stdout.on('resize', () => {
+  if (sideOpen) renderSideSplit();
+});
 
 async function run(text) {
   const tid = `turn-${Date.now()}`;
@@ -160,15 +202,59 @@ process.stdin.on('data', (d) => {
       else if (ch === '\x1b') approval(false);
       continue;
     }
+    if (leader) {
+      leader = false;
+      if (sideOpen && ch === 'c') {
+        sideFocus = 'main';
+        renderSideSplit();
+      } else if (sideOpen && ch === 's') {
+        sideFocus = 'side';
+        renderSideSplit();
+      } else if (sideOpen && (ch === '-' || ch === 'w')) {
+        sideOpen = false;
+        sideFocus = 'main';
+        if (ch === 'w') sideTurns = [];
+        process.stdout.write('\x1b[2J\x1b[H');
+        ready();
+      }
+      continue;
+    }
+    if (ch === '\x18') {
+      leader = true;
+      continue;
+    }
     if (ch === '\x1b') {
       if (turn) turn.abort();
       continue;
     }
-    if (ch === '\x03') process.exit(130);
+    if (ch === '\x03') {
+      if (sideOpen) {
+        sideOpen = false;
+        sideFocus = 'main';
+        process.stdout.write('\x1b[2J\x1b[H');
+        ready();
+        continue;
+      }
+      process.exit(130);
+    }
     if (ch === '\r') {
       const text = buf.trim();
       buf = '';
-      if (!text || turn) continue;
+      if (!text) continue;
+      if (text === '/side' || text.startsWith('/side ')) {
+        sideOpen = true;
+        sideFocus = 'side';
+        const q = text.slice(5).trim();
+        if (q) sideTurns.push({ q, a: `side: ${q}` });
+        renderSideSplit();
+        continue;
+      }
+      if (sideOpen && sideFocus === 'side' && !text.startsWith('/')) {
+        sideTurns.push({ q: text, a: `side: ${text}` });
+        renderSideSplit();
+        continue;
+      }
+      if (turn) continue;
       if (text === '/quit') {
         out(`\nTo continue this session, run:\n  codex resume ${id}\n`);
         setTimeout(() => process.exit(0), 50);

@@ -495,15 +495,29 @@ export function extractScreenApproval(agent: AgentKind, screen: string, now: num
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
+  const actor = agent === 'codex' ? 'Codex' : 'Claude Code';
+  if (/Trust this folder\?/i.test(screen)) {
+    const dirLine = lines.find((l) => /^[A-Za-z]:\\|^\//.test(l));
+    return {
+      kind: 'approval',
+      id: `apr-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      tool: 'Permission',
+      title: `${actor} 请求信任此文件夹`,
+      detail: dirLine
+        ? `是否信任目录 ${dirLine}？允许后即可正常开始对话。`
+        : '首次进入该目录需要确认信任，点击允许即可继续。',
+      allowAlways: false,
+      createdAt: now,
+    };
+  }
   const cmdLine = lines.find((l) => /^\$\s+\S/.test(l));
   const detail = cmdLine
     ? cmdLine.replace(/^\$\s+/, '')
     : lines
-        .filter((l) => !/^(›|❯|\d+\.|Press enter|enter select)/i.test(l))
+        .filter((l) => !/^(›|❯|\d+\.|Press enter|enter select|enter continue)/i.test(l))
         .slice(-4)
         .join('\n')
         .slice(0, 300);
-  const actor = agent === 'codex' ? 'Codex' : 'Claude Code';
   return {
     kind: 'approval',
     id: `apr-${now}-${Math.random().toString(36).slice(2, 6)}`,
@@ -515,17 +529,112 @@ export function extractScreenApproval(agent: AgentKind, screen: string, now: num
   };
 }
 
-/** 过滤内部注入的 XML 系统标签（如 <command-name>、<local-command-caveat>、<turn_aborted>） */
-function cleanUserText(raw: string): string {
+/** 识别 Agent 启动/运行期自动注入的系统上下文块（AGENTS.md、environment_context、system-reminder 等），绝不作为用户对话气泡展示 */
+export function isSystemInjectedUserBlock(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/^#?\s*AGENTS\.md instructions\b/i.test(trimmed)) return true;
+  if (/<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>/i.test(trimmed)) return true;
+  if (
+    /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|system-reminder|turn_aborted|environment_context|permissions instructions|collaboration_mode|skills_instructions|user_instructions|subagent_notification|task-notification|teammate-message|skill|MEMORY|instructions)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  if (/^\[Request interrupted by user(?:\s+for tool use)?\]$/i.test(trimmed)) return true;
+  if (/^This session is being continued from a previous conversation\b/i.test(trimmed)) return true;
+  return false;
+}
+
+/** 过滤内部注入的系统标签与上下文块（如 AGENTS.md、<environment_context>、<command-name>、<local-command-caveat>） */
+export function cleanUserText(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^<(?:local-command-caveat|system-reminder|turn_aborted|environment_context|permissions instructions)\b/i.test(trimmed)) return '';
+  if (isSystemInjectedUserBlock(trimmed)) return '';
   const cmd = /<command-name>([^<]+)<\/command-name>/.exec(trimmed);
   if (cmd) {
     const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(trimmed)?.[1]?.trim() ?? '';
     return args ? `${cmd[1]!.trim()} ${args}` : cmd[1]!.trim();
   }
   return trimmed;
+}
+
+const SLASH_CHROME_LINE =
+  /^(?:[›❯>]\s*(?:Ask Codex to do anything.*|Try ".*|Type .*|$)|[←→↑↓]\s*for\s+agents.*|\?\s*for\s+shortcuts.*|shift\+tab\s+to\s+cycle.*|esc\s+to\s+interrupt.*|[─━═]{8,}.*|GPT-[\w.\- ]+\s+(?:none|minimal|low|medium|high|xhigh|max|ultra|default)\b.*·.*|claude-[\w.\- ]+.*·.*)$/i;
+
+function trimSlashScreen(screen: string): string[] {
+  const lines = screen.replace(/\r\n/g, '\n').split('\n').map((l) => l.replace(/\s+$/, ''));
+  while (lines.length && (!lines[lines.length - 1]!.trim() || SLASH_CHROME_LINE.test(lines[lines.length - 1]!.trim()))) {
+    lines.pop();
+  }
+  return lines;
+}
+
+/** 对比执行斜杠命令前后的终端文本，提取干净的新增命令输出（供对话流模式展示 /status、/mcp、/usage 等结果） */
+export function extractSlashScreenOutput(before: string, after: string, command: string): string {
+  const bLines = trimSlashScreen(before);
+  const aLines = trimSlashScreen(after);
+  if (!aLines.length) return '';
+
+  // 1. 共同前缀匹配
+  let start = 0;
+  const minLen = Math.min(bLines.length, aLines.length);
+  while (start < minLen && bLines[start]!.trim() === aLines[start]!.trim()) start++;
+
+  // 2. 若滚屏导致顶部丢失，则用 before 尾部非空锚点在 after 中向后对齐
+  if (start === 0 && bLines.length > 0) {
+    const anchors = bLines.map((l) => l.trim()).filter(Boolean).slice(-4);
+    if (anchors.length) {
+      const lastAnchor = anchors[anchors.length - 1]!;
+      for (let i = aLines.length - 1; i >= 0; i--) {
+        if (aLines[i]!.trim() !== lastAnchor) continue;
+        let ok = true;
+        for (let k = 1; k < anchors.length; k++) {
+          const prevIdx = i - k;
+          if (prevIdx < 0 || aLines[prevIdx]!.trim() !== anchors[anchors.length - 1 - k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          start = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  let diff = aLines.slice(start);
+  const cmdTrim = command.trim();
+  const isCmdEcho = (line: string) => {
+    const t = line.trim();
+    return t === cmdTrim || t === `› ${cmdTrim}` || t === `❯ ${cmdTrim}` || t === `> ${cmdTrim}`;
+  };
+  // 若屏幕因滚屏/重绘带上了一截旧对话，但新增文本中出现了该斜杠命令的回显行，直接从最后一次命令回显之后截取
+  let echoIdx = -1;
+  for (let i = diff.length - 1; i >= 0; i--) {
+    if (isCmdEcho(diff[i]!)) {
+      echoIdx = i;
+      break;
+    }
+  }
+  if (echoIdx >= 0) diff = diff.slice(echoIdx + 1);
+
+  // 去掉开头的空行、状态栏噪声和重复的命令回显
+  while (diff.length) {
+    const t = diff[0]!.trim();
+    if (!t || SLASH_CHROME_LINE.test(t) || isCmdEcho(t)) {
+      diff.shift();
+      continue;
+    }
+    break;
+  }
+  while (diff.length && (!diff[diff.length - 1]!.trim() || SLASH_CHROME_LINE.test(diff[diff.length - 1]!.trim()))) {
+    diff.pop();
+  }
+  const text = diff.join('\n').trim();
+  return text ? clip(text, MAX_OUTPUT_CHARS) : '';
 }
 
 export interface IngestResult {
@@ -645,6 +754,26 @@ export class ThreadStore {
     const clean = text.trim();
     if (!clean) return [];
     return this.upsert({ id: this.nextId('n'), ts, kind: 'notice', level, text: clean });
+  }
+
+  /** 将斜杠命令在终端打印的结果写入对话流，以独立命令结果卡片呈现 */
+  addSlashOutput(command: string, output: string, ts: number): ThreadItem[] {
+    const clean = output.trim();
+    if (!clean) return [];
+    const cmd = command.trim();
+    return this.upsert({
+      id: this.nextId('cmd'),
+      ts,
+      kind: 'tool',
+      name: 'SlashCommand',
+      category: 'execute',
+      verb: '命令结果',
+      target: cmd,
+      summary: cmd,
+      status: 'done',
+      detail: cmd,
+      output: clip(clean, MAX_OUTPUT_CHARS),
+    });
   }
 
   private upsertTool(params: {
@@ -770,7 +899,8 @@ export class ThreadStore {
           if (!part) continue;
           const pt = str(part.type);
           if (pt === 'text' && typeof part.text === 'string') {
-            textParts.push(part.text);
+            const cleaned = cleanUserText(part.text);
+            if (cleaned) textParts.push(cleaned);
           } else if (pt === 'tool_result') {
             const callId = str(part.tool_use_id);
             const output = formatToolOutput(part.content);
@@ -949,12 +1079,15 @@ export class ThreadStore {
     if (line.type === 'response_item') {
       if (sub === 'message') {
         const role = str(p.role);
-        const text = extractCodexContentText(p.content);
-        if (role === 'user' && text) {
-          out.changed.push(...this.addUser(text, ts));
-        } else if (role === 'assistant' && text) {
-          out.changed.push(...this.addAssistant(text, ts));
-          out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+        if (role === 'user') {
+          const text = extractCodexUserText(p);
+          if (text) out.changed.push(...this.addUser(text, ts));
+        } else if (role === 'assistant') {
+          const text = extractCodexContentText(p.content);
+          if (text) {
+            out.changed.push(...this.addAssistant(text, ts));
+            out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+          }
         }
       } else if (sub === 'reasoning') {
         const summary = Array.isArray(p.summary)
@@ -997,26 +1130,43 @@ export class ThreadStore {
       return out;
     }
 
-    if (line.type === 'event_msg' && !replay) {
-      if (sub === 'task_complete') {
-        out.pending = null;
-        this.lastTool = null;
-        const err = obj(p.error);
-        out.changed.push(...this.finishStreaming({ finalizeToolsAs: err ? 'error' : 'done', now: ts }));
-        if (err) {
-          const msg = str(err.message) || str(err.codex_error_info) || '执行出错';
-          const isLimit = /usage_limit/.test(str(err.codex_error_info));
-          out.changed.push(...this.addNotice(isLimit ? 'warn' : 'error', msg, ts));
-          out.lastPreview = msg.slice(0, 100);
-        } else if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
-          out.changed.push(...this.addAssistant(p.last_agent_message, ts));
-          out.lastPreview = p.last_agent_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (line.type === 'event_msg') {
+      if (sub === 'item_completed') {
+        const item = obj(p.item);
+        const itemType = str(item?.type);
+        if (itemType === 'UserMessage') {
+          const text = extractCodexUserText({ content: item?.content });
+          if (text) out.changed.push(...this.addUser(text, ts));
+        } else if (itemType === 'AgentMessage') {
+          const text = extractCodexContentText(item?.content);
+          if (text) {
+            out.changed.push(...this.addAssistant(text, ts));
+            out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+          }
         }
-      } else if (sub === 'turn_aborted') {
-        out.pending = null;
-        this.lastTool = null;
-        out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'denied', now: ts }));
-        out.changed.push(...this.addNotice('info', '已中断当前回复', ts));
+        return out;
+      }
+      if (!replay) {
+        if (sub === 'task_complete') {
+          out.pending = null;
+          this.lastTool = null;
+          const err = obj(p.error);
+          out.changed.push(...this.finishStreaming({ finalizeToolsAs: err ? 'error' : 'done', now: ts }));
+          if (err) {
+            const msg = str(err.message) || str(err.codex_error_info) || '执行出错';
+            const isLimit = /usage_limit/.test(str(err.codex_error_info));
+            out.changed.push(...this.addNotice(isLimit ? 'warn' : 'error', msg, ts));
+            out.lastPreview = msg.slice(0, 100);
+          } else if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
+            out.changed.push(...this.addAssistant(p.last_agent_message, ts));
+            out.lastPreview = p.last_agent_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+          }
+        } else if (sub === 'turn_aborted') {
+          out.pending = null;
+          this.lastTool = null;
+          out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'denied', now: ts }));
+          out.changed.push(...this.addNotice('info', '已中断当前回复', ts));
+        }
       }
     }
     return out;
@@ -1030,10 +1180,33 @@ function extractCodexContentText(content: unknown): string {
   for (const raw of content) {
     const o = obj(raw);
     if (!o) continue;
-    const t = str(o.type);
+    const t = str(o.type).toLowerCase();
     if ((t === 'input_text' || t === 'output_text' || t === 'text') && typeof o.text === 'string') {
       parts.push(o.text);
     }
   }
+  return parts.join('\n').trim();
+}
+
+/** 仅提取 Codex 真正由用户输入的内容，逐段剔除 AGENTS.md、<environment_context> 等系统注入块 */
+function extractCodexUserText(payload: Obj): string {
+  const content = payload.content;
+  if (typeof content === 'string') return cleanUserText(content);
+  if (!Array.isArray(content)) return '';
+  const metaList = obj(payload.internal_chat_message_metadata_passthrough)?.content_item_metadata;
+  const parts: string[] = [];
+  content.forEach((raw, idx) => {
+    if (Array.isArray(metaList)) {
+      const prov = str(obj(obj(metaList[idx])?.provenance)?.type);
+      if (prov && prov !== 'user') return;
+    }
+    const o = obj(raw);
+    if (!o) return;
+    const t = str(o.type).toLowerCase();
+    if ((t === 'input_text' || t === 'text') && typeof o.text === 'string') {
+      const cleaned = cleanUserText(o.text);
+      if (cleaned) parts.push(cleaned);
+    }
+  });
   return parts.join('\n').trim();
 }

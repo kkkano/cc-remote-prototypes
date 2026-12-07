@@ -229,6 +229,9 @@ describe('rollout 事件 → 状态', () => {
     const r = applyRollout(info({ state: 'starting' }), ev('task_complete'), 1, true);
     expect(r.patch.state).toBeUndefined();
     expect(applyRollout(info(), { type: 'turn_context', payload: { model: 'm' } }, 1, true).patch.model).toBe('m');
+    // Codex 0.172 thread_settings_applied 携带 model 与 reasoning_effort
+    const ts = applyRollout(info(), ev('thread_settings_applied', { thread_settings: { model: 'gpt-6.2-sol', reasoning_effort: 'xhigh' } }), 2);
+    expect(ts.patch).toMatchObject({ model: 'gpt-6.2-sol', effort: 'xhigh' });
   });
 });
 
@@ -237,6 +240,7 @@ describe('画面 → 状态', () => {
   it('启动完成、审批、首次启动的选择；回复正文里的问句不算', () => {
     expect(codexScreenState(screen('› Ask Codex to do anything', '  ? for shortcuts'), { state: 'starting', turnActive: false })).toBe('idle');
     expect(codexScreenState(screen('Welcome to Codex', '> 1. Sign in with ChatGPT', 'Press enter to continue'), { state: 'starting', turnActive: false })).toBe('needs_confirm');
+    expect(codexScreenState(screen('Folder access', 'E:\\ccremote', 'Trust this folder?', '› 1. Trust and continue', 'enter continue · esc back'), { state: 'idle', turnActive: false })).toBe('needs_confirm');
     expect(codexScreenState(screen('  Would you like to run the following command?', '› 1. Yes, proceed (y)', '  Press enter to confirm or esc to cancel'), { state: 'running', turnActive: true })).toBe('needs_confirm');
     expect(codexScreenState(screen('• Ran echo', '• Working (1s • esc to interrupt)'), { state: 'needs_confirm', turnActive: true })).toBe('running');
     expect(codexScreenState(screen('› Ask Codex to do anything', '  ? for shortcuts'), { state: 'needs_confirm', turnActive: false })).toBe('idle');
@@ -248,10 +252,11 @@ describe('画面 → 状态', () => {
     expect(codexScreenState(screen('Select Model and Effort', 'enter select · esc back'), { state: 'idle', turnActive: false })).toBeNull();
   });
 
-  it('状态行：模型和 effort（default 不回报）', () => {
+  it('状态行：模型和 effort（default 不回报，兼容无空格 · 分隔符）', () => {
     expect(codexFooter(screen('› Ask Codex to do anything', '', '  gpt-6-luna high · ~\work', '  ? for shortcuts      ⚠ 1 warning'))).toEqual({ model: 'gpt-6-luna', effort: 'high' });
     expect(codexFooter(screen('  gpt-fake default · ~\AppData\Local', '  ? for shortcuts'))).toEqual({ model: 'gpt-fake', effort: null });
     expect(codexFooter(screen('  GPT-6 Luna low Fast · ~\\AppData\\Local', '  ? for shortcuts'))).toEqual({ model: 'gpt-6-luna', effort: 'low' });
+    expect(codexFooter(screen(' GPT-6.2 Sol xhigh fast·E:\\ccremote·Respond to greeting', ' ←foragents'))).toEqual({ model: 'gpt-6.2-sol', effort: 'xhigh' });
     expect(codexFooter(screen('• hello · world', 'plain text'))).toBeNull();
   });
 });

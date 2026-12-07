@@ -1,10 +1,10 @@
-// 原始终端兜底组件（xterm.js + 按键行 + 长按复制）：仅在用户从菜单切到「原始终端」时才挂载。
+// 原始终端兜底组件（xterm.js + 长按复制）：仅在用户从菜单切到「原始终端」时才挂载。
+// 底部按键行与紧凑终端输入统一交由 TermComposer 深色控制栏承载，最大化终端可视区域。
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import type { NamedKey, SessionInfo } from '@ccremote/protocol';
-import { KEY_BUTTONS, buttonId, useButtonPrefs } from '../lib/buttons.ts';
+import type { SessionInfo } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import { contentEnd, findInputFrame } from '../lib/frame.ts';
 import { useViewPrefs } from '../lib/viewPrefs.ts';
@@ -61,21 +61,17 @@ function screenText(term: Terminal, w: { offset: number; rows: number; hideFrom:
   return lines.join('\n');
 }
 
-export function TerminalPane({ session, typing }: { session: SessionInfo; typing: boolean }) {
+export function TerminalPane({ session, onChoosing }: { session: SessionInfo; onChoosing?: (choosing: boolean) => void }) {
   const outer = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const cover = useRef<HTMLDivElement>(null);
   const view = useViewPrefs();
-  const prefs = useButtonPrefs();
-  const keys = KEY_BUTTONS.filter((k) => !prefs.hidden.includes(buttonId.key(k.key)));
   const [copy, setCopy] = useState<string | null>(null);
-  const [choosing, setChoosing] = useState(false);
   const termRef = useRef<{ term: Terminal; fit: FitAddon; layout: () => void; place: () => void } | null>(null);
   const win = useRef({ offset: 0, rows: 0, hideFrom: null as number | null });
-  const live = useRef({ state: session.state, hide: view.hideClaudeInput });
-  live.current = { state: session.state, hide: view.hideClaudeInput };
+  const live = useRef({ state: session.state, agent: session.agent, hide: view.hideClaudeInput, onChoosing });
+  live.current = { state: session.state, agent: session.agent, hide: view.hideClaudeInput, onChoosing };
   const sid = session.sid;
-  const alive = session.state !== 'exited';
 
   useEffect(() => {
     const box = outer.current!;
@@ -128,7 +124,8 @@ export function TerminalPane({ session, typing }: { session: SessionInfo; typing
           if (hideFrom !== null) c.style.top = `${el.offsetTop + hideFrom * ch}px`;
         }
         win.current = { offset, rows: vis, hideFrom };
-        if (atBottom) setChoosing(state === 'needs_confirm' || frame === null);
+        // findInputFrame 仅匹配 Claude 的横线输入边框，Codex 下不能把未匹配误判成选择菜单
+        if (atBottom) live.current.onChoosing?.(state === 'needs_confirm' || (live.current.agent === 'claude' && frame === null));
       });
     };
 
@@ -216,9 +213,6 @@ export function TerminalPane({ session, typing }: { session: SessionInfo; typing
     if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) cancelPress();
   };
 
-  const key = (k: NamedKey) => conn.send('cmd', { kind: 'key', sid, key: k });
-  const showKeys = !typing && !!keys.length && (view.keys === 'always' || (view.keys === 'auto' && choosing));
-
   return (
     <>
       <main
@@ -234,15 +228,6 @@ export function TerminalPane({ session, typing }: { session: SessionInfo; typing
           <div className="term-cover" ref={cover} style={{ display: 'none' }} aria-hidden="true" />
         </div>
       </main>
-      {showKeys && (
-        <div className="keys" aria-label="按键" style={{ gridTemplateColumns: `repeat(${Math.min(keys.length, 8)}, 1fr)` }}>
-          {keys.map((k) => (
-            <button key={k.key} type="button" className={`key ${k.cls ?? ''}`} disabled={!alive} title={k.hint} onClick={() => key(k.key)}>
-              {k.label}
-            </button>
-          ))}
-        </div>
-      )}
       {copy !== null && <CopySheet text={copy} onClose={() => setCopy(null)} />}
     </>
   );

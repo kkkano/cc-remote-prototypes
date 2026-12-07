@@ -4,7 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { bracketedPaste, KEY_BYTES, type CommandCount, type LimitInfo, type ProfileSummary, type QuotaGroupInfo, type QuotaSnapshot, type SessionInfo, type ThreadItem } from '@ccremote/protocol';
+import { bracketedPaste, KEY_BYTES, type AgentKind, type ClientMessage, type CommandCount, type LimitInfo, type ProfileSummary, type QuotaGroupInfo, type QuotaSnapshot, type SessionInfo, type SideChatState, type ThreadItem } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
 import { projectKey, recordDirKey, recordDirOf } from '../ingest/browse.ts';
@@ -12,7 +12,8 @@ import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launc
 import { buildCodexLaunch } from '../launch/codex.ts';
 import { RolloutRegistry, RolloutTail, type RolloutLine } from '../ingest/rollout.ts';
 import { TranscriptTail } from '../ingest/transcript.ts';
-import { ThreadStore, buildApprovalPrompt, extractScreenApproval, type IngestResult } from '../ingest/thread.ts';
+import { extractClaudeBtwOverlay, hasClaudeBtwOverlay, mergeCodexSideMessages, parseCodexSideViewport, type CodexSideScan } from '../ingest/side.ts';
+import { ThreadStore, buildApprovalPrompt, extractScreenApproval, extractSlashScreenOutput, type IngestResult } from '../ingest/thread.ts';
 import { applyRollout, codexFooter, codexScreenState } from '../state/codex.ts';
 import { dirExists } from '../launch/resolve.ts';
 import { appHome, paths, expandHome } from '../paths.ts';
@@ -26,6 +27,28 @@ import type { Logger } from '../log.ts';
 import { relayPath } from '../assets.ts';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function createSideState(agent: AgentKind): SideChatState {
+  return {
+    mode: agent === 'codex' ? 'persistent' : 'ephemeral',
+    open: false,
+    focus: 'main',
+    ...(agent === 'codex' ? { split: false } : {}),
+    busy: false,
+    messages: [],
+  };
+}
+
+function sideSnapshotEqual(a: SideChatState, b: SideChatState): boolean {
+  if (a.mode !== b.mode || a.open !== b.open || a.focus !== b.focus || !!a.split !== !!b.split || a.busy !== b.busy) return false;
+  if (a.messages.length !== b.messages.length) return false;
+  for (let i = 0; i < a.messages.length; i++) {
+    const x = a.messages[i]!;
+    const y = b.messages[i]!;
+    if (x.id !== y.id || x.role !== y.role || x.text !== y.text || !!x.streaming !== !!y.streaming) return false;
+  }
+  return true;
+}
 
 /** 向上查找 .git/HEAD 读取当前分支名（纯文件读取，不启子进程）。 */
 function detectGitBranch(cwd: string): string | null {
@@ -67,6 +90,11 @@ interface Entry {
   watch: InterruptWatch;
   /** 结构化对话流状态（用于手机端对话视图） */
   thread: ThreadStore;
+  /** 侧边对话状态（Claude 临时浮层问答 / Codex 持续多轮侧边会话） */
+  side: SideChatState;
+  sideSeq: number;
+  /** 正在运行中的侧边浮层抓取取消句柄 */
+  sideWatcher?: (() => void) | null;
   /** claude：跟踪 transcript.jsonl */
   transcript?: TranscriptTail;
   /** 用户要求结束（stop），退出不算意外 */
@@ -87,6 +115,7 @@ export interface ManagerEvents {
   commands: [CommandCount[]];
   frame: [string, Frame];
   thread: [string, ThreadItem[]];
+  side: [string, SideChatState];
   notice: [{ level: 'info' | 'warn' | 'error'; text: string }];
   /** 进程退出；unexpected = 不是用户结束、不是 claude 自己正常退出、退出码非 0 */
   exit: [{ info: SessionInfo; unexpected: boolean }];
@@ -208,12 +237,488 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return this.entries.get(sid)?.thread.snapshot() ?? [];
   }
 
+  sideSnapshot(sid: string): SideChatState | null {
+    const e = this.entries.get(sid);
+    if (!e) return null;
+    return { ...e.side, messages: e.side.messages.map((m) => ({ ...m })) };
+  }
+
+  private emitSide(sid: string): void {
+    const snap = this.sideSnapshot(sid);
+    if (snap) this.emit('side', sid, snap);
+  }
+
+  private nextSideId(e: Entry, prefix: string): string {
+    return `side-${prefix}-${++e.sideSeq}`;
+  }
+
+  /** 判断当前 Codex 会话的终端光标是否正位于侧边对话窗格内 */
+  isSideFocused(sid: string): boolean {
+    const e = this.entries.get(sid);
+    return !!e && e.info.agent === 'codex' && e.side.open && e.side.focus === 'side';
+  }
+
+  /** 若 Codex 当前聚焦在侧边窗格，在发主对话消息前切回主输入框，避免消息串台 */
+  async ensureMainFocus(sid: string): Promise<void> {
+    const e = this.entries.get(sid);
+    const p = e?.pty;
+    if (!e || !p?.alive || e.info.agent !== 'codex') return;
+    const scan = parseCodexSideViewport(await p.viewportState());
+    this.applyCodexSideScan(sid, scan);
+    if (!scan.open || scan.focus !== 'side') return;
+    if (scan.split) {
+      p.write('\x18');
+      await sleep(60);
+      p.write('c');
+    } else {
+      p.write(KEY_BYTES['Ctrl+C']);
+    }
+    await sleep(160);
+    if (p.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await p.viewportState()));
+  }
+
+  /** 原始终端模式下，用户在 Codex 侧边窗格直接发出的输入也同步记入侧边对话列表 */
+  recordFocusedSideUser(sid: string, text: string): void {
+    const e = this.entries.get(sid);
+    const clean = text.trim();
+    if (!e || !clean) return;
+    const now = Date.now();
+    e.side = {
+      ...e.side,
+      busy: true,
+      messages: [
+        ...e.side.messages.slice(-38),
+        { id: this.nextSideId(e, 'u'), role: 'user', text: clean, ts: now },
+        { id: this.nextSideId(e, 'a'), role: 'assistant', text: '', ts: now, streaming: true },
+      ],
+    };
+    this.emitSide(sid);
+  }
+
+  /** 将扫描到的 Codex 侧边窗格状态同步至 Entry，仅在状态变化时广播 */
+  private applyCodexSideScan(sid: string, scan: CodexSideScan): void {
+    const e = this.entries.get(sid);
+    if (!e || e.info.agent !== 'codex') return;
+    const now = Date.now();
+    const prev = e.side;
+    const merged = scan.open
+      ? mergeCodexSideMessages(prev.messages, scan.turns, scan.busy, now, () => this.nextSideId(e, 'm'))
+      : prev.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m));
+    const hasPendingStream = merged.some((m) => m.streaming);
+    const next: SideChatState = {
+      mode: 'persistent',
+      open: scan.open,
+      focus: scan.open ? scan.focus : 'main',
+      split: scan.split,
+      busy: scan.open ? scan.busy || hasPendingStream : false,
+      messages: merged.slice(-40),
+    };
+    if (sideSnapshotEqual(prev, next)) return;
+    e.side = next;
+    this.emitSide(sid);
+  }
+
+  /** Claude Code 临时侧边问答（/btw）：实时抓取终端浮层流式回复；可选答完后自动发 Esc 关闭浮层释放主输入 */
+  private startClaudeBtwCapture(
+    sid: string,
+    question: string,
+    beforeLines: string[],
+    opts: { autoDismiss: boolean },
+  ): void {
+    const e = this.entries.get(sid);
+    const pty = e?.pty;
+    if (!e || !pty?.alive) return;
+    e.sideWatcher?.();
+    e.sideWatcher = null;
+
+    const now = Date.now();
+    const userId = this.nextSideId(e, 'u');
+    const asstId = this.nextSideId(e, 'a');
+    e.side = {
+      mode: 'ephemeral',
+      open: true,
+      focus: 'main',
+      busy: true,
+      messages: [
+        ...e.side.messages.slice(-38),
+        { id: userId, role: 'user', text: question, ts: now },
+        { id: asstId, role: 'assistant', text: '', ts: now, streaming: true },
+      ],
+    };
+    this.emitSide(sid);
+
+    let done = false;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let settleTimer: NodeJS.Timeout | null = null;
+    let lastText = '';
+    let sawOverlay = false;
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      pty.off('frame', onFrame);
+      if (pollTimer) clearTimeout(pollTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      clearTimeout(maxTimer);
+      if (e.sideWatcher === cleanup) e.sideWatcher = null;
+    };
+    e.sideWatcher = cleanup;
+
+    const updateAssistant = (text: string, streaming: boolean, open: boolean) => {
+      const idx = e.side.messages.findIndex((m) => m.id === asstId);
+      if (idx < 0) return;
+      const messages = e.side.messages.slice();
+      messages[idx] = { ...messages[idx]!, text, streaming, ts: Date.now() };
+      const next: SideChatState = { ...e.side, open, busy: streaming, messages };
+      if (sideSnapshotEqual(e.side, next)) return;
+      e.side = next;
+      this.emitSide(sid);
+    };
+
+    const finalize = async (finalText: string) => {
+      if (done) return;
+      cleanup();
+      let stillOpen = false;
+      if (pty.alive && this.entries.get(sid) === e) {
+        const vp = await pty.viewportState();
+        stillOpen = hasClaudeBtwOverlay(vp.lines);
+        if (stillOpen && opts.autoDismiss) {
+          // 确认屏幕确实存在 /btw 浮层关闭提示后再发 Esc，避免误打断主任务
+          pty.write(KEY_BYTES.Esc);
+          stillOpen = false;
+        }
+      }
+      updateAssistant(finalText || '（未捕获到浮层正文，可切到原始终端查看）', false, stillOpen);
+    };
+
+    const inspect = async () => {
+      if (done || !pty.alive || this.entries.get(sid) !== e) return cleanup();
+      const vp = await pty.viewportState();
+      const scan = extractClaudeBtwOverlay(beforeLines, vp.lines, question);
+      const overlayNow = hasClaudeBtwOverlay(vp.lines);
+      if (overlayNow || scan.text || scan.loading) sawOverlay = true;
+
+      // 用户在终端里手动按 Esc 关闭了浮层
+      if (sawOverlay && !overlayNow && vp.lines.some((l) => /\[btw closed\]/i.test(l))) {
+        await finalize(scan.text || lastText);
+        return;
+      }
+
+      if (scan.text && scan.text !== lastText) {
+        lastText = scan.text;
+        updateAssistant(scan.text, true, true);
+      }
+
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (scan.hasDismissHint && (scan.text || lastText)) {
+        settleTimer = setTimeout(() => void finalize(scan.text || lastText), 380);
+        settleTimer.unref?.();
+      } else if ((scan.text || lastText) && !scan.loading) {
+        settleTimer = setTimeout(() => void finalize(scan.text || lastText), 2200);
+        settleTimer.unref?.();
+      }
+    };
+
+    const onFrame = () => {
+      if (done || pollTimer) return;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        void inspect();
+      }, 120);
+      pollTimer.unref?.();
+    };
+
+    pty.on('frame', onFrame);
+    // 即使短时间无新帧也触发一次检查（兼容快速响应的假代理与低延迟模型）
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      void inspect();
+    }, 180);
+    pollTimer.unref?.();
+
+    const maxTimer = setTimeout(() => void finalize(lastText), 90_000);
+    maxTimer.unref?.();
+  }
+
+  /** 处理来自手机端的侧边对话控制动作（Claude /btw 临时问答 & Codex /side 持续多轮对话） */
+  async handleSide(
+    sid: string,
+    data: Extract<ClientMessage, { t: 'side' }>['data'],
+    delayMs?: number,
+  ): Promise<void> {
+    const e = this.entries.get(sid);
+    if (!e) throw new Error('会话不存在');
+
+    if (data.action === 'clear') {
+      e.sideWatcher?.();
+      e.sideWatcher = null;
+      e.side = { ...e.side, busy: false, messages: [] };
+      this.emitSide(sid);
+      return;
+    }
+
+    const pty = e.pty;
+    if (!pty?.alive) throw new Error('会话已结束');
+    const isCodex = e.info.agent === 'codex';
+    const slashDelay = delayMs ?? (isCodex ? 160 : 80);
+    const pasteDelay = delayMs ?? (isCodex ? 260 : 80);
+
+    if (data.action === 'close') {
+      if (!isCodex) {
+        e.sideWatcher?.();
+        e.sideWatcher = null;
+        const vp = await pty.viewportState();
+        if (hasClaudeBtwOverlay(vp.lines)) pty.write(KEY_BYTES.Esc);
+        e.side = {
+          ...e.side,
+          open: false,
+          busy: false,
+          messages: e.side.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+        };
+        this.emitSide(sid);
+        return;
+      }
+      const scan = parseCodexSideViewport(await pty.viewportState());
+      if (scan.open) {
+        if (scan.split) {
+          if (scan.focus !== 'side') {
+            pty.write('\x18');
+            await sleep(60);
+            pty.write('s');
+            await sleep(120);
+          }
+          pty.write('\x18');
+          await sleep(60);
+          pty.write(data.hard ? 'w' : '-');
+        } else {
+          pty.write(KEY_BYTES['Ctrl+C']);
+        }
+        await sleep(200);
+      }
+      if (pty.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await pty.viewportState()));
+      return;
+    }
+
+    if (data.action === 'open') {
+      if (!isCodex) return;
+      const scan = parseCodexSideViewport(await pty.viewportState());
+      if (!scan.open) {
+        pty.write('/side');
+        await sleep(slashDelay);
+        pty.write('\r');
+        await sleep(240);
+      } else if (scan.split && scan.focus !== 'side') {
+        pty.write('\x18');
+        await sleep(60);
+        pty.write('s');
+        await sleep(140);
+      }
+      if (pty.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await pty.viewportState()));
+      return;
+    }
+
+    if (data.action === 'focus') {
+      if (!isCodex) return;
+      const scan = parseCodexSideViewport(await pty.viewportState());
+      if (data.target === 'main') {
+        if (scan.open && scan.split && scan.focus !== 'main') {
+          pty.write('\x18');
+          await sleep(60);
+          pty.write('c');
+        } else if (scan.open && !scan.split) {
+          pty.write(KEY_BYTES['Ctrl+C']);
+        }
+      } else {
+        if (!scan.open) {
+          pty.write('/side');
+          await sleep(slashDelay);
+          pty.write('\r');
+        } else if (scan.split && scan.focus !== 'side') {
+          pty.write('\x18');
+          await sleep(60);
+          pty.write('s');
+        }
+      }
+      await sleep(180);
+      if (pty.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await pty.viewportState()));
+      return;
+    }
+
+    // action === 'ask'
+    const clean = data.text.trim();
+    if (!clean) return;
+
+    if (!isCodex) {
+      const before = (await pty.viewportState()).lines;
+      const oneLine = clean.replace(/\s*\n\s*/g, ' ').slice(0, 1990);
+      this.startClaudeBtwCapture(sid, clean, before, { autoDismiss: true });
+      pty.write(`/btw ${oneLine}`);
+      await sleep(slashDelay);
+      pty.write('\r');
+      return;
+    }
+
+    // Codex：支持多轮持续侧边会话（未开启时用 /side 打开，已开启时切到侧边窗格直接发）
+    const now = Date.now();
+    e.side = {
+      ...e.side,
+      open: true,
+      focus: 'side',
+      busy: true,
+      messages: [
+        ...e.side.messages.slice(-38),
+        { id: this.nextSideId(e, 'u'), role: 'user', text: clean, ts: now },
+        { id: this.nextSideId(e, 'a'), role: 'assistant', text: '', ts: now, streaming: true },
+      ],
+    };
+    this.emitSide(sid);
+
+    const scan = parseCodexSideViewport(await pty.viewportState());
+    if (!scan.open) {
+      if (!clean.includes('\n') && clean.length <= 1990) {
+        pty.write(`/side ${clean}`);
+        await sleep(slashDelay);
+        pty.write('\r');
+      } else {
+        pty.write('/side');
+        await sleep(slashDelay);
+        pty.write('\r');
+        await sleep(360);
+        pty.write(bracketedPaste(clean, false));
+        await sleep(pasteDelay);
+        pty.write('\r');
+      }
+    } else {
+      if (scan.split && scan.focus !== 'side') {
+        pty.write('\x18');
+        await sleep(60);
+        pty.write('s');
+        await sleep(150);
+      }
+      pty.write(bracketedPaste(clean, false));
+      await sleep(pasteDelay);
+      pty.write('\r');
+    }
+
+    // 主动探测一次初始打开/回复变化，后续由 watchCodex 帧回调持续流式更新
+    setTimeout(() => {
+      if (!pty.alive || this.entries.get(sid) !== e) return;
+      void pty.viewportState().then((vp) => this.applyCodexSideScan(sid, parseCodexSideViewport(vp)));
+    }, 320).unref?.();
+  }
+
   /** 记录从手机发送的普通提示词，实现对话流即时回显（后续 transcript/rollout 落盘时自动去重）。 */
   recordSubmittedPrompt(sid: string, text: string): void {
     const e = this.entries.get(sid);
     if (!e || !text.trim() || text.trim().startsWith('/')) return;
+    // 启动中或审批/信任确认阶段输入不会进入对话记录，避免乐观写入造成重复气泡
+    if (e.info.state === 'starting' || e.info.state === 'needs_confirm') return;
     const changed = e.thread.addUser(text, Date.now());
     if (changed.length) this.emit('thread', sid, changed);
+  }
+
+  /** 执行斜杠命令：处理 /new、/clear 的状态同步，并自动捕获查询型斜杠命令的终端输出写入对话流。 */
+  async runSlashCommand(sid: string, command: string, writeToPty: () => Promise<void>): Promise<void> {
+    const e = this.entries.get(sid);
+    const pty = e?.pty;
+    const trimmed = command.trim();
+    const parts = trimmed.slice(1).split(/\s+/);
+    const name = (parts[0] ?? '').toLowerCase();
+    const hasArgs = parts.length > 1;
+
+    // 交互式 TUI 选择器、模型/effort 设置及退出类命令不抓屏塞进对话流
+    const skipCapture =
+      name === 'effort' ||
+      name === 'model' ||
+      name === 'btw' ||
+      name === 'side' ||
+      name === 'new' ||
+      name === 'clear' ||
+      name === 'quit' ||
+      name === 'exit' ||
+      name === 'logout' ||
+      name === 'diff' ||
+      name === 'resume' ||
+      name === 'rewind' ||
+      name === 'permissions' ||
+      name === 'config' ||
+      name === 'memory' ||
+      name === 'agents' ||
+      name === 'hooks' ||
+      name === 'mention' ||
+      (name === 'review' && !hasArgs);
+
+    const beforeBtw = e && name === 'btw' && e.info.agent === 'claude' && pty?.alive ? (await pty.viewportState()).lines : null;
+    const before = !skipCapture && pty?.alive ? await pty.screenText() : null;
+    const beforeCount = e ? e.thread.snapshot().length : 0;
+
+    await writeToPty();
+    if (!e) return;
+
+    if (name === 'btw' && e.info.agent === 'claude' && beforeBtw) {
+      const q = trimmed.slice(4).trim();
+      if (q) this.startClaudeBtwCapture(sid, q, beforeBtw, { autoDismiss: false });
+      return;
+    }
+    if ((name === 'side' || name === 'btw') && e.info.agent === 'codex') {
+      const q = trimmed.replace(/^\/(?:side|btw)\s*/i, '').trim();
+      if (q) this.recordFocusedSideUser(sid, q);
+      return;
+    }
+
+    if (name === 'new') {
+      const now = Date.now();
+      e.tail?.resetForNewSession(now);
+      this.patch(sid, { agentSessionId: null, ctx: null, lastEventAt: now });
+      const changed = e.thread.addNotice('info', '已开始新对话（/new）', now);
+      if (changed.length) this.emit('thread', sid, changed);
+      return;
+    }
+    if (name === 'clear') {
+      const now = Date.now();
+      const changed = e.thread.addNotice('info', '已清空对话（/clear）', now);
+      if (changed.length) this.emit('thread', sid, changed);
+      return;
+    }
+
+    if (before === null || !pty?.alive) return;
+    // 异步等待命令输出稳定后抓取屏幕增量，不阻塞 ack
+    void (async () => {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        let idleTimer: NodeJS.Timeout | null = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          pty.off('frame', onFrame);
+          if (idleTimer) clearTimeout(idleTimer);
+          clearTimeout(maxTimer);
+          clearTimeout(initialTimer);
+          resolve();
+        };
+        const onFrame = () => {
+          clearTimeout(initialTimer);
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(finish, 380);
+          idleTimer.unref?.();
+        };
+        pty.on('frame', onFrame);
+        const initialTimer = setTimeout(finish, 900);
+        initialTimer.unref?.();
+        const maxTimer = setTimeout(finish, 2400);
+        maxTimer.unref?.();
+      });
+      if (!pty.alive || this.entries.get(sid) !== e) return;
+      if (e.info.state === 'running' || e.thread.snapshot().length !== beforeCount) return;
+      const after = await pty.screenText();
+      const out = extractSlashScreenOutput(before, after, trimmed);
+      if (!out) return;
+      const changed = e.thread.addSlashOutput(trimmed, out, Date.now());
+      if (changed.length) this.emit('thread', sid, changed);
+    })();
   }
 
   checkSecret(sid: string, given: string | undefined): boolean {
@@ -256,6 +761,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         runDir: s.runDir,
         watch: new InterruptWatch(),
         thread: new ThreadStore(s.info.agent, s.info.cwd),
+        side: createSideState(s.info.agent),
+        sideSeq: 0,
       });
     }
     // 不再登记的会话目录（被裁掉的旧会话、崩溃前没来得及登记的）
@@ -368,7 +875,18 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
     const thread = new ThreadStore(profile.agent, cwd);
-    const entry: Entry = { info, secret, pty: host, pid: host.pid, runDir, recordDir: recordDirKey(plan.configDir), watch: new InterruptWatch(), thread };
+    const entry: Entry = {
+      info,
+      secret,
+      pty: host,
+      pid: host.pid,
+      runDir,
+      recordDir: recordDirKey(plan.configDir),
+      watch: new InterruptWatch(),
+      thread,
+      side: createSideState(profile.agent),
+      sideSeq: 0,
+    };
     this.entries.set(sid, entry);
     if (profile.agent === 'claude') {
       const transcript = new TranscriptTail();
@@ -407,6 +925,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         entry.transcript.stop();
       }
       if (entry.screenTimer) clearTimeout(entry.screenTimer);
+      entry.sideWatcher?.();
+      entry.sideWatcher = null;
+      if (entry.side.open || entry.side.busy) {
+        entry.side = {
+          ...entry.side,
+          open: false,
+          busy: false,
+          messages: entry.side.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+        };
+        this.emitSide(sid);
+      }
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
       const finished = entry.thread.finishStreaming({ finalizeToolsAs: e.exitCode ? 'error' : 'done' });
       if (finished.length) this.emit('thread', sid, finished);
@@ -541,7 +1070,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         entry.screenTimer = null;
         const host = entry.pty;
         if (!host?.alive) return;
-        void host.viewportText().then((text) => {
+        void host.viewportState().then((vp) => {
+          const scan = parseCodexSideViewport(vp);
+          this.applyCodexSideScan(sid, scan);
+          const text = scan.leftText || vp.lines.join('\n');
           const patch: Partial<SessionInfo> = {};
           const f = codexFooter(text);
           if (f && f.model !== entry.info.model) patch.model = f.model;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { composeCmd, effortCmd, modelCmd, modelMatches, rankCommands } from './commands.ts';
+import { composeCmd, effortCmd, isInteractiveSlashCommand, modelCmd, modelMatches, rankCommands } from './commands.ts';
 import { settle, shown, type Pending } from './optimistic.ts';
 
 describe('输入框发送的内容', () => {
@@ -14,14 +14,15 @@ describe('输入框发送的内容', () => {
     expect(composeCmd('/ 空格开头', 'prompt')?.kind).toBe('paste');
   });
 
-  it('btw 模式：多行合成一行，加 /btw 前缀', () => {
-    expect(composeCmd('这个函数\n  为什么慢？', 'btw')).toEqual({ kind: 'slash', value: '/btw 这个函数 为什么慢？' });
-    expect((composeCmd('x'.repeat(5000), 'btw') as { value: string }).value).toHaveLength(2000);
+  it('侧边模式：按 Agent 官方命令拼装（Claude /btw，Codex /side），多行合成一行', () => {
+    expect(composeCmd('这个函数\n  为什么慢？', 'side', 'claude')).toEqual({ kind: 'slash', value: '/btw 这个函数 为什么慢？' });
+    expect(composeCmd('检查一下\n  这个接口', 'side', 'codex')).toEqual({ kind: 'slash', value: '/side 检查一下 这个接口' });
+    expect((composeCmd('x'.repeat(5000), 'side', 'claude') as { value: string }).value).toHaveLength(2000);
   });
 
   it('空输入不发送', () => {
     expect(composeCmd('  \n ', 'prompt')).toBeNull();
-    expect(composeCmd('', 'btw')).toBeNull();
+    expect(composeCmd('', 'side')).toBeNull();
   });
 
   it('effort 和模型命令', () => {
@@ -88,5 +89,17 @@ describe('更多命令排序', () => {
     expect(cx[0]).toBe('status');
     expect(cx).not.toContain('fufu:daily');
     expect(cx).not.toContain('rewind');
+  });
+
+  it('区分交互式终端命令与纯输出/参数命令', () => {
+    expect(isInteractiveSlashCommand('/diff')).toBe(true);
+    expect(isInteractiveSlashCommand('/review')).toBe(true);
+    expect(isInteractiveSlashCommand('/resume')).toBe(true);
+    expect(isInteractiveSlashCommand('/model')).toBe(true);
+    expect(isInteractiveSlashCommand('/status')).toBe(false);
+    expect(isInteractiveSlashCommand('/mcp')).toBe(false);
+    expect(isInteractiveSlashCommand('/new')).toBe(false);
+    expect(isInteractiveSlashCommand('/model gpt-6')).toBe(false);
+    expect(isInteractiveSlashCommand('/review 检查鉴权逻辑')).toBe(false);
   });
 });

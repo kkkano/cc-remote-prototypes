@@ -57,3 +57,37 @@ test('后台升级后的 hello 只提示手动刷新，草稿和页面不被自�
   expect(page.url()).toBe(url);
   await expect(page.getByRole('button', { name: '手动刷新' })).toBeVisible();
 });
+
+test('新会话历史对话列表支持搜索、收起展开，且底部启动按钮常驻可达', async ({ page }) => {
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^fake/ }).click();
+
+  const listRegion = page.getByRole('region', { name: '可恢复的历史对话列表' });
+  await expect(listRegion).toBeVisible();
+  await expect(listRegion.getByRole('button', { name: /电脑上的 Claude 项目/ })).toBeVisible();
+
+  // 搜索过滤：支持按标题、目录、会话 ID 搜索，无匹配时给出空态提示
+  const search = page.getByLabel('搜索历史对话');
+  await search.fill('不存在的关键字xyz');
+  await expect(listRegion).toContainText('没有匹配「不存在的关键字xyz」的历史对话');
+  await search.fill('11111111');
+  await expect(listRegion.getByRole('button', { name: /电脑上的 Claude 项目/ })).toBeVisible();
+  await page.getByRole('button', { name: '清空搜索' }).click();
+  await expect(search).toHaveValue('');
+
+  // 收起与重新展开历史记录面板
+  const toggle = page.locator('.convos-toggle');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(listRegion).toBeHidden();
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(listRegion).toBeVisible();
+
+  // 确认底部「启动」按钮存在且可见
+  const launchBtn = page.getByRole('button', { name: '启动', exact: true });
+  await expect(launchBtn).toBeVisible();
+});
+

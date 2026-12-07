@@ -73,7 +73,7 @@ export function AttentionCard({ s, now }: { s: SessionInfo; now: number }) {
     <li className={`card attention-card st-${s.state} agent-${s.agent}`}>
       <div className="att-head">
         <span className="att-icon">
-          <AgentMark agent={s.agent} size={19} />
+          <AgentMark agent={s.agent} model={s.model} size={19} />
         </span>
         <div className="att-titles">
           <a className="title" href={`#/s/${s.sid}`}>
@@ -154,7 +154,7 @@ export function SessionCard({ s, now }: { s: SessionInfo; now: number }) {
   return (
     <li className={`card session-row st-${s.state} agent-${s.agent}`}>
       <span className="row-agent-icon">
-        <AgentMark agent={s.agent} size={20} />
+        <AgentMark agent={s.agent} model={s.model} size={20} />
       </span>
       <div className="row-main">
         <div className="row-top">

@@ -7,10 +7,12 @@ import { AgentMark } from '../ui/Icons.tsx';
 export function QuestionCard({
   sid,
   agent,
+  model,
   questions,
 }: {
   sid: string;
   agent: AgentKind;
+  model?: string | null;
   questions: QuestionItem[];
 }) {
   const [step, setStep] = useState(0);
@@ -56,7 +58,7 @@ export function QuestionCard({
   return (
     <div className="q-card" role="region" aria-label="Agent 提问卡片">
       <div className="q-head">
-        <AgentMark agent={agent} size={18} />
+        <AgentMark agent={agent} model={model} size={18} />
         <span className="q-title">{q.question}</span>
       </div>
       <div className="q-badge-row">

@@ -5,21 +5,31 @@ import { IconFileEdit } from '../ui/Icons.tsx';
 
 const PREVIEW_LINES = 8;
 
-export function DiffView({ diff, defaultExpanded = false }: { diff: DiffBlock; defaultExpanded?: boolean }) {
+export function DiffView({
+  diff,
+  defaultExpanded = false,
+  hideHeader = false,
+}: {
+  diff: DiffBlock;
+  defaultExpanded?: boolean;
+  hideHeader?: boolean;
+}) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const canFold = diff.lines.length > PREVIEW_LINES;
   const shown = expanded || !canFold ? diff.lines : diff.lines.slice(0, PREVIEW_LINES);
 
   return (
     <div className="diff-box">
-      <div className="diff-head">
-        <IconFileEdit size={14} />
-        <span className="diff-path mono">{diff.filePath}</span>
-        <span className="diff-stats mono">
-          {diff.added > 0 && <span className="diff-add-num">+{diff.added}</span>}
-          {diff.removed > 0 && <span className="diff-del-num">-{diff.removed}</span>}
-        </span>
-      </div>
+      {!hideHeader && (
+        <div className="diff-head">
+          <IconFileEdit size={14} />
+          <span className="diff-path mono">{diff.filePath}</span>
+          <span className="diff-stats mono">
+            {diff.added > 0 && <span className="diff-add-num">+{diff.added}</span>}
+            {diff.removed > 0 && <span className="diff-del-num">-{diff.removed}</span>}
+          </span>
+        </div>
+      )}
       <div className="diff-code mono">
         {shown.map((line, i) => (
           <div key={i} className={`diff-line diff-${line.type}`}>

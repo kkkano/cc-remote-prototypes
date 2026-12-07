@@ -105,15 +105,26 @@ test('拖动 effort → fake-claude 收到 /effort high，界面以状态栏回�
   await expect(dockValue(page, 'effort')).not.toHaveClass(/wait/);
 });
 
-test('btw 模式发送 → fake-claude 收到 /btw …，不改变会话状态', async ({ page }) => {
+test('Claude 侧边对话：独立悬浮临时面板发 /btw，抓取浮层回答渲染且不改变主会话状态', async ({ page }) => {
   await openSession(page);
   await page.getByRole('button', { name: '更多输入工具' }).click();
-  await page.getByRole('menuitemcheckbox', { name: 'btw' }).click();
-  await page.getByLabel('提示词', { exact: true }).fill('顺便问一句\n第二行');
-  await page.getByRole('button', { name: '插一句' }).click();
+  const plusMenu = page.getByRole('menu', { name: '输入工具' });
+  await expect(plusMenu).not.toContainText('btw');
+  await plusMenu.getByRole('menuitem', { name: /侧边对话/ }).click();
+
+  const sidePanel = page.getByRole('region', { name: '侧边对话' });
+  await expect(sidePanel).toBeVisible();
+  await expect(sidePanel).toContainText('临时');
+  await sidePanel.getByLabel('侧边对话输入').fill('顺便问一句\n第二行');
+  await sidePanel.getByRole('button', { name: '发送侧边消息' }).click();
+
   await expect.poll(inputLog).toContain('/btw 顺便问一句 第二行\r');
-  await expect(page.locator('.toast')).toContainText('Esc 关闭');
+  await expect(sidePanel.locator('.k-side-asst')).toContainText('顺便问一句 第二行', { timeout: 6000 });
   await expect(state(page)).toHaveText('等你回复');
+
+  // 收起成悬浮胶囊后可再展开
+  await sidePanel.getByRole('button', { name: '收起侧边对话' }).click();
+  await expect(page.getByRole('region', { name: '侧边对话（已收起）' })).toBeVisible();
 });
 
 test('运行中输入框为空时按钮变成停止，Esc 能打断并在对话流显示提示', async ({ page }) => {
@@ -160,15 +171,23 @@ test('更多命令：搜索后点一下直接发送', async ({ page }) => {
   await expect.poll(inputLog).toContain('/context\r');
 });
 
-test('图片上传后把电脑上的路径插进输入框', async ({ page }) => {
+test('附件上传支持图片与普通文件，并把电脑上的路径插进输入框', async ({ page }) => {
   await openSession(page);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
   await page.locator('.composer input[type="file"]').setInputFiles({ name: 'shot.png', mimeType: 'image/png', buffer: png });
-  await expect(page.locator('.composer .draft')).toHaveText('已插入图片路径');
+  await expect(page.locator('.composer .draft')).toHaveText('已添加附件');
   const value = await page.getByLabel('提示词', { exact: true }).inputValue();
   const path = /(\S+\/uploads\/\S+\.png)/.exec(value)?.[1];
   expect(path).toBeTruthy();
   expect(readFileSync(path!).equals(png)).toBe(true);
+
+  const txt = Buffer.from('hello attachment\n', 'utf8');
+  await page.locator('.composer input[type="file"]').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: txt });
+  await expect(page.locator('.k-att-tray')).toContainText('notes.txt');
+  const value2 = await page.getByLabel('提示词', { exact: true }).inputValue();
+  const txtPath = /(\S+\/uploads\/\S+-notes\.txt)/.exec(value2)?.[1];
+  expect(txtPath).toBeTruthy();
+  expect(readFileSync(txtPath!, 'utf8')).toBe('hello attachment\n');
 });
 
 test('草稿刷新后还在；发送后可以从历史填回', async ({ page }) => {
@@ -190,6 +209,13 @@ test('兜底原始终端模式：从菜单切换后可见完整终端并支持�
   await openSession(page);
   await switchToTerminal(page);
   await expect(screen(page)).toContainText('FAKE CLAUDE');
+  // 默认仅单行输入栏，快捷键排收起；点击「临时提问」图标仅预填 /btw 且不弹出一排多余按键
+  await expect(page.locator('.keys')).toHaveCount(0);
+  await page.getByRole('button', { name: '临时提问' }).click();
+  await expect(page.getByLabel('提示词')).toHaveValue('/btw ');
+  await expect(page.locator('.keys')).toHaveCount(0);
+  // 点击「终端快捷键」按钮才按需展开按键排
+  await page.getByRole('button', { name: '终端快捷键' }).click();
   await expect(page.locator('.keys')).toBeVisible();
 
   await page.evaluate(async () => {
@@ -311,4 +337,85 @@ test('富工具对话流：Skill、WebSearch 来源卡片、执行计划、子�
   const sub = page.locator('.ks-subagent-card');
   await expect(sub).toContainText('检查对话流组件');
   await expect(sub).toContainText('Explore');
+
+  // 4. 顶部浮动待办胶囊也自动展示当前任务进度
+  await expect(page.locator('.k-plan-float')).toContainText('1/3');
+});
+
+test('分组加号菜单、思考深度浮层与上下文统计浮层交互', async ({ page }) => {
+  await openSession(page);
+
+  // 1. 分组加号菜单展示“文件和图片”“侧边对话”“新建干净上下文”“斜杠命令”
+  await page.getByRole('button', { name: '更多输入工具' }).click();
+  const plusMenu = page.getByRole('menu', { name: '输入工具' });
+  await expect(plusMenu).toContainText('文件和图片');
+  await expect(plusMenu).toContainText('侧边对话');
+  await expect(plusMenu).toContainText('新建干净上下文');
+  await expect(plusMenu).toContainText('斜杠命令');
+  await page.keyboard.press('Escape');
+
+  // 2. 步进思考深度浮层：点 Medium 发送 /effort medium
+  await page.getByRole('button', { name: '思考深度' }).click();
+  const effortPop = page.getByRole('dialog', { name: '思考深度' });
+  await expect(effortPop).toBeVisible();
+  await effortPop.getByRole('button', { name: 'Medium' }).click();
+  await expect.poll(inputLog).toContain('/effort medium\r');
+
+  // 3. 上下文与统计浮层展示上下文进度与会话轮次
+  await page.getByRole('button', { name: '查看上下文与统计' }).click();
+  const ctxPop = page.getByRole('dialog', { name: '上下文与统计' });
+  await expect(ctxPop).toContainText('上下文');
+  await expect(ctxPop).toContainText('回合 / 消息');
+  await expect(ctxPop).toContainText('压缩上下文');
+});
+
+test('Codex 侧边对话：对话流持续多轮 /side 对话 + 终端模式专属控制台焦点切换与关闭', async ({ page }) => {
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^codex-fake/ }).click();
+  await page.getByLabel('项目目录').fill(E2E_WORK);
+  await page.getByRole('button', { name: '启动', exact: true }).click();
+  await expect(page).toHaveURL(/#\/s\//);
+  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+
+  // 1. 打开独立悬浮侧边面板，发送第一句（底层 /side）并直接渲染回答
+  await page.getByRole('button', { name: '更多输入工具' }).click();
+  await page.getByRole('menuitem', { name: /侧边对话/ }).click();
+  const sidePanel = page.getByRole('region', { name: '侧边对话' });
+  await expect(sidePanel).toBeVisible();
+  await sidePanel.getByLabel('侧边对话输入').fill('第一句旁路问题');
+  await sidePanel.getByRole('button', { name: '发送侧边消息' }).click();
+  await expect.poll(inputLog).toContain('/side 第一句旁路问题\r');
+  await expect(sidePanel).toContainText('side: 第一句旁路问题', { timeout: 8000 });
+  await expect(sidePanel).toContainText('持续会话');
+
+  // 2. 在侧边面板内直接连续追问第二句（不再拼 /side），主对话流保持干净
+  await sidePanel.getByLabel('侧边对话输入').fill('第二句追问');
+  await sidePanel.getByRole('button', { name: '发送侧边消息' }).click();
+  await expect(sidePanel).toContainText('side: 第二句追问', { timeout: 8000 });
+  await expect(thread(page)).not.toContainText('第一句旁路问题');
+
+  // 3. 切换到原始终端模式：显示终端专属紧凑深色控制台与主/侧焦点切换按钮
+  await switchToTerminal(page);
+  const termDock = page.locator('.k-term-dock');
+  await expect(termDock).toBeVisible();
+  await expect(page.locator('.k-composer')).toHaveCount(0);
+  const focusSeg = termDock.locator('.k-term-focus-seg');
+  const mainBtn = focusSeg.getByRole('button', { name: '主对话', exact: true });
+  const sideBtn = focusSeg.getByRole('button', { name: '侧边', exact: true });
+  await expect(sideBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // 一键切焦点到主对话，再一键关闭侧边标签（关闭后顶部侧栏条消失，回到极简单行终端输入）
+  await mainBtn.click();
+  await expect(mainBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 6000 });
+  await termDock.getByRole('button', { name: '关侧边' }).click();
+  await expect(termDock.getByRole('button', { name: '侧边对话' })).toBeVisible({ timeout: 6000 });
+  await expect(termDock.locator('.k-term-strip')).toHaveCount(0);
+  await expect(termDock.locator('.k-term-keys-row')).toHaveCount(0);
+  // 点击键盘按钮才按需展开终端快捷键排，再点一次收起
+  const keysToggle = termDock.getByRole('button', { name: '终端快捷键' });
+  await keysToggle.click();
+  await expect(termDock.locator('.k-term-keys-row')).toBeVisible();
+  await keysToggle.click();
+  await expect(termDock.locator('.k-term-keys-row')).toHaveCount(0);
 });

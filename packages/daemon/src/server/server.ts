@@ -381,7 +381,7 @@ export class AppServer {
     }
   }
 
-  /** POST /api/uploads?sid=…，请求体是图片原始字节，Authorization: Bearer <令牌>。 */
+  /** POST /api/uploads?sid=…[&name=…]，请求体是附件原始字节，Authorization: Bearer <令牌>。 */
   private async upload(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'POST') return json(res, 405, { error: 'method' });
     if (!this.bearer(req)) return json(res, 401, { error: '令牌无效' });
@@ -389,15 +389,24 @@ export class AppServer {
     const s = this.o.manager.get(sid);
     if (!s || s.state === 'exited') return json(res, 404, { error: '会话不存在或已结束' });
     const declared = Number(req.headers['content-length'] ?? 0);
-    if (declared > MAX_UPLOAD_BYTES) return json(res, 413, { error: '图片超过 15 MB' });
+    if (declared > MAX_UPLOAD_BYTES) return json(res, 413, { error: '文件超过 15 MB' });
     let body: Buffer;
     try {
       body = await readBody(req, MAX_UPLOAD_BYTES);
     } catch {
-      return json(res, 413, { error: '图片超过 15 MB' });
+      return json(res, 413, { error: '文件超过 15 MB' });
+    }
+    const rawHeaderName = Array.isArray(req.headers['x-filename']) ? req.headers['x-filename'][0] : req.headers['x-filename'];
+    let filename = url.searchParams.get('name') ?? undefined;
+    if (!filename && rawHeaderName) {
+      try {
+        filename = decodeURIComponent(rawHeaderName);
+      } catch {
+        filename = rawHeaderName;
+      }
     }
     try {
-      const path = saveUpload(sid, req.headers['content-type'], body);
+      const path = saveUpload(sid, req.headers['content-type'], body, undefined, filename);
       this.o.log.info('upload.saved', { sid, bytes: body.length });
       return json(res, 200, { path });
     } catch (e) {
@@ -517,6 +526,8 @@ export class AppServer {
           c.threadSubs.add(m.data.sid);
           this.send(c, msg('thread.snapshot', { sid: m.data.sid, items: mgr.threadSnapshot(m.data.sid) }));
         }
+        const side = mgr.sideSnapshot(m.data.sid);
+        if (side) this.send(c, msg('side.state', { sid: m.data.sid, side }));
         if (mode === 'thread') {
           c.subs.delete(m.data.sid);
           c.stale.delete(m.data.sid);
@@ -542,20 +553,51 @@ export class AppServer {
         return;
       case 'cmd': {
         const d = m.data;
-        const delay = this.o.submitDelayMs ?? 80;
+        const isCodex = mgr.get(d.sid)?.agent === 'codex';
+        // Codex TUI 在 Windows ConPTY 上对中文/较长 bracketed paste 有约 150-200ms 的 paste-burst 缓冲窗口，
+        // 80ms 后立即回车容易被吞；默认给 Codex 260ms（斜杠命令 160ms），测试显式传 submitDelayMs 时保持原值。
+        const pasteDelay = this.o.submitDelayMs ?? (isCodex ? 260 : 80);
+        const slashDelay = this.o.submitDelayMs ?? (isCodex ? 160 : 80);
         // 同一会话的命令排队：上一条的文字和回车都写完，再写下一条。
         // 否则几条命令几乎同时到（手机网络卡住后一起送达）时，文字会粘在一起，比如 /usage/usage/usage。
         await this.inOrder(d.sid, async () => {
           if (d.kind === 'key') return mgr.write(d.sid, KEY_BYTES[d.key]);
-          if (d.kind === 'paste' && d.submit) mgr.recordSubmittedPrompt(d.sid, d.value);
+          if (d.kind === 'slash') {
+            const isSideSlash = /^\/(?:side|btw)(?:\s|$)/i.test(d.value.trim());
+            if (!isSideSlash) await mgr.ensureMainFocus(d.sid);
+            await mgr.runSlashCommand(d.sid, d.value, async () => {
+              mgr.write(d.sid, d.value);
+              await sleep(slashDelay);
+              mgr.write(d.sid, '\r');
+              await sleep(CMD_GAP_MS);
+            });
+            return;
+          }
+          const toFocused = d.target === 'focused';
+          if (d.submit) {
+            if (!toFocused) {
+              await mgr.ensureMainFocus(d.sid);
+              mgr.recordSubmittedPrompt(d.sid, d.value);
+            } else if (mgr.isSideFocused(d.sid)) {
+              mgr.recordFocusedSideUser(d.sid, d.value);
+            } else {
+              mgr.recordSubmittedPrompt(d.sid, d.value);
+            }
+          }
           // 先写文本再单独发回车，避免被当成粘贴的一部分（M0 S6 的做法）
-          mgr.write(d.sid, d.kind === 'slash' ? d.value : bracketedPaste(d.value, false));
-          if (d.kind === 'paste' && !d.submit) return;
-          await sleep(d.kind === 'slash' ? delay : submitDelay(d.value, delay));
+          mgr.write(d.sid, bracketedPaste(d.value, false));
+          if (!d.submit) return;
+          await sleep(submitDelay(d.value, pasteDelay));
           mgr.write(d.sid, '\r');
           // 给 claude 一点时间处理回车，下一条再来
           await sleep(CMD_GAP_MS);
         });
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
+        return;
+      }
+      case 'side': {
+        const d = m.data;
+        await this.inOrder(d.sid, () => mgr.handleSide(d.sid, d, this.o.submitDelayMs));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }
@@ -627,6 +669,10 @@ export class AppServer {
     mgr.on('thread', (sid, items) => {
       const m = msg('thread.upsert', { sid, items });
       for (const c of this.clients) if (c.authed && c.threadSubs.has(sid)) this.send(c, m);
+    });
+    mgr.on('side', (sid, side) => {
+      const m = msg('side.state', { sid, side });
+      for (const c of this.clients) if (c.authed && (c.threadSubs.has(sid) || c.subs.has(sid))) this.send(c, m);
     });
     mgr.on('frame', (sid, f) => {
       for (const c of this.clients) {

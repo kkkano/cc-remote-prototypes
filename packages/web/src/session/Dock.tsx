@@ -29,10 +29,15 @@ export interface DockProps {
   /** 面板模式：面板是否打开 */
   panel: boolean;
   onPanel: (open: boolean) => void;
+  /** 外部直达模型选择面板（如点击输入框里的模型名） */
+  modelOpen?: boolean;
+  onModelOpen?: (open: boolean) => void;
   mode: 'row' | 'panel';
+  /** 斜杠命令发送成功后的回调（用于对话流下自动切换交互式 TUI 命令视图） */
+  onSlashSent?: (value: string) => void;
 }
 
-export function Dock({ session, profile, commands, showRow, panel, onPanel, mode }: DockProps) {
+export function Dock({ session, profile, commands, showRow, panel, onPanel, modelOpen, onModelOpen, mode, onSlashSent }: DockProps) {
   const sid = session.sid;
   const codex = session.agent === 'codex';
   const alive = session.state !== 'exited';
@@ -41,9 +46,15 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
   const [sending, setSending] = useState<string[]>([]);
   const prefs = useButtonPrefs();
   const show = (id: DockId) => !prefs.hidden.includes(buttonId.dock(id));
+  const showModelSheet = sheet === 'model' || !!modelOpen;
+  const closeModelSheet = () => {
+    setSheet((s) => (s === 'model' ? null : s));
+    onModelOpen?.(false);
+  };
   /** 从面板里打开另一个面板时，先把命令面板关掉 */
   const openSheet = (s: 'model' | 'more' | 'buttons') => {
     onPanel(false);
+    if (s === 'model') onModelOpen?.(true);
     setSheet(s);
   };
 
@@ -60,7 +71,11 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
       setSending((s) => s.filter((x) => x !== tag));
     }
   };
-  const slash = (value: string): Promise<boolean> => run({ kind: 'slash', sid, value }, value);
+  const slash = async (value: string): Promise<boolean> => {
+    const ok = await run({ kind: 'slash', sid, value }, value);
+    if (ok) onSlashSent?.(value);
+    return ok;
+  };
   const busy = (tag: string) => sending.includes(tag);
 
   const [effort, setEffort, effortPending] = useOptimistic(session.effort, {
@@ -82,7 +97,7 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
     void slash(effortCmd(v, session.agent, model)).then((ok) => ok && setEffort(v));
   };
   const pickModel = (m: string) => {
-    setSheet(null);
+    closeModelSheet();
     if (!m.trim() || modelMatches(m, model)) return;
     void slash(modelCmd(m)).then((ok) => ok && setModel(m.trim()));
   };
@@ -155,8 +170,23 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
         </>
       )}
       {mode === 'panel' && panel && (
-        <Sheet title="命令" note="点一下直接发送。要带参数就在输入框里打 /命令。" onClose={() => onPanel(false)}>
+        <Sheet title="权限与命令" note="切换权限模式或一键发送常用命令；带参数命令可直接在输入框中输入 /命令。" onClose={() => onPanel(false)}>
           <div className="dock-panel">
+            <div className="dock-perm-row" aria-label="权限模式">
+              {!codex && (
+                <button type="button" className={cls('Shift+Tab')} disabled={!alive} onClick={() => fire(run({ kind: 'key', sid, key: 'Shift+Tab' }, 'Shift+Tab'))}>
+                  切换权限模式（⇧Tab）
+                </button>
+              )}
+              <button type="button" className={cls('/permissions')} disabled={!alive} onClick={() => fire(slash('/permissions'))}>
+                /permissions
+              </button>
+              {!codex && (
+                <button type="button" className={cls('/plan')} disabled={!alive} onClick={() => fire(slash('/plan'))}>
+                  /plan
+                </button>
+              )}
+            </div>
             {effortPop}
             {buttons}
           </div>
@@ -167,17 +197,17 @@ export function Dock({ session, profile, commands, showRow, panel, onPanel, mode
           <ButtonsEditor />
         </Sheet>
       )}
-      {sheet === 'model' && (
+      {showModelSheet && (
         <ModelSheet
           current={model}
           profile={profile}
           codex={codex}
           onPick={pickModel}
           onPicker={() => {
-            setSheet(null);
+            closeModelSheet();
             void slash('/model');
           }}
-          onClose={() => setSheet(null)}
+          onClose={closeModelSheet}
         />
       )}
       {sheet === 'more' && (
@@ -259,7 +289,7 @@ function MoreSheet({ commands, agent, onPick, onClose }: { commands: CommandCoun
   const [q, setQ] = useState('');
   const rows = rankCommands(commands, q, agent);
   return (
-    <Sheet title="更多命令" note="按你用过的次数排序；effort、模型、压缩和 btw 在主界面上。点一下直接发送，要带参数就在输入框里打。" onClose={onClose}>
+    <Sheet title="更多命令" note="按你用过的次数排序；思考深度、模型、压缩和侧边对话在主界面上。点一下直接发送，要带参数就在输入框里打。" onClose={onClose}>
       <input className="search" type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索命令" aria-label="搜索命令" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
       <div className="cmds">
         {rows.map((r) => (
@@ -268,7 +298,10 @@ function MoreSheet({ commands, agent, onPick, onClose }: { commands: CommandCoun
               <span className="t mono">/{r.name}</span>
               {r.desc && <span className="d">{r.desc}</span>}
             </span>
-            {r.count > 0 && <span className="meta">用过 {r.count} 次</span>}
+            <span className="cmd-right">
+              {r.interactive && <span className="cmd-tag">终端</span>}
+              {r.count > 0 && <span className="meta">用过 {r.count} 次</span>}
+            </span>
           </button>
         ))}
         {!rows.length && <p className="empty">没有匹配的命令。也可以直接在输入框里打 /命令。</p>}

@@ -1,23 +1,26 @@
 // 输入框和命令坞要发给终端的内容。纯函数，单元测试覆盖。
 import type { AgentKind, CommandCount } from '@ccremote/protocol';
 
-export type ComposeMode = 'prompt' | 'btw';
+export type ComposeMode = 'prompt' | 'side';
 
-export type CmdData = { kind: 'slash'; value: string } | { kind: 'paste'; value: string; submit: true };
+export type CmdData = { kind: 'slash'; value: string } | { kind: 'paste'; value: string; submit: true; target?: 'main' | 'focused' };
 
 /** slash 消息的长度上限（协议里是 2000 个字符，含开头的 /） */
 const SLASH_MAX = 2000;
 
 /**
  * 输入框发送：
- * - btw 模式：`/btw <文本>`，多行合成一行（斜杠命令不能带换行），不打断当前任务；
+ * - side 模式：按 Agent 官方命令拼装（Claude 用 `/btw <文本>`，Codex 用 `/side <文本>`），多行合成一行；
  * - 单行且以 / 开头：当斜杠命令发送，和在电脑上敲命令一样；
  * - 其他：bracketed paste 后回车，多行只提交一次。
  */
-export function composeCmd(text: string, mode: ComposeMode): CmdData | null {
+export function composeCmd(text: string, mode: ComposeMode | 'btw' = 'prompt', agent: AgentKind = 'claude'): CmdData | null {
   const t = text.trim();
   if (!t) return null;
-  if (mode === 'btw') return { kind: 'slash', value: `/btw ${t.replace(/\s*\n\s*/g, ' ')}`.slice(0, SLASH_MAX) };
+  if (mode === 'side' || mode === 'btw') {
+    const prefix = agent === 'codex' ? '/side' : '/btw';
+    return { kind: 'slash', value: `${prefix} ${t.replace(/\s*\n\s*/g, ' ')}`.slice(0, SLASH_MAX) };
+  }
   if (/^\/[^\s/]/.test(t) && !t.includes('\n') && t.length <= SLASH_MAX) return { kind: 'slash', value: t };
   return { kind: 'paste', value: text.replace(/\s+$/, ''), submit: true };
 }
@@ -73,12 +76,38 @@ export const CODEX_COMMANDS: { name: string; desc: string }[] = [
   { name: 'quit', desc: '退出 codex' },
 ];
 
-const ON_DOCK = new Set(['effort', 'model', 'compact', 'btw']);
+const ON_DOCK = new Set(['effort', 'model', 'compact', 'btw', 'side']);
+
+/** 会在终端打开交互式菜单或全屏 pager（需要按键操作）的斜杠命令 */
+export const INTERACTIVE_SLASH_COMMANDS = new Set([
+  'diff',
+  'resume',
+  'rewind',
+  'permissions',
+  'config',
+  'memory',
+  'agents',
+  'hooks',
+  'mention',
+]);
+
+/** 判断一条斜杠命令是否需要切到原始终端操作（例如 /diff、无参 /review、/resume、/rewind、无参 /model） */
+export function isInteractiveSlashCommand(value: string): boolean {
+  const t = value.trim();
+  if (!t.startsWith('/')) return false;
+  const parts = t.slice(1).split(/\s+/);
+  const name = (parts[0] ?? '').toLowerCase();
+  const hasArgs = parts.length > 1;
+  if (INTERACTIVE_SLASH_COMMANDS.has(name)) return true;
+  if ((name === 'review' || name === 'model') && !hasArgs) return true;
+  return false;
+}
 
 export interface CommandRow {
   name: string;
   count: number;
   desc: string;
+  interactive?: boolean;
 }
 
 /** 更多命令：用过的按次数排在前面，没用过的内置命令接在后面；按名字或说明搜索 */
@@ -89,12 +118,15 @@ export function rankCommands(history: CommandCount[], query = '', agent: AgentKi
   const desc = new Map(builtin.map((c) => [c.name, c.desc]));
   const rows: CommandRow[] = [];
   const seen = new Set<string>();
+  const isInter = (name: string) => INTERACTIVE_SLASH_COMMANDS.has(name) || name === 'review';
   for (const h of [...history].sort((a, b) => b.count - a.count)) {
     if (ON_DOCK.has(h.name) || seen.has(h.name)) continue;
     seen.add(h.name);
-    rows.push({ name: h.name, count: h.count, desc: desc.get(h.name) ?? '' });
+    rows.push({ name: h.name, count: h.count, desc: desc.get(h.name) ?? '', ...(isInter(h.name) ? { interactive: true } : {}) });
   }
-  for (const c of builtin) if (!seen.has(c.name)) rows.push({ name: c.name, count: 0, desc: c.desc });
+  for (const c of builtin) {
+    if (!seen.has(c.name)) rows.push({ name: c.name, count: 0, desc: c.desc, ...(isInter(c.name) ? { interactive: true } : {}) });
+  }
   const q = query.trim().replace(/^\//, '').toLowerCase();
   return q ? rows.filter((r) => r.name.toLowerCase().includes(q) || r.desc.includes(q)) : rows;
 }

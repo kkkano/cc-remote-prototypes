@@ -166,11 +166,18 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
 
   /** 当前可见的一屏（不含滚动缓冲），按画面认状态用。 */
   async viewportText(): Promise<string> {
+    const s = await this.viewportState();
+    return s.lines.join('\n');
+  }
+
+  /** 当前可见屏行内容与硬件光标坐标（供分屏侧边窗格与焦点检测使用）。 */
+  async viewportState(): Promise<{ lines: string[]; cols: number; rows: number; cursorX: number; cursorY: number }> {
+    this.flush();
     await new Promise<void>((r) => this.term.write('', r));
     const b = this.term.buffer.active;
     const lines: string[] = [];
     for (let i = b.baseY; i < b.baseY + this.rows; i++) lines.push(b.getLine(i)?.translateToString(true) ?? '');
-    return lines.join('\n');
+    return { lines, cols: this.cols, rows: this.rows, cursorX: b.cursorX, cursorY: b.cursorY };
   }
 
   write(data: string): void {

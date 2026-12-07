@@ -1,5 +1,5 @@
-// 对标 Kettu ToolCallCard + RunGroup + ShellBlock + SubagentCard + PlanCard + WebSearch/Skill 专项卡片。
-// 支持左侧垂直轨道时间线 Rail、运行中扫光与活秒表、连续步骤堆叠图标折叠汇总、以及按工具语义的专属详情面板。
+// 极简黑白工作过程分组与步骤行（默认单行摘要展示，展开后通过淡灰极细左竖线连接步骤列表）：
+// 支持连续步骤自然中文汇总、展开淡灰细竖线列表、按工具语义展开 Shell / Diff / WebSearch / Skill / Plan / Subagent 详情。
 import { useState, type ReactNode } from 'react';
 import type { ThreadItem, TodoItem, ToolCategory } from '@ccremote/protocol';
 import {
@@ -16,9 +16,9 @@ import {
   IconGlobe,
   IconListCheck,
   IconPlug,
+  IconPrompt,
   IconSearch,
   IconSparkle,
-  IconTerminal,
   IconWrench,
   IconX,
 } from '../ui/Icons.tsx';
@@ -27,7 +27,6 @@ import { GlintText, TurnClock, TurnDots, formatElapsed, type RunningPhase } from
 
 export type StepItem = Extract<ThreadItem, { kind: 'tool' | 'thinking' }>;
 type ToolItem = Extract<ThreadItem, { kind: 'tool' }>;
-type ThinkingItem = Extract<ThreadItem, { kind: 'thinking' }>;
 
 /** 根据旧版或新版字段推导工具分类 */
 export function inferCategory(item: ToolItem): ToolCategory {
@@ -77,7 +76,7 @@ export function CategoryIcon({ category, size = 14 }: { category: ToolCategory; 
     case 'search':
       return <IconSearch size={size} />;
     case 'execute':
-      return <IconTerminal size={size} />;
+      return <IconPrompt size={size} />;
     case 'fetch':
       return <IconGlobe size={size} />;
     case 'skill':
@@ -114,7 +113,7 @@ function CopyMini({ text, label = '复制' }: { text: string; label?: string }) 
   );
 }
 
-/** 对标 Kettu ShellBlock：长命令展示完整命令行 + 默认展示末尾 12 行输出，支持展开更早输出与非零退出码标注 */
+/** 命令行展开区：完整命令 + 默认末尾 12 行输出 + 一键展开更早输出 */
 function ShellDetail({ command, output, exitCode, failed }: { command?: string; output?: string; exitCode?: number; failed: boolean }) {
   const [showAll, setShowAll] = useState(false);
   const lines = output ? output.replace(/\r\n/g, '\n').split('\n') : [];
@@ -161,7 +160,7 @@ function ShellDetail({ command, output, exitCode, failed }: { command?: string; 
   );
 }
 
-/** 网页搜索 / 网页抓取展开区：查询词/目标链接 + 可点击来源卡片列表 + 摘要输出 */
+/** 网页搜索 / 抓取展开区：查询词/目标链接 + 可点击来源卡片列表 + 摘要输出 */
 function WebDetail({ item }: { item: ToolItem }) {
   const sources = item.web?.sources ?? [];
   const url = item.web?.url;
@@ -227,7 +226,7 @@ function WebDetail({ item }: { item: ToolItem }) {
   );
 }
 
-/** Skill 加载展开区：技能名徽章 + 参数 + 说明输出 */
+/** Skill 加载展开区 */
 function SkillDetail({ item }: { item: ToolItem }) {
   const sk = item.skill;
   return (
@@ -257,7 +256,7 @@ function SkillDetail({ item }: { item: ToolItem }) {
   );
 }
 
-/** 独立内联待办计划卡片（对标 Kettu PlanCard）：直接可见全部任务进度与状态 */
+/** 独立内联待办计划卡片 */
 export function PlanCard({ item }: { item: ToolItem }) {
   const todos: TodoItem[] = item.todos ?? [];
   const [collapsed, setCollapsed] = useState(false);
@@ -302,7 +301,7 @@ export function PlanCard({ item }: { item: ToolItem }) {
   );
 }
 
-/** 独立子代理任务卡片（对标 Kettu SubagentCard） */
+/** 独立子代理任务卡片 */
 export function SubagentCard({ item }: { item: ToolItem }) {
   const [open, setOpen] = useState(false);
   const running = item.status === 'running';
@@ -373,10 +372,10 @@ export function SubagentCard({ item }: { item: ToolItem }) {
   );
 }
 
-/** 单个工具 / 思考步骤卡片（既可独立展示，也可挂在 RunGroup 时间线轨道 Rail 上） */
-export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: boolean }) {
+/** 单个工具 / 思考步骤行（极简黑白单行，点击按需原地展开详情卡片） */
+export function StepCard({ item, onRail = false, defaultOpen = false }: { item: StepItem; onRail?: boolean; defaultOpen?: boolean }) {
   const isErr = item.kind === 'tool' && item.status === 'error';
-  const [open, setOpen] = useState(isErr);
+  const [open, setOpen] = useState(defaultOpen || isErr);
 
   if (item.kind === 'thinking') {
     const running = !!item.streaming;
@@ -385,7 +384,6 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
     const long = item.text.length > 420;
     return (
       <div className={`ks-step ks-step-think${onRail ? ' on-rail' : ''}${running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
-        {onRail && <span className={`ks-rail-node${running ? ' running' : ''}`} aria-hidden="true" />}
         <div className="ks-step-card">
           <button
             type="button"
@@ -394,7 +392,7 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
             aria-expanded={expandable ? open : undefined}
             onClick={() => expandable && setOpen((v) => !v)}
           >
-            {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}</span>}
+            {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
             <span className="ks-step-ic">
               <IconBrain size={14} />
             </span>
@@ -404,7 +402,7 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
             </span>
             <span className="ks-step-meta">
               {item.durationMs != null && <span className="ks-dur">{formatElapsed(item.durationMs, true)}</span>}
-              {onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}</span>}
+              {onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
             </span>
           </button>
           {open && expandable && (
@@ -472,7 +470,6 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
       className={`ks-step th-tool st-${item.status} cat-${category}${onRail ? ' on-rail' : ''}${running ? ' is-running' : ''}`}
       data-open={open ? '' : undefined}
     >
-      {onRail && <span className={`ks-rail-node${running ? ' running' : failed ? ' error' : denied ? ' denied' : ''}`} aria-hidden="true" />}
       <div className="ks-step-card">
         <button
           type="button"
@@ -481,14 +478,12 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
           aria-expanded={expandable ? open : undefined}
           onClick={() => expandable && setOpen((v) => !v)}
         >
-          {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}</span>}
+          {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
           <span className={`ks-step-ic cat-${category}`}>
             {running ? <TurnDots phase={phaseFromCategory(category)} /> : <CategoryIcon category={category} size={14} />}
           </span>
           <span className="ks-step-main">
-            <span className="ks-step-verb">
-              {running ? <GlintText text={verb} /> : verb}
-            </span>
+            <span className="ks-step-verb">{running ? <GlintText text={verb} /> : verb}</span>
             {target && (
               <span className={`ks-step-target${category === 'execute' || category === 'read' || category === 'edit' || category === 'search' ? ' mono' : ''}`}>
                 {target}
@@ -500,7 +495,6 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
                 <span className="ks-del">−{diff.removed}</span>
               </span>
             )}
-            {/* 保留原始工具名语义（仅在 verb 与 name 不同时用 sr-only 保持可访问与测试断言） */}
             {verb !== item.name && <span className="sr-only">{item.name}</span>}
           </span>
           <span className="ks-step-meta">
@@ -513,7 +507,7 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
             ) : item.durationMs != null ? (
               <span className="ks-dur">{formatElapsed(item.durationMs, true)}</span>
             ) : null}
-            {onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}</span>}
+            {onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
           </span>
         </button>
         {detailBody && <div className="ks-step-body">{detailBody}</div>}
@@ -522,7 +516,16 @@ export function StepCard({ item, onRail = false }: { item: StepItem; onRail?: bo
   );
 }
 
-/** 汇总一段连续工作步骤的中文摘要（对标 Kettu runSummary） */
+/** 格式化累计耗时（如 4:08 或 12s） */
+function formatGroupDuration(ms: number): string {
+  const s = Math.floor(Math.max(0, ms) / 1000);
+  if (s < 60) return formatElapsed(ms, true);
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+/** 将一段连续工作步骤归并为自然中文摘要（如“读取 3 个文件，编辑 1 处”） */
 function summarizeRun(steps: StepItem[]): {
   label: string;
   added: number;
@@ -530,7 +533,7 @@ function summarizeRun(steps: StepItem[]): {
   failed: number;
   running: boolean;
   totalMs: number;
-  icons: { key: string; category: ToolCategory }[];
+  leadCategory: ToolCategory;
 } {
   let reads = 0;
   let searches = 0;
@@ -547,6 +550,7 @@ function summarizeRun(steps: StepItem[]): {
   let running = false;
   let totalMs = 0;
   const skillNames: string[] = [];
+  let leadCategory: ToolCategory = 'other';
 
   for (const s of steps) {
     if (s.kind === 'thinking') {
@@ -563,6 +567,7 @@ function summarizeRun(steps: StepItem[]): {
       removed += s.diff.removed;
     }
     const cat = inferCategory(s);
+    if (leadCategory === 'other') leadCategory = cat;
     if (cat === 'read') reads++;
     else if (cat === 'search') searches++;
     else if (cat === 'edit') edits++;
@@ -586,26 +591,18 @@ function summarizeRun(steps: StepItem[]): {
   if (thoughts && !parts.length) parts.push(`思考 ${thoughts} 段`);
   if (others) parts.push(`使用 ${others} 个工具`);
 
-  // 堆叠最多 3 个最新不同类型的微图标（对标 Kettu stackedGlyphs）
-  const icons: { key: string; category: ToolCategory }[] = [];
-  for (let i = steps.length - 1; i >= 0 && icons.length < 3; i--) {
-    const s = steps[i]!;
-    const cat: ToolCategory = s.kind === 'thinking' ? 'think' : inferCategory(s);
-    if (!icons.some((ic) => ic.category === cat)) icons.unshift({ key: s.id, category: cat });
-  }
-
   return {
-    label: parts.join(' · ') || `${steps.length} 个步骤`,
+    label: parts.join('，') || `${steps.length} 个步骤`,
     added,
     removed,
     failed,
     running,
     totalMs,
-    icons,
+    leadCategory,
   };
 }
 
-/** 连续工作步骤组（对标 Kettu RunGroup + TurnStepsGroup）：运行时展开轨道，完成后自动折叠成干净单行汇总 */
+/** 连续工作过程分组：单图标 + 中文摘要 + 折叠箭头 + 总耗时，展开后展示极细淡灰左竖线引导的步骤列表 */
 export function RunGroup({ steps, isLiveTail }: { steps: StepItem[]; isLiveTail: boolean }) {
   const info = summarizeRun(steps);
   const defaultExpanded = isLiveTail && info.running;
@@ -619,19 +616,10 @@ export function RunGroup({ steps, isLiveTail }: { steps: StepItem[]; isLiveTail:
   return (
     <div className={`ks-run-group${info.running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
       <button type="button" className="ks-run-head" aria-expanded={open} onClick={() => setUserOpen(!open)}>
-        <span className="ks-run-chev">
-          <IconChevronRight size={13} />
+        <span className="ks-run-lead-ic" aria-hidden="true">
+          {info.running ? <TurnDots phase={phaseFromCategory(info.leadCategory)} /> : <IconWrench size={13} />}
         </span>
-        <span className="ks-run-icons" aria-hidden="true">
-          {info.icons.map((ic) => (
-            <span key={ic.key} className={`ks-run-dot cat-${ic.category}`}>
-              <CategoryIcon category={ic.category} size={11} />
-            </span>
-          ))}
-        </span>
-        <span className="ks-run-label">
-          {info.running ? <GlintText text={info.label} /> : info.label}
-        </span>
+        <span className="ks-run-label">{info.running ? <GlintText text={info.label} /> : info.label}</span>
         {(info.added > 0 || info.removed > 0) && (
           <span className="ks-diff-counts">
             <span className="ks-add">+{info.added}</span>
@@ -639,7 +627,10 @@ export function RunGroup({ steps, isLiveTail }: { steps: StepItem[]; isLiveTail:
           </span>
         )}
         {info.failed > 0 && <span className="ks-run-failed">{info.failed} 项失败</span>}
-        {info.totalMs > 0 && <span className="ks-run-time">{formatElapsed(info.totalMs, true)}</span>}
+        <span className="ks-run-chev">
+          <IconChevronDown size={12} />
+        </span>
+        {info.totalMs > 0 && <span className="ks-run-time">{formatGroupDuration(info.totalMs)}</span>}
       </button>
 
       {open && (
