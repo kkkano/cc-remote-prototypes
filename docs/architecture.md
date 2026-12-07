@@ -32,7 +32,7 @@ flowchart TB
     PtyHost --> Ingest
   end
 
-  Conn <-->|WSS / REST| Server
+  Conn <-->|"WSS / REST"| Server
   Proto -.-> Conn
   Proto -.-> Server
 ```

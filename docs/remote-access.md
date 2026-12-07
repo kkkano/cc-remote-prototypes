@@ -6,7 +6,7 @@
 flowchart LR
   Phone["手机 PWA<br/>(HTTPS / WSS)"] --> Entry["HTTPS 入口<br/>Tailscale / frp+Caddy / CF Tunnel"]
   Entry --> Local["127.0.0.1:18765<br/>ccremote daemon"]
-  Local -->|Origin == public_origin| Auth["设备令牌 / 一次性配对码"]
+  Local -->|"Origin == public_origin"| Auth["设备令牌 / 一次性配对码"]
 ```
 
 > 远程访问公司设备前请先确认单位安全政策。设备令牌等价于电脑当前用户权限。
@@ -69,7 +69,7 @@ sequenceDiagram
   Daemon-->>PC: 返回 8 位配对码 & 二维码（5 分钟有效）
   Phone->>Daemon: 提交配对码
   Daemon-->>Phone: 签发独立设备令牌（服务端仅存哈希）
-  Phone<-->Daemon: 携带设备令牌建立 WSS 长连接
+  Phone<<->>Daemon: 携带设备令牌建立 WSS 长连接
 ```
 
 - **iPhone**：Safari 与主屏幕 PWA 存储隔离。先用 Safari 打开 `public_origin` →「分享 → 添加到主屏幕」→ 从主屏幕打开再输入配对码 → 在「设置」开启通知（需 iOS 16.4+）。

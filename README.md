@@ -49,10 +49,10 @@
 
 ```mermaid
 flowchart LR
-  Phone["手机 PWA<br/>对话流 / 侧边对话 / xterm"] <-->|HTTPS + WSS| Tunnel["HTTPS 入口<br/>Tailscale / frp+Caddy / CF"]
-  Tunnel <-->|127.0.0.1:18765| Daemon["ccremote Daemon<br/>认证 · 会话管理 · 额度 · 推送"]
-  Daemon <-->|ConPTY + 按键/焦点| PTY["本地 CLI 进程<br/>claude / codex"]
-  PTY -->|JSONL + HTTP Hooks| Daemon
+  Phone["手机 PWA<br/>对话流 / 侧边对话 / xterm"] <-->|"HTTPS + WSS"| Tunnel["HTTPS 入口<br/>Tailscale / frp+Caddy / CF"]
+  Tunnel <-->|"127.0.0.1:18765"| Daemon["ccremote Daemon<br/>认证 · 会话管理 · 额度 · 推送"]
+  Daemon <-->|"ConPTY + 按键/焦点"| PTY["本地 CLI 进程<br/>claude / codex"]
+  PTY -->|"JSONL + HTTP Hooks"| Daemon
 ```
 
 详细状态机与双引擎设计见 [架构说明](docs/architecture.md)。
