@@ -143,10 +143,12 @@ export function TurnDots({
   phase,
   className = '',
   slower = 1,
+  paused = false,
 }: {
   phase: RunningPhase;
   className?: string;
   slower?: number;
+  paused?: boolean;
 }) {
   const cells = useRef<(HTMLSpanElement | null)[]>([]);
   const spec = useMemo(() => {
@@ -172,8 +174,8 @@ export function TurnDots({
         el.style.opacity = '0.22';
         return;
       }
-      if (reduced || typeof el.animate !== 'function') {
-        el.style.opacity = '0.72';
+      if (paused || reduced || typeof el.animate !== 'function') {
+        el.style.opacity = paused ? '0.42' : '0.72';
         return;
       }
       const a = el.animate(anim.keyframes, anim.timing);
@@ -182,7 +184,7 @@ export function TurnDots({
     return () => {
       for (const a of anims) a.cancel();
     };
-  }, [spec]);
+  }, [spec, paused]);
 
   return (
     <span className={`ks-turn-dots ${className}`.trim()} aria-hidden="true">
@@ -209,14 +211,16 @@ export function formatElapsed(ms: number, subSecond = false): string {
   return rem ? `${m}m ${rem}s` : `${m}m`;
 }
 
-/** 独立秒表组件：仅自身每秒 tick，不触发外层对话流重渲染 */
-export function TurnClock({ since, subSecond = false }: { since: number; subSecond?: boolean }) {
+/** 独立秒表组件：仅自身每秒 tick，不触发外层对话流重渲染；断网或等待用户确认时可暂停 */
+export function TurnClock({ since, subSecond = false, paused = false }: { since: number; subSecond?: boolean; paused?: boolean }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
+    if (paused) return;
+    setNow(Date.now());
     const interval = subSecond ? 250 : 1000;
     const t = window.setInterval(() => setNow(Date.now()), interval);
     return () => clearInterval(t);
-  }, [since, subSecond]);
+  }, [since, subSecond, paused]);
   return <span className="ks-clock">{formatElapsed(now - since, subSecond)}</span>;
 }
 

@@ -13,6 +13,7 @@ import {
   IconWrap,
 } from '../ui/Icons.tsx';
 import { highlightCode } from './codeHighlight.ts';
+import { InlinePreview, type PreviewKind } from './InlinePreview.tsx';
 
 type AlertKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
 
@@ -85,12 +86,46 @@ function tableToMarkdown(token: Tokens.Table): string {
   return [header, sep, ...rows].join('\n');
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+/** 判断流式文本尾部是否停留在未闭合围栏代码块内 */
+export function hasUnclosedFence(raw: string): boolean {
+  let openFence: string | null = null;
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const trimmed = line.trim();
+    if (!openFence) {
+      const m = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (m) openFence = m[1]!;
+    } else if (trimmed.startsWith(openFence[0]!.repeat(openFence.length)) && /^[`~]+\s*$/.test(trimmed)) {
+      openFence = null;
+    }
+  }
+  return openFence !== null;
+}
+
+function previewKindOf(lang: string, code: string): PreviewKind | null {
+  const norm = lang.trim().toLowerCase();
+  if (norm === 'svg') return 'svg';
+  if (norm === 'html' || norm === 'htm') return 'html';
+  if (norm === 'xml' && /^\s*<svg[\s>]/i.test(code)) return 'svg';
+  return null;
+}
+
+function CodeBlock({
+  lang,
+  code,
+  incomplete = false,
+  onNotify,
+}: {
+  lang: string;
+  code: string;
+  incomplete?: boolean;
+  onNotify?: (level: 'info' | 'warn' | 'error', text: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
   const [wrap, setWrap] = useState(false);
   const normLang = lang.trim().toLowerCase();
   const isSingleLineShell = SHELL_LANGS.has(normLang) && !code.includes('\n') && code.length <= 120;
   const tokens = useMemo(() => highlightCode(code, lang), [code, lang]);
+  const previewKind = !incomplete ? previewKindOf(normLang, code) : null;
 
   const copy = async () => {
     try {
@@ -120,7 +155,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     );
   }
 
-  return (
+  const renderSourceBlock = (errorLine?: number) => (
     <div className={`md-code-block${wrap ? ' is-wrap' : ''}`}>
       <div className="md-code-head">
         <span className="md-code-lang">{lang || 'text'}</span>
@@ -143,15 +178,28 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       </div>
       <pre>
         <code className="mono">
-          {tokens.map((t, i) => (
-            <span key={i} className={t.kind === 'plain' ? undefined : `tok-${t.kind}`}>
-              {t.text}
-            </span>
-          ))}
+          {errorLine !== undefined
+            ? code.split('\n').map((ln, idx) => (
+                <span key={idx} className={idx === errorLine - 1 ? 'pv-err-line' : undefined}>
+                  {ln}
+                  {idx < code.split('\n').length - 1 ? '\n' : ''}
+                </span>
+              ))
+            : tokens.map((t, i) => (
+                <span key={i} className={t.kind === 'plain' ? undefined : `tok-${t.kind}`}>
+                  {t.text}
+                </span>
+              ))}
         </code>
       </pre>
     </div>
   );
+
+  if (previewKind) {
+    return <InlinePreview kind={previewKind} code={code} lang={lang} renderSource={renderSourceBlock} onNotify={onNotify} />;
+  }
+
+  return renderSourceBlock();
 }
 
 function TableBlock({ token }: { token: Tokens.Table }) {
@@ -314,8 +362,21 @@ function extractAlert(bq: Tokens.Blockquote): { kind: AlertKind; bodyTokens: Tok
   return { kind, bodyTokens: [...reparsed, ...restBlocks] };
 }
 
-function renderBlockTokens(tokens: Token[]): ReactNode[] {
+function renderBlockTokens(
+  tokens: Token[],
+  trailingUnclosed = false,
+  onNotify?: (level: 'info' | 'warn' | 'error', text: string) => void,
+): ReactNode[] {
   const out: ReactNode[] = [];
+  let lastCodeIdx = -1;
+  if (trailingUnclosed) {
+    for (let k = tokens.length - 1; k >= 0; k--) {
+      if (tokens[k]!.type === 'code') {
+        lastCodeIdx = k;
+        break;
+      }
+    }
+  }
 
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
@@ -348,7 +409,7 @@ function renderBlockTokens(tokens: Token[]): ReactNode[] {
       case 'code': {
         const ct = t as Tokens.Code;
         const lang = (ct.lang ?? '').trim().split(/\s+/)[0] ?? '';
-        out.push(<CodeBlock key={i} lang={lang} code={ct.text} />);
+        out.push(<CodeBlock key={i} lang={lang} code={ct.text} incomplete={i === lastCodeIdx} onNotify={onNotify} />);
         break;
       }
       case 'blockquote': {
@@ -362,11 +423,11 @@ function renderBlockTokens(tokens: Token[]): ReactNode[] {
                 {meta.icon()}
                 <span>{meta.label}</span>
               </div>
-              <div className="md-alert-body">{renderBlockTokens(alert.bodyTokens)}</div>
+              <div className="md-alert-body">{renderBlockTokens(alert.bodyTokens, false, onNotify)}</div>
             </div>,
           );
         } else {
-          out.push(<blockquote key={i}>{renderBlockTokens(bq.tokens)}</blockquote>);
+          out.push(<blockquote key={i}>{renderBlockTokens(bq.tokens, false, onNotify)}</blockquote>);
         }
         break;
       }
@@ -386,7 +447,7 @@ function renderBlockTokens(tokens: Token[]): ReactNode[] {
                 {item.checked && <IconCheck size={10} />}
               </span>
             )}
-            <div className="md-li-body">{renderBlockTokens(item.tokens)}</div>
+            <div className="md-li-body">{renderBlockTokens(item.tokens, false, onNotify)}</div>
           </li>
         ));
         if (lt.ordered) {
@@ -419,15 +480,26 @@ function renderBlockTokens(tokens: Token[]): ReactNode[] {
   return out;
 }
 
-export function MarkdownView({ text, streaming = false, className }: { text: string; streaming?: boolean; className?: string }) {
-  const tokens = useMemo(() => {
+export function MarkdownView({
+  text,
+  streaming = false,
+  className,
+  onNotify,
+}: {
+  text: string;
+  streaming?: boolean;
+  className?: string;
+  onNotify?: (level: 'info' | 'warn' | 'error', text: string) => void;
+}) {
+  const { tokens, trailingUnclosed } = useMemo(() => {
+    const unclosed = streaming && hasUnclosedFence(text);
     const prepared = streaming ? stabilizeStreamingMarkdown(text) : text.replace(/\r\n/g, '\n');
-    return Lexer.lex(prepared, { gfm: true, breaks: true });
+    return { tokens: Lexer.lex(prepared, { gfm: true, breaks: true }), trailingUnclosed: unclosed };
   }, [text, streaming]);
 
   return (
     <div className={className ? `md ${className}` : 'md'} data-streaming={streaming ? '' : undefined}>
-      {renderBlockTokens(tokens)}
+      {renderBlockTokens(tokens, trailingUnclosed, onNotify)}
     </div>
   );
 }

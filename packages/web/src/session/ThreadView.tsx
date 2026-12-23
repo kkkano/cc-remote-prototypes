@@ -2,7 +2,7 @@
 // 极简工具行与步骤时间线、内联一体化审批白卡（Deny / Always allow / 黑底 Allow once）+ 底部计时状态行。
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PendingPrompt, SessionInfo, ThreadItem, TodoItem } from '@ccremote/protocol';
-import { conn } from '../lib/conn.ts';
+import { conn, type ConnStatus } from '../lib/conn.ts';
 import {
   AgentMark,
   IconArrowDown,
@@ -20,8 +20,32 @@ import {
 import { DiffView } from './DiffView.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 import { QuestionCard } from './QuestionCard.tsx';
-import { PlanCard, RunGroup, StepCard, SubagentCard, inferCategory, phaseFromCategory, type StepItem } from './ToolStepCard.tsx';
+import {
+  PlanCard,
+  RunGroup,
+  StepCard,
+  SubagentCard,
+  ToolBrandIcon,
+  inferCategory,
+  inferToolBrand,
+  phaseFromCategory,
+  type StepItem,
+  type ToolBrand,
+} from './ToolStepCard.tsx';
 import { GlintText, TurnClock, TurnDots, formatElapsed, type RunningPhase } from './TurnDots.tsx';
+
+export function fallbackApprovalPrompt(session: SessionInfo): Extract<PendingPrompt, { kind: 'approval' }> | null {
+  if (session.pending || session.state !== 'needs_confirm') return null;
+  return {
+    kind: 'approval',
+    id: 'fallback-apr',
+    tool: 'Permission',
+    title: `${session.agent === 'codex' ? 'Codex' : 'Claude Code'} 等待确认`,
+    detail: session.activity ?? '请点击下方按钮确认，或直接回复补充说明。',
+    allowAlways: session.agent === 'claude',
+    createdAt: session.lastEventAt,
+  };
+}
 
 const TRUST_HINT_MS = 5000;
 
@@ -36,6 +60,15 @@ function folderName(cwd: string): string {
   return parts[parts.length - 1] || cwd;
 }
 
+function latestThinkingLine(text: string): string {
+  const lines = text.trimEnd().split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const clean = lines[i]!.replaceAll('**', '').trim();
+    if (clean) return clean;
+  }
+  return '';
+}
+
 type RenderBlock =
   | { kind: 'item'; item: Extract<ThreadItem, { kind: 'user' | 'assistant' | 'notice' }> }
   | { kind: 'plan'; item: Extract<ThreadItem, { kind: 'tool' }> }
@@ -43,7 +76,7 @@ type RenderBlock =
   | { kind: 'slash'; item: Extract<ThreadItem, { kind: 'tool' }> }
   | { kind: 'run'; key: string; steps: StepItem[] };
 
-/** 将连续的 thinking + 常规工具调用归并成 RunGroup，Plan / Subagent / SlashCommand 保留为独立卡片 */
+/** 将连续的 thinking + 过程说明（commentary）+ 常规工具调用归并成 RunGroup，Plan / Subagent / SlashCommand 保留为独立卡片 */
 function groupThread(items: ThreadItem[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
   let run: StepItem[] = [];
@@ -56,6 +89,10 @@ function groupThread(items: ThreadItem[]): RenderBlock[] {
 
   for (const item of items) {
     if (item.kind === 'thinking') {
+      run.push(item);
+      continue;
+    }
+    if (item.kind === 'assistant' && item.phase === 'commentary') {
       run.push(item);
       continue;
     }
@@ -86,43 +123,94 @@ function groupThread(items: ThreadItem[]): RenderBlock[] {
   return blocks;
 }
 
-/** 推导当前轮次的 9 点阵相态与状态文案 */
-function deriveTurnPhase(session: SessionInfo, items: ThreadItem[]): { phase: RunningPhase; label: string; writing: boolean } {
+type LiveStatus =
+  | { kind: 'writing' }
+  | { kind: 'tool'; phase: RunningPhase; brand: ToolBrand; label: string }
+  | { kind: 'reasoning'; text: string }
+  | { kind: 'waiting' };
+
+/** 推导单行互斥实时状态：tool / reasoning / waiting_model（Thinking），开始吐正文后隐退 */
+function deriveTurnStatus(session: SessionInfo, items: ThreadItem[]): LiveStatus {
   const last = items[items.length - 1];
-  if (last?.kind === 'assistant' && last.streaming) {
-    return { phase: 'writing', label: '正在回复…', writing: true };
+  if (last?.kind === 'assistant' && last.streaming && last.phase !== 'commentary' && last.text.trim()) {
+    return { kind: 'writing' };
   }
+
+  // 收集本轮仍在运行的工具（并行时展示最新主操作与数量）
+  const runningTools: Extract<ThreadItem, { kind: 'tool' }>[] = [];
+  let streamingThinking: Extract<ThreadItem, { kind: 'thinking' }> | null = null;
+  let lastTurnItem: ThreadItem | null = null;
+
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i]!;
     if (it.kind === 'user') break;
-    if (it.kind === 'tool' && it.status === 'running') {
-      const cat = inferCategory(it);
-      const phase = phaseFromCategory(cat);
-      if (cat === 'fetch') return { phase, label: it.web?.query ? `正在搜索「${it.web.query.slice(0, 26)}」…` : '正在抓取网页…', writing: false };
-      if (cat === 'skill') return { phase, label: it.skill?.name ? `正在加载技能 ${it.skill.name}…` : '正在加载技能…', writing: false };
-      if (cat === 'agent') return { phase, label: '子任务执行中…', writing: false };
-      if (cat === 'read') return { phase, label: '正在读取文件…', writing: false };
-      if (cat === 'search') return { phase, label: '正在搜索代码…', writing: false };
-      if (cat === 'edit') return { phase, label: '正在编辑代码…', writing: false };
-      if (cat === 'execute') return { phase, label: '正在运行命令…', writing: false };
-      if (cat === 'mcp') return { phase: 'working', label: `正在调用 ${it.mcp?.server || it.name}…`, writing: false };
-      return { phase, label: `正在运行 ${it.verb || it.name}…`, writing: false };
-    }
-    if (it.kind === 'thinking' && it.streaming) {
-      return { phase: 'thinking', label: '正在思考…', writing: false };
-    }
+    if (!lastTurnItem) lastTurnItem = it;
+    if (it.kind === 'tool' && it.status === 'running') runningTools.push(it);
+    if (!streamingThinking && it.kind === 'thinking' && it.streaming && it.text.trim()) streamingThinking = it;
   }
-  if (session.activity) {
+
+  if (runningTools.length > 0) {
+    const it = runningTools[0]!;
+    const cat = inferCategory(it);
+    const brand = inferToolBrand(it);
+    const phase = phaseFromCategory(cat);
+    const action = it.target || it.summary || it.verb || it.name;
+    const prefix =
+      cat === 'fetch'
+        ? it.web?.query
+          ? `正在搜索「${it.web.query.slice(0, 26)}」`
+          : '正在抓取网页'
+        : cat === 'skill'
+          ? `正在加载技能 ${it.skill?.name || ''}`.trim()
+          : cat === 'agent'
+            ? `正在执行子任务 ${it.subagent?.description?.slice(0, 24) || ''}`.trim()
+            : cat === 'read'
+              ? `正在读取 ${it.target || '文件'}`
+              : cat === 'search'
+                ? `正在搜索 ${it.target || '代码'}`
+                : cat === 'edit'
+                  ? `正在编辑 ${it.target || '文件'}`
+                  : cat === 'execute'
+                    ? `正在运行 ${action}`
+                    : cat === 'mcp'
+                      ? `正在调用 ${it.mcp?.server || it.name}`
+                      : `正在运行 ${it.verb || it.name}`;
+    const suffix = runningTools.length > 1 ? ` 等 ${runningTools.length} 项` : '';
+    return { kind: 'tool', phase, brand, label: `${prefix}${suffix}` };
+  }
+
+  if (streamingThinking) {
+    const line = latestThinkingLine(streamingThinking.text);
+    if (line) return { kind: 'reasoning', text: line };
+  }
+
+  if (lastTurnItem?.kind === 'thinking' && lastTurnItem.text.trim()) {
+    const line = latestThinkingLine(lastTurnItem.text);
+    if (line) return { kind: 'reasoning', text: line };
+  }
+
+  // 若本轮已有工具记录且全部结束，说明正在等下一轮模型响应，不再回退到陈旧的 session.activity
+  const hasAnyTurnTool = (() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i]!;
+      if (it.kind === 'user') break;
+      if (it.kind === 'tool') return true;
+    }
+    return false;
+  })();
+
+  if (!hasAnyTurnTool && session.activity) {
     const act = session.activity;
-    if (/WebSearch|WebFetch|tavily/i.test(act)) return { phase: 'fetch', label: `正在联网检索（${act}）…`, writing: false };
-    if (/Skill/i.test(act)) return { phase: 'skill', label: '正在加载技能…', writing: false };
-    if (/Read/i.test(act)) return { phase: 'read', label: '正在读取文件…', writing: false };
-    if (/Grep|Glob/i.test(act)) return { phase: 'search', label: '正在搜索代码…', writing: false };
-    if (/Edit|Write|apply_patch/i.test(act)) return { phase: 'edit', label: '正在编辑文件…', writing: false };
-    if (/Bash|PowerShell|exec|shell/i.test(act)) return { phase: 'execute', label: '正在运行命令…', writing: false };
-    return { phase: 'working', label: `正在运行 ${act}…`, writing: false };
+    if (/WebSearch|WebFetch|tavily/i.test(act)) return { kind: 'tool', phase: 'fetch', brand: 'fetch', label: `正在联网检索（${act}）` };
+    if (/Skill/i.test(act)) return { kind: 'tool', phase: 'skill', brand: 'skill', label: '正在加载技能' };
+    if (/Read|view_image/i.test(act)) return { kind: 'tool', phase: 'read', brand: 'read', label: `正在读取 ${act}` };
+    if (/Grep|Glob/i.test(act)) return { kind: 'tool', phase: 'search', brand: 'search', label: `正在搜索 ${act}` };
+    if (/Edit|Write|apply_patch/i.test(act)) return { kind: 'tool', phase: 'edit', brand: 'edit', label: `正在编辑 ${act}` };
+    if (/Bash|PowerShell|exec|shell/i.test(act)) return { kind: 'tool', phase: 'execute', brand: 'execute', label: `正在运行 ${act}` };
+    return { kind: 'tool', phase: 'working', brand: 'other', label: `正在运行 ${act}` };
   }
-  return { phase: 'thinking', label: '正在思考…', writing: false };
+
+  return { kind: 'waiting' };
 }
 
 /** 从对话流中提取最新的未全部完成 Todo 列表，用于顶部浮动进度胶囊（对齐 Kettu 顶部胶囊） */
@@ -208,13 +296,7 @@ function AssistantBlock({ item }: { item: Extract<ThreadItem, { kind: 'assistant
   };
   return (
     <article className={`th-assistant${item.streaming ? ' is-streaming' : ''}`}>
-      {item.streaming && (
-        <div className="ks-writing-tag" aria-live="polite">
-          <TurnDots phase="writing" />
-          <GlintText text="正在回复…" />
-        </div>
-      )}
-      <MarkdownView text={item.text} streaming={!!item.streaming} />
+      <MarkdownView text={item.text} streaming={!!item.streaming} onNotify={(level, text) => conn.notify(level, text)} />
       {!item.streaming && (
         <footer className="th-msg-foot">
           <span>
@@ -318,19 +400,22 @@ export function ThreadView({
   session,
   items,
   now,
+  connStatus = 'open',
   onOpenTerminal,
 }: {
   session: SessionInfo;
   items: ThreadItem[];
   now: number;
+  connStatus?: ConnStatus;
   onOpenTerminal: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
+  const [hasUnread, setHasUnread] = useState(false);
 
   const blocks = useMemo(() => groupThread(items), [items]);
-  const turn = useMemo(() => deriveTurnPhase(session, items), [session, items]);
+  const turn = useMemo(() => deriveTurnStatus(session, items), [session, items]);
   const activeTodos = useMemo(() => latestActiveTodos(items), [items]);
 
   const scrollToBottom = (smooth = false) => {
@@ -339,14 +424,27 @@ export function ThreadView({
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
     stickRef.current = true;
     setAtBottom(true);
+    setHasUnread(false);
   };
 
-  const lastItem = items[items.length - 1];
-  const lastContentLen = lastItem && 'text' in lastItem ? lastItem.text.length : 0;
+  const streamSig = useMemo(() => {
+    const last = items[items.length - 1];
+    const lastLen = last && 'text' in last ? last.text.length : last && 'output' in last ? (last.output?.length ?? 0) : 0;
+    const lastStatus = last && 'status' in last ? last.status : '';
+    const runningCount = items.reduce((n, it) => n + (it.kind === 'tool' && it.status === 'running' ? 1 : 0), 0);
+    return `${items.length}:${last?.id ?? ''}:${lastLen}:${lastStatus}:${runningCount}`;
+  }, [items]);
 
+  const prevSig = useRef(streamSig);
   useEffect(() => {
-    if (stickRef.current) scrollToBottom(false);
-  }, [items.length, lastContentLen, session.pending?.id, session.state, session.activity]);
+    const changed = prevSig.current !== streamSig;
+    prevSig.current = streamSig;
+    if (stickRef.current) {
+      scrollToBottom(false);
+    } else if (changed) {
+      setHasUnread(true);
+    }
+  }, [streamSig, session.pending?.id, session.state, session.activity]);
 
   const onScroll = () => {
     const el = scroller.current;
@@ -354,27 +452,19 @@ export function ThreadView({
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
     stickRef.current = near;
     setAtBottom(near);
+    if (near) setHasUnread(false);
   };
 
   const maybeTrust = session.state === 'starting' && now - session.startedAt > TRUST_HINT_MS;
-  const fallbackApproval: Extract<PendingPrompt, { kind: 'approval' }> | null =
-    !session.pending && session.state === 'needs_confirm'
-      ? {
-          kind: 'approval',
-          id: 'fallback-apr',
-          tool: 'Permission',
-          title: `${session.agent === 'codex' ? 'Codex' : 'Claude Code'} 等待你的确认`,
-          detail: session.activity ?? '请点击下方按钮确认，或直接回复补充说明。',
-          allowAlways: session.agent === 'claude',
-          createdAt: session.lastEventAt,
-        }
-      : null;
+  const fallbackApproval = fallbackApprovalPrompt(session);
 
   const activeApproval = session.pending?.kind === 'approval' ? session.pending : fallbackApproval;
   const activeQuestion = session.pending?.kind === 'question' ? session.pending : null;
-  const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion && !turn.writing;
+  const disconnected = connStatus === 'closed' || connStatus === 'connecting';
+  const pauseMotion = disconnected || session.state !== 'running' || !!activeApproval || !!activeQuestion;
+  const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion && (disconnected || turn.kind !== 'writing');
   const turnSince = session.turnStartedAt ?? session.lastEventAt;
-  const afterSent = lastItem?.kind === 'user';
+  const afterSent = items[items.length - 1]?.kind === 'user';
 
   return (
     <div className="thread-shell">
@@ -415,13 +505,12 @@ export function ThreadView({
             </div>
           )}
 
-          {blocks.map((block, idx) => {
+          {blocks.map((block) => {
             if (block.kind === 'plan') return <PlanCard key={block.item.id} item={block.item} />;
-            if (block.kind === 'subagent') return <SubagentCard key={block.item.id} item={block.item} />;
-            if (block.kind === 'slash') return <StepCard key={block.item.id} item={block.item} defaultOpen />;
+            if (block.kind === 'subagent') return <SubagentCard key={block.item.id} item={block.item} paused={pauseMotion} />;
+            if (block.kind === 'slash') return <StepCard key={block.item.id} item={block.item} defaultOpen paused={pauseMotion} />;
             if (block.kind === 'run') {
-              const isLiveTail = idx === blocks.length - 1 && session.state === 'running';
-              return <RunGroup key={block.key} steps={block.steps} isLiveTail={isLiveTail} />;
+              return <RunGroup key={block.key} steps={block.steps} paused={pauseMotion} />;
             }
             const item = block.item;
             if (item.kind === 'user') {
@@ -457,11 +546,36 @@ export function ThreadView({
           {activeQuestion && <QuestionCard sid={session.sid} agent={session.agent} model={session.model} questions={activeQuestion.questions} />}
 
           {showTurnStatus && (
-            <div className="ks-status th-working" role="status" aria-live="polite" data-after-sent={afterSent ? '' : undefined}>
-              <TurnDots phase={turn.phase} />
-              <TurnClock since={turnSince} />
-              <i aria-hidden="true">·</i>
-              <GlintText text={turn.label} className="ks-status-text" />
+            <div className={`ks-status th-working${disconnected ? ' is-paused' : ''}`} role="status" aria-live="polite" data-after-sent={afterSent ? '' : undefined}>
+              {disconnected ? (
+                <>
+                  <TurnDots phase="thinking" paused />
+                  <span className="ks-status-text truncate">连接已断开，正在重连 · 保留已有进度</span>
+                </>
+              ) : turn.kind === 'tool' ? (
+                <>
+                  <span className="ks-status-ic" aria-hidden="true">
+                    <ToolBrandIcon brand={turn.brand} size={13} />
+                  </span>
+                  <TurnClock since={turnSince} paused={pauseMotion} />
+                  <i aria-hidden="true">·</i>
+                  <GlintText text={turn.label} className="ks-status-text" />
+                </>
+              ) : turn.kind === 'reasoning' ? (
+                <>
+                  <TurnDots phase="thinking" paused={pauseMotion} />
+                  <span className="ks-status-tail" data-follow-end="">
+                    <span className="ks-status-tail-text">{turn.text}</span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <TurnDots phase="thinking" paused={pauseMotion} />
+                  <TurnClock since={turnSince} paused={pauseMotion} />
+                  <i aria-hidden="true">·</i>
+                  <GlintText text="Thinking" className="ks-status-text" />
+                </>
+              )}
             </div>
           )}
 
@@ -474,8 +588,14 @@ export function ThreadView({
       </div>
 
       {!atBottom && (
-        <button type="button" className="scroll-bottom-btn" aria-label="回到底部" onClick={() => scrollToBottom(true)}>
+        <button
+          type="button"
+          className={`scroll-bottom-btn${hasUnread ? ' has-unread' : ''}`}
+          aria-label="回到底部"
+          onClick={() => scrollToBottom(true)}
+        >
           <IconArrowDown size={17} />
+          {hasUnread && <span className="scroll-unread-dot" aria-hidden="true" />}
         </button>
       )}
     </div>

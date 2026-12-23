@@ -9,11 +9,17 @@ import {
   IconCheckCircle,
   IconChevronDown,
   IconChevronRight,
+  IconContext7,
   IconCopy,
+  IconDatabase,
   IconExternalLink,
+  IconFeishu,
   IconFile,
   IconFileEdit,
+  IconGit,
+  IconGitHub,
   IconGlobe,
+  IconImage,
   IconListCheck,
   IconPlug,
   IconPrompt,
@@ -25,22 +31,93 @@ import {
 import { DiffView } from './DiffView.tsx';
 import { GlintText, TurnClock, TurnDots, formatElapsed, type RunningPhase } from './TurnDots.tsx';
 
-export type StepItem = Extract<ThreadItem, { kind: 'tool' | 'thinking' }>;
+export type StepItem = Extract<ThreadItem, { kind: 'tool' | 'thinking' | 'assistant' }>;
 type ToolItem = Extract<ThreadItem, { kind: 'tool' }>;
+export type ToolBrand =
+  | 'feishu'
+  | 'context7'
+  | 'github'
+  | 'database'
+  | 'git'
+  | 'image'
+  | 'read'
+  | 'edit'
+  | 'search'
+  | 'execute'
+  | 'fetch'
+  | 'skill'
+  | 'agent'
+  | 'todo'
+  | 'mcp'
+  | 'think'
+  | 'other';
+
+const TOOL_BRAND_MAP: Readonly<Record<string, ToolBrand>> = {
+  lark_cli: 'feishu',
+  feishu_chat: 'feishu',
+  feishu_app_send: 'feishu',
+  resolve_library_id: 'context7',
+  query_docs: 'context7',
+  context7: 'context7',
+  company_kb: 'database',
+  view_image: 'image',
+  read_image: 'image',
+  image_generate: 'image',
+  enterprise_git_workspace: 'git',
+  tavily_search: 'fetch',
+  tavily_extract: 'fetch',
+  tavily_crawl: 'fetch',
+  tavily_map: 'fetch',
+  tavily_research: 'fetch',
+  ToolSearch: 'search',
+  tool_search_call: 'search',
+};
+
+const MCP_BRAND_MAP: Readonly<Record<string, ToolBrand>> = {
+  feishu: 'feishu',
+  lark: 'feishu',
+  context7: 'context7',
+  github: 'github',
+  supabase: 'database',
+  postgres: 'database',
+  sqlite: 'database',
+  tavily: 'fetch',
+  playwright: 'fetch',
+  browser: 'fetch',
+  git: 'git',
+};
+
+/** 安全解析工具身份图标（使用 Object.hasOwn 防止原型链键冲突） */
+export function inferToolBrand(item: ToolItem): ToolBrand {
+  const n = item.name;
+  if (item.mcp?.server) {
+    const server = item.mcp.server.toLowerCase().trim().split(/\s+/)[0] ?? '';
+    if (Object.hasOwn(MCP_BRAND_MAP, server)) return MCP_BRAND_MAP[server]!;
+  }
+  if (n.startsWith('mcp__')) {
+    const seg = n.slice(5).split('__')[0]?.replace(/^plugin_/, '').toLowerCase() ?? '';
+    if (Object.hasOwn(MCP_BRAND_MAP, seg)) return MCP_BRAND_MAP[seg]!;
+  } else if (n.startsWith('mcp.')) {
+    const seg = n.slice(4).split('.')[0]?.toLowerCase() ?? '';
+    if (Object.hasOwn(MCP_BRAND_MAP, seg)) return MCP_BRAND_MAP[seg]!;
+  }
+  if (Object.hasOwn(TOOL_BRAND_MAP, n)) return TOOL_BRAND_MAP[n]!;
+  return inferCategory(item);
+}
 
 /** 根据旧版或新版字段推导工具分类 */
 export function inferCategory(item: ToolItem): ToolCategory {
   if (item.category) return item.category;
   const n = item.name;
-  if (n === 'Read') return 'read';
+  if (n === 'Read' || n === 'view_image' || n === 'read_image') return 'read';
   if (n === 'Edit' || n === 'MultiEdit' || n === 'Write' || n === 'apply_patch') return 'edit';
-  if (n === 'Grep' || n === 'Glob' || n === 'ToolSearch') return 'search';
-  if (n === 'Bash' || n === 'PowerShell' || n === 'exec_command' || n === 'exec' || n === 'shell' || n === 'local_shell_call') return 'execute';
+  if (n === 'Grep' || n === 'Glob' || n === 'ToolSearch' || n === 'tool_search_call') return 'search';
+  if (n === 'Bash' || n === 'PowerShell' || n === 'exec_command' || n === 'exec' || n === 'shell' || n === 'local_shell_call' || n === 'write_stdin') return 'execute';
   if (n === 'WebSearch' || n === 'WebFetch' || n === 'web_search' || n === 'web_fetch') return 'fetch';
   if (n === 'Skill') return 'skill';
   if (n === 'Agent' || n === 'Task') return 'agent';
   if (n === 'TodoWrite' || n === 'update_plan') return 'todo';
-  if (n.startsWith('mcp__')) return 'mcp';
+  if (n.startsWith('mcp__') || n.startsWith('mcp.')) return 'mcp';
   return 'other';
 }
 
@@ -64,6 +141,25 @@ export function phaseFromCategory(cat: ToolCategory): RunningPhase {
       return 'thinking';
     default:
       return 'working';
+  }
+}
+
+export function ToolBrandIcon({ brand, size = 14 }: { brand: ToolBrand; size?: number }) {
+  switch (brand) {
+    case 'feishu':
+      return <IconFeishu size={size} />;
+    case 'context7':
+      return <IconContext7 size={size} />;
+    case 'github':
+      return <IconGitHub size={size} />;
+    case 'database':
+      return <IconDatabase size={size} />;
+    case 'git':
+      return <IconGit size={size} />;
+    case 'image':
+      return <IconImage size={size} />;
+    default:
+      return <CategoryIcon category={brand} size={size} />;
   }
 }
 
@@ -206,6 +302,9 @@ function WebDetail({ item }: { item: ToolItem }) {
           </div>
         </div>
       )}
+      {sources.length === 0 && (item.status === 'empty' || (!item.output && item.status === 'done')) && (
+        <p className="ks-shell-none">暂无搜索结果</p>
+      )}
       {item.output && (
         <div className="ks-sec">
           <div className="ks-sec-head">
@@ -302,10 +401,12 @@ export function PlanCard({ item }: { item: ToolItem }) {
 }
 
 /** 独立子代理任务卡片 */
-export function SubagentCard({ item }: { item: ToolItem }) {
+export function SubagentCard({ item, paused = false }: { item: ToolItem; paused?: boolean }) {
   const [open, setOpen] = useState(false);
   const running = item.status === 'running';
   const failed = item.status === 'error';
+  const aborted = item.status === 'aborted';
+  const incomplete = item.status === 'incomplete';
   const sub = item.subagent;
   const expandable = !!(item.detail || item.output);
 
@@ -318,8 +419,8 @@ export function SubagentCard({ item }: { item: ToolItem }) {
         aria-expanded={expandable ? open : undefined}
         onClick={() => expandable && setOpen((v) => !v)}
       >
-        <span className={`ks-subagent-ic${running ? ' running' : ''}`}>
-          {running ? <TurnDots phase="agent" /> : failed ? <IconX size={14} /> : <IconChat size={14} />}
+        <span className={`ks-subagent-ic${running && !paused ? ' running' : ''}`}>
+          {running ? <TurnDots phase="agent" paused={paused} /> : failed ? <IconX size={14} /> : <IconChat size={14} />}
         </span>
         <span className="ks-subagent-body">
           <span className="ks-subagent-top">
@@ -329,16 +430,20 @@ export function SubagentCard({ item }: { item: ToolItem }) {
           <span className="ks-subagent-meta">
             {running ? (
               <>
-                <GlintText text="子任务执行中…" />
+                <GlintText text={paused ? '子任务暂停刷新' : '子任务执行中…'} active={!paused} />
                 {item.startedAt && (
                   <>
                     {' · '}
-                    <TurnClock since={item.startedAt} />
+                    <TurnClock since={item.startedAt} paused={paused} />
                   </>
                 )}
               </>
             ) : failed ? (
               <span className="ks-err-text">执行失败</span>
+            ) : aborted ? (
+              <span className="ks-denied-badge">已中断</span>
+            ) : incomplete ? (
+              <span>记录不完整</span>
             ) : (
               <span>已完成{item.durationMs != null ? ` · ${formatElapsed(item.durationMs, true)}` : ''}</span>
             )}
@@ -372,16 +477,56 @@ export function SubagentCard({ item }: { item: ToolItem }) {
   );
 }
 
-/** 单个工具 / 思考步骤行（极简黑白单行，点击按需原地展开详情卡片） */
-export function StepCard({ item, onRail = false, defaultOpen = false }: { item: StepItem; onRail?: boolean; defaultOpen?: boolean }) {
+/** 单个工具 / 思考 / 过程说明步骤行（极简黑白单行，点击按需原地展开详情卡片） */
+export function StepCard({
+  item,
+  onRail = false,
+  defaultOpen = false,
+  paused = false,
+}: {
+  item: StepItem;
+  onRail?: boolean;
+  defaultOpen?: boolean;
+  paused?: boolean;
+}) {
   const isErr = item.kind === 'tool' && item.status === 'error';
   const [open, setOpen] = useState(defaultOpen || isErr);
+  const [full, setFull] = useState(false);
+
+  if (item.kind === 'assistant') {
+    const clean = item.text.replace(/\s+/g, ' ').trim();
+    const long = item.text.length > 180 || item.text.includes('\n');
+    return (
+      <div className={`ks-step ks-step-note${onRail ? ' on-rail' : ''}`} data-open={open ? '' : undefined}>
+        <div className="ks-step-card">
+          {long ? (
+            <button
+              type="button"
+              className="ks-step-row ks-note-btn"
+              aria-expanded={open}
+              onClick={() => setOpen((v) => !v)}
+            >
+              <span className="ks-note-text truncate">{clean}</span>
+              <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>
+            </button>
+          ) : (
+            <div className="ks-note-row">{item.text}</div>
+          )}
+          {open && long && (
+            <div className="ks-step-body ks-think-body">
+              <div className="ks-think-text">{item.text}</div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (item.kind === 'thinking') {
     const running = !!item.streaming;
     const expandable = !!item.text.trim();
-    const [full, setFull] = useState(false);
     const long = item.text.length > 420;
+    const preview = item.title?.replaceAll('**', '');
     return (
       <div className={`ks-step ks-step-think${onRail ? ' on-rail' : ''}${running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
         <div className="ks-step-card">
@@ -397,8 +542,8 @@ export function StepCard({ item, onRail = false, defaultOpen = false }: { item: 
               <IconBrain size={14} />
             </span>
             <span className="ks-step-main">
-              <span className="ks-step-verb">{running ? <GlintText text="思考中" /> : '思考过程'}</span>
-              {item.title && <span className="ks-step-target ks-think-preview">{item.title}</span>}
+              <span className="ks-step-verb">{running && !paused ? <GlintText text="思考中" /> : '思考过程'}</span>
+              {preview && <span className="ks-step-target ks-think-preview">{preview}</span>}
             </span>
             <span className="ks-step-meta">
               {item.durationMs != null && <span className="ks-dur">{formatElapsed(item.durationMs, true)}</span>}
@@ -421,9 +566,13 @@ export function StepCard({ item, onRail = false, defaultOpen = false }: { item: 
   }
 
   const category = inferCategory(item);
+  const brand = inferToolBrand(item);
   const running = item.status === 'running';
   const failed = item.status === 'error';
   const denied = item.status === 'denied';
+  const aborted = item.status === 'aborted';
+  const incomplete = item.status === 'incomplete';
+  const empty = item.status === 'empty';
   const expandable = !!(item.detail || item.output || item.diff || item.web?.sources?.length || item.web?.url || item.skill);
 
   const verb = item.verb || item.name;
@@ -480,10 +629,10 @@ export function StepCard({ item, onRail = false, defaultOpen = false }: { item: 
         >
           {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
           <span className={`ks-step-ic cat-${category}`}>
-            {running ? <TurnDots phase={phaseFromCategory(category)} /> : <CategoryIcon category={category} size={14} />}
+            {running ? <TurnDots phase={phaseFromCategory(category)} paused={paused} /> : <ToolBrandIcon brand={brand} size={14} />}
           </span>
           <span className="ks-step-main">
-            <span className="ks-step-verb">{running ? <GlintText text={verb} /> : verb}</span>
+            <span className="ks-step-verb">{running && !paused ? <GlintText text={verb} /> : verb}</span>
             {target && (
               <span className={`ks-step-target${category === 'execute' || category === 'read' || category === 'edit' || category === 'search' ? ' mono' : ''}`}>
                 {target}
@@ -499,11 +648,17 @@ export function StepCard({ item, onRail = false, defaultOpen = false }: { item: 
           </span>
           <span className="ks-step-meta">
             {running ? (
-              item.startedAt ? <TurnClock since={item.startedAt} subSecond /> : null
+              item.startedAt ? <TurnClock since={item.startedAt} subSecond paused={paused} /> : null
             ) : failed ? (
               <span className="ks-err-badge">失败</span>
             ) : denied ? (
               <span className="ks-denied-badge">已拒绝</span>
+            ) : aborted ? (
+              <span className="ks-denied-badge">已中断</span>
+            ) : incomplete ? (
+              <span className="ks-muted-badge">不完整</span>
+            ) : empty ? (
+              <span className="ks-muted-badge">暂无数据</span>
             ) : item.durationMs != null ? (
               <span className="ks-dur">{formatElapsed(item.durationMs, true)}</span>
             ) : null}
@@ -534,6 +689,7 @@ function summarizeRun(steps: StepItem[]): {
   running: boolean;
   totalMs: number;
   leadCategory: ToolCategory;
+  icons: ToolBrand[];
 } {
   let reads = 0;
   let searches = 0;
@@ -543,6 +699,7 @@ function summarizeRun(steps: StepItem[]): {
   let skills = 0;
   let mcps = 0;
   let thoughts = 0;
+  let notes = 0;
   let others = 0;
   let added = 0;
   let removed = 0;
@@ -550,9 +707,18 @@ function summarizeRun(steps: StepItem[]): {
   let running = false;
   let totalMs = 0;
   const skillNames: string[] = [];
+  const icons: ToolBrand[] = [];
+  const pushIcon = (b: ToolBrand) => {
+    if (b !== 'other' && !icons.includes(b) && icons.length < 3) icons.push(b);
+  };
   let leadCategory: ToolCategory = 'other';
 
   for (const s of steps) {
+    if (s.kind === 'assistant') {
+      notes++;
+      if (s.streaming) running = true;
+      continue;
+    }
     if (s.kind === 'thinking') {
       thoughts++;
       if (s.streaming) running = true;
@@ -567,6 +733,7 @@ function summarizeRun(steps: StepItem[]): {
       removed += s.diff.removed;
     }
     const cat = inferCategory(s);
+    pushIcon(inferToolBrand(s));
     if (leadCategory === 'other') leadCategory = cat;
     if (cat === 'read') reads++;
     else if (cat === 'search') searches++;
@@ -588,8 +755,9 @@ function summarizeRun(steps: StepItem[]): {
   if (edits) parts.push(`编辑 ${edits} 处`);
   if (execs) parts.push(`运行 ${execs} 条命令`);
   if (mcps) parts.push(`调用 ${mcps} 个扩展工具`);
-  if (thoughts && !parts.length) parts.push(`思考 ${thoughts} 段`);
   if (others) parts.push(`使用 ${others} 个工具`);
+  if (!parts.length && thoughts) parts.push(`思考 ${thoughts} 段`);
+  if (!parts.length && notes) parts.push(`过程说明 ${notes} 条`);
 
   return {
     label: parts.join('，') || `${steps.length} 个步骤`,
@@ -599,27 +767,38 @@ function summarizeRun(steps: StepItem[]): {
     running,
     totalMs,
     leadCategory,
+    icons,
   };
 }
 
-/** 连续工作过程分组：单图标 + 中文摘要 + 折叠箭头 + 总耗时，展开后展示极细淡灰左竖线引导的步骤列表 */
-export function RunGroup({ steps, isLiveTail }: { steps: StepItem[]; isLiveTail: boolean }) {
+/** 连续工作过程分组：最多 3 个去重身份图标 + 中文摘要 + 折叠箭头 + 总耗时；手机默认收起，用户展开状态全程保留 */
+export function RunGroup({ steps, paused = false }: { steps: StepItem[]; paused?: boolean }) {
   const info = summarizeRun(steps);
-  const defaultExpanded = isLiveTail && info.running;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? defaultExpanded;
+  const [open, setOpen] = useState(false);
 
   if (steps.length === 1) {
-    return <StepCard item={steps[0]!} />;
+    return <StepCard item={steps[0]!} paused={paused} />;
   }
 
   return (
     <div className={`ks-run-group${info.running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
-      <button type="button" className="ks-run-head" aria-expanded={open} onClick={() => setUserOpen(!open)}>
-        <span className="ks-run-lead-ic" aria-hidden="true">
-          {info.running ? <TurnDots phase={phaseFromCategory(info.leadCategory)} /> : <IconWrench size={13} />}
+      <button type="button" className="ks-run-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="ks-run-icons" aria-hidden="true">
+          {info.running && !paused ? (
+            <TurnDots phase={phaseFromCategory(info.leadCategory)} />
+          ) : info.icons.length > 0 ? (
+            info.icons.map((brand) => (
+              <span key={brand} className="ks-run-lead-ic">
+                <ToolBrandIcon brand={brand} size={13} />
+              </span>
+            ))
+          ) : (
+            <span className="ks-run-lead-ic">
+              <IconWrench size={13} />
+            </span>
+          )}
         </span>
-        <span className="ks-run-label">{info.running ? <GlintText text={info.label} /> : info.label}</span>
+        <span className="ks-run-label">{info.running && !paused ? <GlintText text={info.label} /> : info.label}</span>
         {(info.added > 0 || info.removed > 0) && (
           <span className="ks-diff-counts">
             <span className="ks-add">+{info.added}</span>
@@ -636,7 +815,7 @@ export function RunGroup({ steps, isLiveTail }: { steps: StepItem[]; isLiveTail:
       {open && (
         <div className="ks-rail">
           {steps.map((step) => (
-            <StepCard key={step.id} item={step} onRail />
+            <StepCard key={step.id} item={step} onRail paused={paused} />
           ))}
         </div>
       )}

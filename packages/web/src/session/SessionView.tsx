@@ -1,6 +1,6 @@
 // Kettu 风格黑白极简会话详情页：默认结构化对话流（Markdown、工具时间线、内联审批白卡、多步提问卡）+ 原始终端兜底。
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import type { LimitInfo, LimitStrategy, PendingPrompt, SessionInfo } from '@ccremote/protocol';
+import type { LimitInfo, LimitStrategy, SessionInfo } from '@ccremote/protocol';
 import { conn, useConn } from '../lib/conn.ts';
 import { isInteractiveSlashCommand } from '../lib/commands.ts';
 import { STATE_LABEL } from '../lib/labels.ts';
@@ -14,7 +14,7 @@ import { Composer } from './Composer.tsx';
 import { Dock } from './Dock.tsx';
 import { SideChatPanel } from './SideChatPanel.tsx';
 import { TermComposer } from './TermComposer.tsx';
-import { ThreadView } from './ThreadView.tsx';
+import { ThreadView, fallbackApprovalPrompt } from './ThreadView.tsx';
 
 const TerminalPane = lazy(() => import('./TerminalPane.tsx').then((m) => ({ default: m.TerminalPane })));
 
@@ -83,20 +83,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
     else typingTimer.current = window.setTimeout(() => setTyping(false), TYPING_RELEASE_MS);
   };
 
-  const fallbackApproval: Extract<PendingPrompt, { kind: 'approval' }> | null =
-    !session.pending && session.state === 'needs_confirm'
-      ? {
-          kind: 'approval',
-          id: 'fallback-apr',
-          tool: 'Permission',
-          title: `${session.agent === 'codex' ? 'Codex' : 'Claude Code'} 等待确认`,
-          detail: session.activity ?? '请确认是否允许继续执行',
-          allowAlways: session.agent === 'claude',
-          createdAt: session.lastEventAt,
-        }
-      : null;
-
-  const activeApproval = session.pending?.kind === 'approval' ? session.pending : fallbackApproval;
+  const activeApproval = session.pending?.kind === 'approval' ? session.pending : fallbackApprovalPrompt(session);
 
   return (
     <div className="session k-session">
@@ -192,6 +179,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
           session={session}
           items={items}
           now={now}
+          connStatus={st.status}
           onOpenTerminal={() => {
             setTermHint(null);
             setViewMode('term');

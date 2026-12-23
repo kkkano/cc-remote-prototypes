@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { highlightCode } from './codeHighlight.ts';
-import { stabilizeStreamingMarkdown } from './MarkdownView.tsx';
+import { hasUnclosedFence, stabilizeStreamingMarkdown } from './MarkdownView.tsx';
 
 describe('Markdown 流式补全与代码高亮', () => {
   it('流式输出未闭合围栏代码块、行内代码与加粗时自动补全', () => {
@@ -8,6 +8,13 @@ describe('Markdown 流式补全与代码高亮', () => {
     expect(stabilizeStreamingMarkdown('请查看 `src/app.ts')).toBe('请查看 `src/app.ts`');
     expect(stabilizeStreamingMarkdown('这是 **未闭合粗体')).toBe('这是 **未闭合粗体**');
     expect(stabilizeStreamingMarkdown('已完整 **粗体** 文本')).toBe('已完整 **粗体** 文本');
+  });
+
+  it('hasUnclosedFence 准确识别流式未闭合围栏代码块', () => {
+    expect(hasUnclosedFence('前文\n```svg\n<svg></svg>')).toBe(true);
+    expect(hasUnclosedFence('前文\n```svg\n<svg></svg>\n```')).toBe(false);
+    expect(hasUnclosedFence('```svg\n<svg/>\n```\n```html\n<div>hi')).toBe(true);
+    expect(hasUnclosedFence('纯文本')).toBe(false);
   });
 
   it('highlightCode 对常见语言输出结构化语法 Token', () => {

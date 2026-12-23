@@ -23,7 +23,13 @@ function recentCwds(): string[] {
 }
 
 function describe(p: ProfileSummary): string {
-  return [p.model ? `模型 ${p.model}` : '默认模型', p.effort ? `effort ${p.effort}` : null].filter(Boolean).join('，');
+  return [p.model ? p.model : '默认模型', p.effort ? p.effort : null].filter(Boolean).join(' · ');
+}
+
+function shortCwd(cwd: string): string {
+  const clean = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = clean.split('/');
+  return parts[parts.length - 1] || cwd;
 }
 
 export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummary[]; onClose: () => void }) {
@@ -97,16 +103,15 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
   };
 
   return (
-    <Sheet title="新会话" note="选一个启动配置；登录方式和线路的差别都写在配置里" onClose={onClose}>
-      <div role="radiogroup" aria-label="启动配置" className="profiles">
+    <Sheet title="新会话" onClose={onClose}>
+      <div role="radiogroup" aria-label="启动配置" className={`profiles${profiles.length >= 2 ? ' profiles-grid' : ''}`}>
         {profiles.map((p) => (
-          <button key={p.name} type="button" role="radio" aria-checked={p.name === picked} className="row" onClick={() => setPicked(p.name)}>
+          <button key={p.name} type="button" role="radio" aria-checked={p.name === picked} className="row profile-card" onClick={() => setPicked(p.name)}>
             <AgentMark agent={p.agent} model={p.model} size={18} />
             <span className="stack">
               <span className="t">{p.name}</span>
-              <span className="d">{describe(p)}</span>
+              <span className="d truncate">{describe(p)}</span>
             </span>
-            <span className={`tag agent-${p.agent}`}>{p.agent}</span>
           </button>
         ))}
       </div>
@@ -132,7 +137,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
             <span>项目目录</span>
             <span className="cwd-row">
               <input value={cwd} onChange={(e) => setCwd(e.target.value)} list="cwd-presets" placeholder="~/workspace/my-app" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
-              <button type="button" className="cmd" onClick={() => setBrowsing(true)}>
+              <button type="button" className="cmd cwd-browse" onClick={() => setBrowsing(true)}>
                 浏览…
               </button>
             </span>
@@ -142,95 +147,105 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
               ))}
             </datalist>
           </label>
-          <div className="convo-scope" role="group" aria-label="历史记录范围">
-            <button type="button" className="cmd" aria-pressed={scope === 'all'} onClick={() => setScope('all')}>全部项目最近记录</button>
-            <button type="button" className="cmd" aria-pressed={scope === 'cwd'} onClick={() => setScope('cwd')}>当前项目记录</button>
-          </div>
-          <p className="resume-warning" role="note">先退出电脑终端中的同一会话，再点“在这里继续”。这会用所选 Profile 恢复记录并启动托管会话，无法接管仍运行的外部终端。</p>
-          {convoError && <p role="alert">{convoError}</p>}
-          {convos?.length === 0 && <p className="field-note">所选范围内没有可恢复的最近记录</p>}
-          {!!convos?.length && (
-            <div className={`convos convos-box${convosOpen ? ' open' : ''}`}>
-              <button
-                type="button"
-                className="convos-toggle"
-                aria-expanded={convosOpen}
-                onClick={() => setConvosOpen((o) => !o)}
-              >
-                <span className="convos-toggle-left">
-                  <span className="field-note">
-                    {profile.agent} · {scope === 'all' ? '全部项目最近记录' : '当前项目记录'}
-                  </span>
-                  <span className="convos-count">
-                    {convoQuery.trim() ? `${filteredConvos.length}/${convos.length}` : convos.length}
-                  </span>
-                </span>
-                <span className="convos-toggle-right">
-                  <span>{convosOpen ? '收起' : '展开'}</span>
-                  <IconChevronDown size={13} />
-                </span>
-              </button>
-              {convosOpen && (
-                <>
-                  <div className="convos-search-wrap">
-                    <IconSearch size={14} />
-                    <input
-                      type="search"
-                      className="convos-search"
-                      value={convoQuery}
-                      onChange={(e) => setConvoQuery(e.target.value)}
-                      placeholder="搜索历史对话标题、项目目录或会话 ID…"
-                      aria-label="搜索历史对话"
-                      spellCheck={false}
-                      autoCapitalize="off"
-                      autoCorrect="off"
-                    />
-                    {convoQuery && (
-                      <button
-                        type="button"
-                        className="convos-search-clear"
-                        aria-label="清空搜索"
-                        onClick={() => setConvoQuery('')}
-                      >
-                        <IconX size={12} />
-                      </button>
-                    )}
-                  </div>
-                  <div className="convos-scroll" role="region" aria-label="可恢复的历史对话列表">
-                    {filteredConvos.length > 0 ? (
-                      filteredConvos.map((c) => (
-                        <button key={c.id} type="button" className="row convo-item" disabled={busy} onClick={() => void launch(c)}>
-                          <span className="stack">
-                            <span className="convo-top">
-                              <span className="t truncate">{c.title}</span>
-                              <span className="meta">{ago(c.updatedAt, now)}</span>
-                            </span>
-                            <span className="d convo-sub truncate">
-                              <span className="mono">{c.cwd}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>在这里继续 {c.id.slice(0, 8)}</span>
-                            </span>
-                          </span>
-                        </button>
-                      ))
-                    ) : (
-                      <p className="convos-empty">没有匹配「{convoQuery.trim()}」的历史对话</p>
-                    )}
-                  </div>
-                </>
-              )}
+
+          <div className="launch-section">
+            <div className="launch-sec-head">
+              <span className="launch-sec-title">恢复最近记录</span>
+              <div className="k-seg convo-seg" role="group" aria-label="历史记录范围">
+                <button type="button" aria-pressed={scope === 'all'} onClick={() => setScope('all')}>全部项目</button>
+                <button type="button" aria-pressed={scope === 'cwd'} onClick={() => setScope('cwd')}>当前项目</button>
+              </div>
             </div>
-          )}
+            {convoError && <p className="field-err" role="alert">{convoError}</p>}
+            {convos?.length === 0 && <p className="field-note">所选范围内没有可恢复的最近记录</p>}
+            {!!convos?.length && (
+              <div className={`convos convos-box${convosOpen ? ' open' : ''}`}>
+                <button
+                  type="button"
+                  className="convos-toggle"
+                  aria-expanded={convosOpen}
+                  onClick={() => setConvosOpen((o) => !o)}
+                >
+                  <span className="convos-toggle-left">
+                    <span className="field-note">{profile.agent}</span>
+                    <span className="convos-count">
+                      {convoQuery.trim() ? `${filteredConvos.length}/${convos.length}` : convos.length}
+                    </span>
+                  </span>
+                  <span className="convos-toggle-right">
+                    <span>{convosOpen ? '收起' : '展开'}</span>
+                    <IconChevronDown size={13} />
+                  </span>
+                </button>
+                {convosOpen && (
+                  <>
+                    <div className="convos-search-wrap">
+                      <IconSearch size={14} />
+                      <input
+                        type="search"
+                        className="convos-search"
+                        value={convoQuery}
+                        onChange={(e) => setConvoQuery(e.target.value)}
+                        placeholder="搜索标题、目录或 ID…"
+                        aria-label="搜索历史对话"
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                      />
+                      {convoQuery && (
+                        <button
+                          type="button"
+                          className="convos-search-clear"
+                          aria-label="清空搜索"
+                          onClick={() => setConvoQuery('')}
+                        >
+                          <IconX size={12} />
+                        </button>
+                      )}
+                    </div>
+                    <div className="convos-scroll" role="region" aria-label="可恢复的历史对话列表">
+                      {filteredConvos.length > 0 ? (
+                        filteredConvos.map((c) => (
+                          <button key={c.id} type="button" className="row convo-item" disabled={busy} onClick={() => void launch(c)}>
+                            <span className="stack">
+                              <span className="convo-top">
+                                <span className="t truncate">{c.title}</span>
+                                <span className="meta">{ago(c.updatedAt, now)}</span>
+                              </span>
+                              <span className="d convo-sub truncate">
+                                <span className="mono">{shortCwd(c.cwd)}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className="mono">{c.id.slice(0, 8)}</span>
+                              </span>
+                            </span>
+                          </button>
+                        ))
+                      ) : (
+                        <p className="convos-empty">没有匹配「{convoQuery.trim()}」的历史对话</p>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            <p className="resume-note" role="note">需先退出电脑终端中的同一会话再恢复，无法直接接管运行中的外部终端。</p>
+          </div>
+
+          <div className="launch-divider" />
+
           <EffortSlider value={effort} onChange={setEffort} fallback={profile.effort} />
-          <label className="switch">
-            跳过权限确认
-            <input type="checkbox" checked={skipPermissions} onChange={(e) => setSkip(e.target.checked)} />
-          </label>
-          <label className="switch">
-            调试日志
-            <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
-          </label>
-          <p className="hint">第一次在某个目录启动时，{profile.agent} 可能要求信任目录或登录，请在终端里确认。</p>
+
+          <div className="launch-switches">
+            <label className="switch">
+              <span>跳过权限确认</span>
+              <input type="checkbox" checked={skipPermissions} onChange={(e) => setSkip(e.target.checked)} />
+            </label>
+            <label className="switch">
+              <span>调试日志</span>
+              <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
+            </label>
+          </div>
+
           <div className="launch-sticky-foot">
             <button type="submit" className="primary" disabled={busy || !cwd.trim()}>
               {busy ? '启动中…' : '启动'}

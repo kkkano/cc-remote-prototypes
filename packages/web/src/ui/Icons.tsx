@@ -392,4 +392,56 @@ export const IconKeyboard = ({ size = 15 }: { size?: number }) => (
   </svg>
 );
 
+export const IconFeishu = ({ size = 15 }: { size?: number }) => (
+  <svg viewBox="0 0 20 20" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M1.75 7.35C5.2 10.9 10.3 13.6 15.1 13.4C11.75 17 6.3 18 1.75 14.6ZM8.55 12.05C11 9.7 13.6 6.15 18.65 7.6C17.4 8.55 17.2 11.2 15.1 13.4M10.9 9.8C9.5 6.85 7 4.7 4.7 3.3H12C13.35 3.3 14.25 5.05 15.05 7.4" />
+  </svg>
+);
+
+export const IconContext7 = ({ size = 15 }: { size?: number }) => (
+  <svg viewBox="0 0 20 20" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2.75 3h5M5.25 3v4l1.5 1.5m0 3L5.25 13v4m-2.5 0h5M12.25 3h5m-2.5 0v4l-1.5 1.5m0 3 1.5 1.5v4m-2.5 0h5" />
+  </svg>
+);
+
+export const IconDatabase = ({ size = 15 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <ellipse cx="12" cy="5.5" rx="8" ry="3" />
+    <path d="M4 5.5v13c0 1.66 3.58 3 8 3s8-1.34 8-3v-13M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+  </svg>
+);
+
+export const IconGit = ({ size = 15 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="6" cy="5" r="2.2" />
+    <circle cx="18" cy="6" r="2.2" />
+    <circle cx="6" cy="19" r="2.2" />
+    <path d="M6 7.2v9.6M18 8.2c0 5-12 3.4-12 8.6" />
+  </svg>
+);
+
+export const IconGitHub = ({ size = 15 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M9 19c-4.5 1.4-4.5-2.2-6-2.8m12 5.6v-3.6c0-1 .1-1.5-.5-2 2.5-.3 5.2-1.2 5.2-5.7 0-1.3-.4-2.3-1.2-3.1.1-.3.5-1.5-.1-3.1 0 0-1-.3-3.3 1.2a11 11 0 0 0-6 0C6.8 4 5.8 4.3 5.8 4.3c-.6 1.6-.2 2.8-.1 3.1-.8.8-1.2 1.8-1.2 3.1 0 4.5 2.7 5.4 5.2 5.7-.4.4-.5.9-.5 2v3.6" />
+  </svg>
+);
+
+export const IconMaximize = ({ size = 14 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" />
+  </svg>
+);
+
+export const IconDownload = ({ size = 14 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16" />
+  </svg>
+);
+
+export const IconCode = ({ size = 14 }: { size?: number }) => (
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" />
+  </svg>
+);
+
 
