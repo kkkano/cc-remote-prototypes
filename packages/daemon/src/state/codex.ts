@@ -149,8 +149,10 @@ export function applyRollout(
     if (sub === 'function_call' || sub === 'custom_tool_call' || sub === 'local_shell_call') {
       if (cur.state !== 'needs_confirm') to('running');
       set('activity', codexActivity(str(p.name) ?? sub, p.arguments ?? p.input ?? p.action));
-    } else if ((sub === 'function_call_output' || sub === 'custom_tool_call_output') && cur.state === 'needs_confirm') {
-      to('running');
+    } else if (sub === 'function_call_output' || sub === 'custom_tool_call_output') {
+      if (cur.state === 'needs_confirm') to('running');
+      // 工具已返回，清空旧的 activity，避免等待下一轮模型时一直挂着已完成的工具名
+      set('activity', null);
     }
   }
   if (Object.keys(patch).length) patch.lastEventAt = now;

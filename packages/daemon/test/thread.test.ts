@@ -343,4 +343,73 @@ describe('ThreadStore 结构化流与待办卡片', () => {
     const trust = extractScreenApproval('codex', 'Folder access\nE:\\ccremote\nTrust this folder?\n› 1. Trust and continue\nenter continue · esc back', 300);
     expect(trust.kind === 'approval' && trust.title).toContain('信任此文件夹');
   });
+
+  it('Codex commentary 阶段与 Claude pre-tool text 结构化归类，并行工具按 callId 乱序配对，中断标 aborted', () => {
+    const codex = new ThreadStore('codex', '/repo');
+    const cNote = codex.ingestCodexLine(
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          id: 'm1',
+          role: 'assistant',
+          phase: 'commentary',
+          content: [{ type: 'output_text', text: '我先查看相关文件。' }],
+        },
+      },
+      100,
+    );
+    expect(cNote.changed[0]).toMatchObject({ kind: 'assistant', phase: 'commentary', text: '我先查看相关文件。' });
+
+    // 并行启动两个工具，按反序返回结果，严格按 callId 配对
+    codex.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call', call_id: 'c-a', name: 'exec_command', arguments: { cmd: 'echo first' } } }, 120);
+    codex.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call', call_id: 'c-b', name: 'exec_command', arguments: { cmd: 'echo second' } } }, 125);
+    const outB = codex.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-b', output: 'second\n[exit code: 2]' } }, 150);
+    expect(outB.changed[0]).toMatchObject({ kind: 'tool', callId: 'c-b', status: 'error', exitCode: 2 });
+    const outA = codex.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c-a', output: 'first' } }, 160);
+    expect(outA.changed[0]).toMatchObject({ kind: 'tool', callId: 'c-a', status: 'done' });
+
+    // tool_search_call / output 正常解析
+    const tsCall = codex.ingestCodexLine({ type: 'response_item', payload: { type: 'tool_search_call', call_id: 'ts1', arguments: { query: 'feishu' } } }, 170);
+    expect(tsCall.changed[0]).toMatchObject({ kind: 'tool', category: 'search', verb: '加载工具' });
+    const tsOut = codex.ingestCodexLine({ type: 'response_item', payload: { type: 'tool_search_output', call_id: 'ts1', tools: [] } }, 180);
+    expect(tsOut.changed[0]).toMatchObject({ kind: 'tool', callId: 'ts1', status: 'empty' });
+
+    // turn_aborted 将未结束工具标为 aborted（不再误标 denied）
+    codex.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call', call_id: 'c-c', name: 'exec_command', arguments: { cmd: 'sleep 10' } } }, 190);
+    const ab = codex.ingestCodexLine({ type: 'event_msg', payload: { type: 'turn_aborted' } }, 200);
+    expect(ab.changed.some((it) => it.kind === 'tool' && it.callId === 'c-c' && it.status === 'aborted')).toBe(true);
+
+    // Claude 流式 text 后续带 tool_use 时，原地升级 phase 为 commentary 且不重复
+    const claude = new ThreadStore('claude', '/repo');
+    const p1 = claude.ingestClaudeLine(
+      { type: 'assistant', message: { id: 'cm1', role: 'assistant', stop_reason: null, content: [{ type: 'text', text: '先检查依赖' }] } },
+      300,
+    );
+    expect(p1.changed[0]).toMatchObject({ kind: 'assistant', streaming: true });
+    const p2 = claude.ingestClaudeLine(
+      {
+        type: 'assistant',
+        message: {
+          id: 'cm1',
+          role: 'assistant',
+          stop_reason: 'tool_use',
+          content: [
+            { type: 'text', text: '先检查依赖' },
+            { type: 'tool_use', id: 'tu-1', name: 'Read', input: { file_path: '/repo/package.json' } },
+          ],
+        },
+      },
+      340,
+    );
+    expect(p2.changed[0]).toMatchObject({ id: 'ca-cm1-0', kind: 'assistant', phase: 'commentary', streaming: false });
+    expect(claude.snapshot().filter((it) => it.kind === 'assistant')).toHaveLength(1);
+    // replay 下无输出的 tool_use 标为 incomplete
+    const rep = claude.ingestClaudeLine(
+      { type: 'assistant', message: { id: 'cm2', role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-orphan', name: 'Read', input: { file_path: '/repo/a.ts' } }] } },
+      400,
+      true,
+    );
+    expect(rep.changed[0]).toMatchObject({ kind: 'tool', callId: 'tu-orphan', status: 'incomplete' });
+  });
 });

@@ -124,16 +124,37 @@ function extractTodos(input: Obj | null): TodoItem[] | undefined {
   return out.length ? out : undefined;
 }
 
-/** 从命令输出中尽量识别退出码 */
+/** 从命令输出中尽量识别退出码或异常终止信号 */
 function extractExitCode(raw: unknown, output?: string): number | undefined {
   const o = obj(raw);
   const direct = num(o?.exitCode) ?? num(o?.exit_code) ?? num(o?.code);
   if (direct !== undefined) return direct;
   if (output) {
-    const m = /(?:^|\n)Exit code[: ]+(\d+)/i.exec(output) ?? /Process exited with code (\d+)/i.exec(output);
+    const m =
+      /(?:^|\n)Exit code[: ]+(\d+)/i.exec(output) ??
+      /Process exited with code (\d+)/i.exec(output) ??
+      /(?:^|\n)\[exit code:\s*(\d+)\]/i.exec(output);
     if (m) return Number(m[1]);
   }
   return undefined;
+}
+
+/** 识别结果体里的业务级失败或被信号强杀 */
+function hasOutputFailure(raw: unknown, output?: string): boolean {
+  const o = safeJsonObj(raw) ?? (output ? safeJsonObj(output) : null);
+  if (o?.deliveryStatus === 'failed' || o?.is_error === true || o?.isError === true) return true;
+  if (output && /(?:^|\n)\[killed by signal:\s*[^\]\n]+\]$/i.test(output.trim())) return true;
+  return false;
+}
+
+/** 判断工具结果是否明确返回了空数据 */
+function isEmptyResult(raw: unknown, output?: string): boolean {
+  if (raw === null || raw === undefined) return !output?.trim();
+  if (Array.isArray(raw)) return raw.length === 0 && !output?.trim();
+  const o = obj(raw);
+  if (o && Array.isArray(o.results) && o.results.length === 0) return true;
+  if (o && Array.isArray(o.items) && o.items.length === 0) return true;
+  return false;
 }
 
 /** 解析 MCP 工具名：mcp__<server>__<tool> */
@@ -374,14 +395,69 @@ export function describeTool(tool: string, rawInput: unknown, cwd?: string): Too
         ...(todos ? { todos } : {}),
       };
     }
-    case 'ToolSearch': {
-      const q = s('query');
+    case 'ToolSearch':
+    case 'tool_search_call': {
+      const q = s('query') || (Array.isArray(input?.queries) ? input!.queries.map(String).join(', ') : '');
       return {
         category: 'search',
         verb: '加载工具',
         ...(q ? { target: q.slice(0, 60) } : {}),
         summary: q ? `加载工具 ${q.slice(0, 60)}` : '加载扩展工具',
         ...(q ? { detail: q } : {}),
+      };
+    }
+    case 'view_image':
+    case 'read_image': {
+      const fp = shortPath(s('path') || s('file_path'), cwd);
+      return {
+        category: 'read',
+        verb: '查看图片',
+        ...(fp ? { target: fp } : {}),
+        summary: fp ? `查看图片 ${fp}` : '查看图片',
+        ...(fp ? { detail: fp } : {}),
+      };
+    }
+    case 'write_stdin': {
+      const chars = s('chars').replace(/\s+/g, ' ').trim();
+      const target = chars ? chars.slice(0, 72) : input?.session_id !== undefined ? `会话 #${String(input.session_id)}` : undefined;
+      return {
+        category: 'execute',
+        verb: '终端输入',
+        ...(target ? { target } : {}),
+        summary: target ? `终端输入 ${target}` : '终端输入',
+        ...(chars ? { detail: clip(s('chars'), 1200) } : {}),
+      };
+    }
+    case 'resolve_library_id':
+    case 'query_docs': {
+      const q = s('query') || s('libraryName') || s('libraryId');
+      const label = tool === 'resolve_library_id' ? '查找文档库' : '查询文档';
+      return {
+        category: 'mcp',
+        verb: 'Context7',
+        target: q ? q.slice(0, 64) : label,
+        summary: q ? `Context7 · ${label} ${q.slice(0, 56)}` : `Context7 · ${label}`,
+        detail: input ? clip(JSON.stringify(input, null, 2), 1200) : undefined,
+        mcp: { server: 'context7', tool },
+      };
+    }
+    case 'tavily_search':
+    case 'tavily_extract':
+    case 'tavily_crawl':
+    case 'tavily_map':
+    case 'tavily_research': {
+      const query = s('query');
+      const url = s('url') || (Array.isArray(input?.urls) && typeof input!.urls[0] === 'string' ? input!.urls[0] : '');
+      const target = query ? query.slice(0, 70) : url ? shortUrl(url) : tool;
+      const verb = query ? '网页搜索' : '抓取网页';
+      return {
+        category: 'fetch',
+        verb,
+        target,
+        summary: `${verb} ${target}`,
+        detail: query || url || (input ? clip(JSON.stringify(input, null, 2), 1200) : undefined),
+        web: { ...(query ? { query } : {}), ...(url ? { url } : {}) },
+        mcp: { server: 'tavily', tool },
       };
     }
     case 'AskUserQuestion': {
@@ -641,6 +717,8 @@ export interface IngestResult {
   changed: ThreadItem[];
   branch?: string;
   pending?: PendingPrompt | null;
+  /** 仅当匹配的 callId 结束时才应清理当前等待中的审批/提问卡片 */
+  resolvedCallId?: string;
   lastPreview?: string;
 }
 
@@ -680,15 +758,20 @@ export class ThreadStore {
     this.items.push(item);
     if (this.items.length > MAX_ITEMS) {
       const drop = this.items.length - MAX_ITEMS;
-      this.items.splice(0, drop);
+      const dropped = this.items.splice(0, drop);
       this.byId.clear();
       this.items.forEach((it, i) => this.byId.set(it.id, i));
+      for (const d of dropped) {
+        if (d.kind === 'tool' && d.callId && this.byCallId.get(d.callId) === d.id) {
+          this.byCallId.delete(d.callId);
+        }
+      }
     }
     return [item];
   }
 
-  /** 将当前所有未结束的流式思考/回复收尾（以及在中断/失败时收尾悬空的 running 工具） */
-  finishStreaming(opts: { finalizeToolsAs?: 'done' | 'error' | 'denied'; now?: number } = {}): ThreadItem[] {
+  /** 将当前所有未结束的流式思考/回复收尾（以及在中断/失败/退出时收尾悬空的 running 工具） */
+  finishStreaming(opts: { finalizeToolsAs?: 'done' | 'error' | 'denied' | 'aborted' | 'incomplete'; now?: number } = {}): ThreadItem[] {
     const changed: ThreadItem[] = [];
     const now = opts.now ?? Date.now();
     for (let i = 0; i < this.items.length; i++) {
@@ -723,16 +806,29 @@ export class ThreadStore {
     return this.upsert({ id, ts, kind: 'user', text: clean });
   }
 
-  /** 添加助手消息，与近期相同文本自动去重（若已有流式版本，原地更新并取消 streaming） */
-  addAssistant(text: string, ts: number, opts: { id?: string; model?: string; durationMs?: number; streaming?: boolean } = {}): ThreadItem[] {
+  /** 添加助手消息，与近期相同文本自动去重（若已有流式版本或新到结构化 phase，原地更新） */
+  addAssistant(
+    text: string,
+    ts: number,
+    opts: { id?: string; model?: string; durationMs?: number; streaming?: boolean; phase?: 'commentary' | 'final_answer' } = {},
+  ): ThreadItem[] {
     const clean = text.trim();
     if (!clean) return [];
     const dup = this.recentAssistants.find((r) => r.text === clean && Math.abs(ts - r.ts) < 15_000);
     if (dup) {
       const idx = this.byId.get(dup.id);
       const prev = idx !== undefined ? this.items[idx] : undefined;
-      if (prev && prev.kind === 'assistant' && prev.streaming && !opts.streaming) {
-        return this.upsert({ ...prev, streaming: false, ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}) });
+      if (prev && prev.kind === 'assistant') {
+        const stopStream = prev.streaming && !opts.streaming;
+        const upgradePhase = !!opts.phase && prev.phase !== opts.phase && !(prev.phase === 'commentary' && opts.phase === 'final_answer');
+        if (stopStream || upgradePhase) {
+          return this.upsert({
+            ...prev,
+            ...(stopStream ? { streaming: false } : {}),
+            ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+            ...(upgradePhase ? { phase: opts.phase } : {}),
+          });
+        }
       }
       return [];
     }
@@ -747,6 +843,7 @@ export class ThreadStore {
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
       ...(opts.streaming ? { streaming: true } : {}),
+      ...(opts.phase ? { phase: opts.phase } : {}),
     });
   }
 
@@ -782,7 +879,7 @@ export class ThreadStore {
     name: string;
     input: unknown;
     ts: number;
-    status?: 'running' | 'done' | 'denied' | 'error';
+    status?: 'running' | 'done' | 'denied' | 'error' | 'aborted' | 'empty' | 'incomplete';
   }): { changed: ThreadItem[]; questions?: QuestionItem[] } {
     const info = describeTool(params.name, params.input, this.cwd);
     this.lastTool = { name: params.name, input: params.input, ...(params.callId ? { callId: params.callId } : {}) };
@@ -836,12 +933,13 @@ export class ThreadStore {
     name?: string;
     rawOutput?: unknown;
     output?: string;
-    status: 'done' | 'denied' | 'error';
+    status: 'done' | 'denied' | 'error' | 'aborted' | 'empty' | 'incomplete';
     durationMs?: number;
     now?: number;
   }): ThreadItem[] {
+    // 优先按稳定 callId 配对（并行调用返回可能乱序）；仅在无 callId 时按工具名回退（如 Claude hook）
     let id = params.id ?? (params.callId ? this.byCallId.get(params.callId) : undefined);
-    if (!id && params.name) {
+    if (!id && !params.callId && params.name) {
       for (let i = this.items.length - 1; i >= 0; i--) {
         const it = this.items[i]!;
         if (it.kind === 'tool' && it.name === params.name && it.status === 'running') {
@@ -858,12 +956,16 @@ export class ThreadStore {
     const now = params.now ?? Date.now();
     const durationMs = params.durationMs ?? prev.durationMs ?? (prev.startedAt ? Math.max(1, now - prev.startedAt) : undefined);
     const exitCode = prev.category === 'execute' ? extractExitCode(params.rawOutput, params.output) ?? prev.exitCode : prev.exitCode;
-    const finalStatus: 'done' | 'denied' | 'error' = exitCode !== undefined && exitCode !== 0 && params.status === 'done' ? 'error' : params.status;
+    const failedByBody = params.status === 'done' && ((exitCode !== undefined && exitCode !== 0) || hasOutputFailure(params.rawOutput, params.output));
+    let finalStatus: 'done' | 'denied' | 'error' | 'aborted' | 'empty' | 'incomplete' = failedByBody ? 'error' : params.status;
 
     let web = prev.web;
     if (prev.category === 'fetch') {
       const sources = extractWebSources(params.rawOutput, params.output);
       if (sources.length) web = { ...(prev.web ?? {}), sources };
+      else if (finalStatus === 'done' && isEmptyResult(params.rawOutput, params.output)) finalStatus = 'empty';
+    } else if (finalStatus === 'done' && prev.category === 'search' && isEmptyResult(params.rawOutput, params.output)) {
+      finalStatus = 'empty';
     }
 
     const updated: ThreadItem = {
@@ -908,7 +1010,10 @@ export class ThreadStore {
             out.changed.push(
               ...this.completeTool({ callId, rawOutput: part.content, output, status: isErr ? 'error' : 'done', now: ts }),
             );
-            if (!replay) out.pending = null;
+            if (!replay) {
+              if (callId) out.resolvedCallId = callId;
+              if (!this.lastTool?.callId || this.lastTool.callId === callId) out.pending = null;
+            }
           }
         }
         const joined = textParts.join('\n').trim();
@@ -921,10 +1026,23 @@ export class ThreadStore {
       const model = str(msg.model) || str(line.requestedModel) || undefined;
       const msgId = str(msg.id);
       const baseUuid = msgId || str(line.uuid) || this.nextId('ca');
-      const isStreaming = !replay && (msg.stop_reason === null || msg.stop_reason === undefined);
+      const stopReason = typeof msg.stop_reason === 'string' ? msg.stop_reason : null;
+      const isStreaming = !replay && stopReason === null;
+      const hasToolUse =
+        Array.isArray(content) && content.some((rawPart) => str(obj(rawPart)?.type) === 'tool_use');
+      // 协议结构化判断：同消息含 tool_use 或 stop_reason 为 tool_use 的文本属过程说明；end_turn 且无 tool_use 才为最终回复
+      const structuredPhase: 'commentary' | 'final_answer' | undefined =
+        hasToolUse || stopReason === 'tool_use' ? 'commentary' : stopReason === 'end_turn' ? 'final_answer' : undefined;
       if (typeof content === 'string') {
-        out.changed.push(...this.addAssistant(content, ts, { id: `ca-${baseUuid}`, ...(model ? { model } : {}), streaming: isStreaming }));
-        out.lastPreview = content.replace(/\s+/g, ' ').trim().slice(0, 100);
+        out.changed.push(
+          ...this.addAssistant(content, ts, {
+            id: `ca-${baseUuid}`,
+            ...(model ? { model } : {}),
+            streaming: isStreaming,
+            ...(structuredPhase ? { phase: structuredPhase } : {}),
+          }),
+        );
+        if (structuredPhase !== 'commentary') out.lastPreview = content.replace(/\s+/g, ' ').trim().slice(0, 100);
       } else if (Array.isArray(content)) {
         content.forEach((rawPart, i) => {
           const part = obj(rawPart);
@@ -947,18 +1065,24 @@ export class ThreadStore {
             );
           } else if (pt === 'text' && typeof part.text === 'string' && part.text.trim()) {
             out.changed.push(
-              ...this.addAssistant(part.text, ts, { id: `ca-${baseUuid}-${i}`, ...(model ? { model } : {}), streaming: isStreaming }),
+              ...this.addAssistant(part.text, ts, {
+                id: `ca-${baseUuid}-${i}`,
+                ...(model ? { model } : {}),
+                streaming: isStreaming,
+                ...(structuredPhase ? { phase: structuredPhase } : {}),
+              }),
             );
-            out.lastPreview = part.text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            if (structuredPhase !== 'commentary') out.lastPreview = part.text.replace(/\s+/g, ' ').trim().slice(0, 100);
           } else if (pt === 'tool_use') {
             const name = str(part.name) || 'Tool';
             const callId = str(part.id) || undefined;
-            const r = this.upsertTool({ ...(callId ? { callId } : {}), name, input: part.input, ts, status: replay ? 'done' : 'running' });
+            const r = this.upsertTool({ ...(callId ? { callId } : {}), name, input: part.input, ts, status: replay ? 'incomplete' : 'running' });
             out.changed.push(...r.changed);
             if (!replay && r.questions?.length) {
               out.pending = {
                 kind: 'question',
                 id: callId ? `q-${callId}` : this.nextId('q'),
+                ...(callId ? { callId } : {}),
                 questions: r.questions,
                 createdAt: now,
               };
@@ -1084,9 +1208,13 @@ export class ThreadStore {
           if (text) out.changed.push(...this.addUser(text, ts));
         } else if (role === 'assistant') {
           const text = extractCodexContentText(p.content);
+          const rawPhase = str(p.phase);
+          const phase: 'commentary' | 'final_answer' | undefined =
+            rawPhase === 'commentary' || rawPhase === 'final_answer' ? rawPhase : undefined;
+          const id = str(p.id) ? `xm-${str(p.id)}` : undefined;
           if (text) {
-            out.changed.push(...this.addAssistant(text, ts));
-            out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            out.changed.push(...this.addAssistant(text, ts, { ...(id ? { id } : {}), ...(phase ? { phase } : {}) }));
+            if (phase !== 'commentary') out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
           }
         }
       } else if (sub === 'reasoning') {
@@ -1110,7 +1238,7 @@ export class ThreadStore {
             }),
           );
         }
-      } else if (sub === 'function_call' || sub === 'custom_tool_call' || sub === 'local_shell_call') {
+      } else if (sub === 'function_call' || sub === 'custom_tool_call' || sub === 'local_shell_call' || sub === 'tool_search_call') {
         const name = str(p.name) || sub;
         const callId = str(p.call_id) || str(p.id) || undefined;
         const r = this.upsertTool({
@@ -1118,14 +1246,18 @@ export class ThreadStore {
           name,
           input: p.arguments ?? p.input ?? p.action,
           ts,
-          status: replay ? 'done' : 'running',
+          status: replay ? 'incomplete' : 'running',
         });
         out.changed.push(...r.changed);
-      } else if (sub === 'function_call_output' || sub === 'custom_tool_call_output') {
+      } else if (sub === 'function_call_output' || sub === 'custom_tool_call_output' || sub === 'tool_search_output') {
         const callId = str(p.call_id);
-        const output = formatToolOutput(p.output);
-        out.changed.push(...this.completeTool({ callId, rawOutput: p.output, ...(output ? { output } : {}), status: 'done', now: ts }));
-        if (!replay) out.pending = null;
+        const rawOut = sub === 'tool_search_output' ? p.tools : p.output;
+        const output = formatToolOutput(rawOut);
+        out.changed.push(...this.completeTool({ callId, rawOutput: rawOut, ...(output ? { output } : {}), status: 'done', now: ts }));
+        if (!replay) {
+          if (callId) out.resolvedCallId = callId;
+          if (!this.lastTool?.callId || this.lastTool.callId === callId) out.pending = null;
+        }
       }
       return out;
     }
@@ -1139,9 +1271,12 @@ export class ThreadStore {
           if (text) out.changed.push(...this.addUser(text, ts));
         } else if (itemType === 'AgentMessage') {
           const text = extractCodexContentText(item?.content);
+          const rawPhase = str(item?.phase);
+          const phase: 'commentary' | 'final_answer' | undefined =
+            rawPhase === 'commentary' || rawPhase === 'final_answer' ? rawPhase : undefined;
           if (text) {
-            out.changed.push(...this.addAssistant(text, ts));
-            out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            out.changed.push(...this.addAssistant(text, ts, { ...(phase ? { phase } : {}) }));
+            if (phase !== 'commentary') out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
           }
         }
         return out;
@@ -1151,20 +1286,20 @@ export class ThreadStore {
           out.pending = null;
           this.lastTool = null;
           const err = obj(p.error);
-          out.changed.push(...this.finishStreaming({ finalizeToolsAs: err ? 'error' : 'done', now: ts }));
+          out.changed.push(...this.finishStreaming({ finalizeToolsAs: err ? 'error' : 'incomplete', now: ts }));
           if (err) {
             const msg = str(err.message) || str(err.codex_error_info) || '执行出错';
             const isLimit = /usage_limit/.test(str(err.codex_error_info));
             out.changed.push(...this.addNotice(isLimit ? 'warn' : 'error', msg, ts));
             out.lastPreview = msg.slice(0, 100);
           } else if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
-            out.changed.push(...this.addAssistant(p.last_agent_message, ts));
+            out.changed.push(...this.addAssistant(p.last_agent_message, ts, { phase: 'final_answer' }));
             out.lastPreview = p.last_agent_message.replace(/\s+/g, ' ').trim().slice(0, 100);
           }
         } else if (sub === 'turn_aborted') {
           out.pending = null;
           this.lastTool = null;
-          out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'denied', now: ts }));
+          out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'aborted', now: ts }));
           out.changed.push(...this.addNotice('info', '已中断当前回复', ts));
         }
       }

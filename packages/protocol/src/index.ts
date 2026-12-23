@@ -55,7 +55,7 @@ export interface WebSource {
 
 export type ThreadItem =
   | { id: string; ts: number; kind: 'user'; text: string }
-  | { id: string; ts: number; kind: 'assistant'; text: string; model?: string; durationMs?: number; streaming?: boolean }
+  | { id: string; ts: number; kind: 'assistant'; text: string; model?: string; durationMs?: number; streaming?: boolean; phase?: 'commentary' | 'final_answer' }
   | { id: string; ts: number; kind: 'thinking'; text: string; title?: string; durationMs?: number; streaming?: boolean }
   | {
       id: string;
@@ -67,7 +67,7 @@ export type ThreadItem =
       verb?: string;
       target?: string;
       summary: string;
-      status: 'running' | 'done' | 'denied' | 'error';
+      status: 'running' | 'done' | 'denied' | 'error' | 'aborted' | 'empty' | 'incomplete';
       startedAt?: number;
       detail?: string;
       output?: string;
@@ -121,6 +121,7 @@ export type PendingPrompt =
   | {
       kind: 'approval';
       id: string;
+      callId?: string;
       tool: string;
       title: string;
       detail: string;
@@ -131,6 +132,7 @@ export type PendingPrompt =
   | {
       kind: 'question';
       id: string;
+      callId?: string;
       questions: QuestionItem[];
       createdAt: number;
     };

@@ -905,7 +905,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         this.opts.log.info('session.interrupted', { sid });
         this.emit('interrupted', sid);
         const changed = [
-          ...entry.thread.finishStreaming({ finalizeToolsAs: 'denied', now }),
+          ...entry.thread.finishStreaming({ finalizeToolsAs: 'aborted', now }),
           ...entry.thread.addNotice('info', '已中断当前任务', now),
         ];
         if (changed.length) this.emit('thread', sid, changed);
@@ -937,7 +937,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         this.emitSide(sid);
       }
       // SessionEnd hook 可能已经把状态改成 exited，不重复推送同一个状态
-      const finished = entry.thread.finishStreaming({ finalizeToolsAs: e.exitCode ? 'error' : 'done' });
+      const finished = entry.thread.finishStreaming({ finalizeToolsAs: e.exitCode ? 'error' : 'incomplete' });
       if (finished.length) this.emit('thread', sid, finished);
       const already = this.entries.get(sid)?.info.state === 'exited';
       this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, pending: null, lastEventAt: Date.now() });
@@ -1025,6 +1025,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (res.pending !== undefined) {
       patch.pending = res.pending;
       if (res.pending && e.info.state !== 'needs_confirm') patch.state = 'needs_confirm';
+    } else if (res.resolvedCallId && e.info.pending) {
+      // 并行工具返回时，仅当 callId 匹配当前待办卡片（或卡片未绑定 callId）才清理，避免误关另一项审批/提问
+      if (!e.info.pending.callId || e.info.pending.callId === res.resolvedCallId) {
+        patch.pending = null;
+      }
     }
     if (Object.keys(patch).length) this.patch(sid, patch);
   }
