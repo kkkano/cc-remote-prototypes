@@ -419,3 +419,53 @@ test('Codex 侧边对话：对话流持续多轮 /side 对话 + 终端模式专�
   await keysToggle.click();
   await expect(termDock.locator('.k-term-keys-row')).toHaveCount(0);
 });
+
+test('Codex 移动端流式优化：commentary 折叠进过程轨、SVG/HTML 无框内联预览与隔离、破损 SVG 回退源码', async ({ page }) => {
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await page.getByRole('button', { name: '新会话' }).click();
+  await page.getByRole('radio', { name: /^codex-fake/ }).click();
+  await page.getByLabel('项目目录').fill(E2E_WORK);
+  await page.getByRole('button', { name: '启动', exact: true }).click();
+  await expect(page).toHaveURL(/#\/s\//);
+  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+
+  await page.getByLabel('提示词', { exact: true }).fill('STREAM_PREVIEW');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+
+  // 1. Codex commentary + reasoning + 两个并行工具收敛成同一个 RunGroup，且默认折叠不刷屏
+  const runHead = page.locator('.ks-run-head').first();
+  await expect(runHead).toContainText('运行 1 条命令');
+  await expect(runHead).toContainText('调用 1 个扩展工具');
+  await expect(thread(page).locator('.th-assistant')).not.toContainText('我先并行查一下文档');
+
+  // 展开过程轨可看到思考与 commentary 过程说明
+  await runHead.click();
+  await expect(page.locator('.ks-rail')).toContainText('我先并行查一下文档并跑一次检查。');
+  await expect(page.locator('.ks-rail')).toContainText('思考过程');
+
+  // 2. SVG（清洗后 blob <img> 零脚本/零外联隔离）与 HTML（sandbox="" iframe + CSP）默认无框内联预览，破损 SVG 回退源码+报错条
+  const svgWrap = thread(page).locator('.pv-wrap[data-preview-kind="svg"]');
+  const htmlWrap = thread(page).locator('.pv-wrap[data-preview-kind="html"]');
+  await expect(svgWrap).toHaveCount(1);
+  await expect(htmlWrap).toHaveCount(1);
+  const svgImg = svgWrap.locator('img.pv-svg-img');
+  await expect(svgImg).toBeVisible();
+  expect(await svgImg.getAttribute('src')).toMatch(/^blob:/);
+  await expect(htmlWrap.locator('iframe')).toHaveAttribute('sandbox', '');
+  const htmlDoc = await htmlWrap.locator('iframe').getAttribute('srcdoc');
+  expect(htmlDoc).not.toContain('<script');
+  expect(htmlDoc).toContain("default-src 'none'");
+  expect(await page.evaluate(() => Boolean((window as unknown as { __xss?: number }).__xss || (window as unknown as { __htmlXss?: number }).__htmlXss))).toBe(false);
+  await expect(thread(page).locator('.pv-err-bar')).toContainText('SVG 预览失败');
+
+  // 3. 菜单与全屏放大弹窗可交互（Escape 关闭）
+  await svgWrap.hover();
+  await svgWrap.getByRole('button', { name: '预览选项' }).click();
+  await expect(page.getByRole('menu', { name: '预览操作菜单' })).toContainText('并排对比');
+  await page.keyboard.press('Escape');
+  await svgWrap.getByRole('button', { name: '放大预览' }).click();
+  await expect(page.getByRole('dialog', { name: 'SVG 全屏预览' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'SVG 全屏预览' })).toHaveCount(0);
+});
