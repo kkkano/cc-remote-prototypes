@@ -1,16 +1,22 @@
 // Kettu 风格结构化多步提问卡片（AskUserQuestion）：编号大卡片选项 + 选中态蓝底 + 暖狐橙主操作按钮。
-import { useState } from 'react';
+import { useState, type Ref } from 'react';
 import type { AgentKind, QuestionItem } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import { AgentMark } from '../ui/Icons.tsx';
 
 export function QuestionCard({
   sid,
+  pendingId,
+  anchor,
+  disabled,
   agent,
   model,
   questions,
 }: {
   sid: string;
+  pendingId: string;
+  anchor: Ref<HTMLDivElement>;
+  disabled: boolean;
   agent: AgentKind;
   model?: string | null;
   questions: QuestionItem[];
@@ -19,7 +25,8 @@ export function QuestionCard({
   const [picked, setPicked] = useState<number[][]>(() => questions.map(() => [0]));
   const [customs, setCustoms] = useState<string[]>(() => questions.map(() => ''));
   const [useCustom, setUseCustom] = useState<boolean[]>(() => questions.map(() => false));
-  const [busy, setBusy] = useState(false);
+  const [submitting, setBusy] = useState(false);
+  const busy = submitting || disabled;
 
   const q = questions[step] ?? questions[0]!;
   const multi = !!q.multiSelect;
@@ -48,7 +55,7 @@ export function QuestionCard({
         indexes: useCustom[i] ? [] : (picked[i] ?? [0]),
         ...(useCustom[i] && customs[i]?.trim() ? { custom: customs[i]!.trim() } : {}),
       }));
-      await conn.answer(sid, payload);
+      await conn.answer(sid, pendingId, payload);
     } catch (e) {
       conn.notify('error', (e as Error).message);
       setBusy(false);
@@ -95,6 +102,7 @@ export function QuestionCard({
             <button
               type="button"
               className="q-custom-trigger"
+              disabled={busy}
               onClick={() => setUseCustom((arr) => arr.map((v, i) => (i === step ? true : v)))}
             >
               <span className="q-opt-title">{q.options.length + 1}. 其他（自行输入）</span>
@@ -103,6 +111,7 @@ export function QuestionCard({
               <input
                 type="text"
                 className="q-custom-input"
+                disabled={busy}
                 value={curCustom}
                 placeholder="输入你的想法…"
                 autoFocus
@@ -113,7 +122,7 @@ export function QuestionCard({
         )}
       </div>
 
-      <div className="q-foot">
+      <div className="q-foot" ref={anchor}>
         {step > 0 && (
           <button type="button" className="q-back-btn" disabled={busy} onClick={() => setStep((s) => s - 1)}>
             上一题
@@ -122,13 +131,14 @@ export function QuestionCard({
         <button
           type="button"
           className="q-next-btn"
+          data-haptic={isLast ? 'commit' : undefined}
           disabled={busy || !canProceed}
           onClick={() => {
             if (!isLast) setStep((s) => s + 1);
             else void submitAll();
           }}
         >
-          {busy ? '提交中…' : isLast ? '提交回答' : '下一题 →'}
+          {submitting ? '提交中…' : isLast ? '提交回答' : '下一题 →'}
         </button>
       </div>
     </div>

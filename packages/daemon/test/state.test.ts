@@ -33,6 +33,19 @@ const info = (sid: string, extra: Partial<SessionInfo> = {}): SessionInfo => ({
 });
 
 describe('state.json', () => {
+  it('v1 存档省略待办与交互锁，重启保留确定结果和任务身份', () => {
+    const f = join(tmp(), 'state.json');
+    const before = info('a', { state: 'needs_confirm', taskTitle: '任务标题', turn: { id: 't', startedAt: 1, outcome: 'active' },
+      pending: { id: 'x', kind: 'approval', title: 'private', detail: 'private', tool: 'edit', createdAt: 2 },
+      interaction: { pendingId: 'x', status: 'uncertain' }, transient: 'retrying' });
+    const done = info('b', { turn: { id: 'u', startedAt: 3, endedAt: 4, outcome: 'completed' }, lastPreview: '完成' });
+    saveState(f, { version: 1, sessions: [before, done].map((entry) => ({ info: entry, pid: 1, runDir: '' })), quotas: [] });
+    const saved = loadState(f);
+    expect(JSON.stringify(saved)).not.toMatch(/private|interaction|pending|transient/);
+    const { sessions } = restoreSessions(saved.sessions, 6);
+    expect(sessions[0]?.info).toMatchObject({ interrupted: true, taskTitle: '任务标题', turn: { outcome: 'unknown' } });
+    expect(sessions[1]?.info).toMatchObject({ turn: done.turn, lastPreview: '完成' });
+  });
   it('原子写入后能读回；损坏的文件另存并从空开始', () => {
     const dir = tmp();
     const f = join(dir, 'state.json');

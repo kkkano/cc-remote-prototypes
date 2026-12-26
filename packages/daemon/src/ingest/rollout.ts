@@ -1,9 +1,10 @@
 // 跟踪 codex 的 rollout 文件（CODEX_HOME/sessions/YYYY/MM/DD/rollout-<本地时间>-<会话 id>.jsonl）。
-// codex 在第一次提交提示词时才创建文件；恢复（codex resume <id>）时接着写同一个文件（docs/spikes.md M6）。
+// codex 在第一次提交提示词时才创建文件，恢复（codex resume <id>）时接着写同一个文件。
 // 新会话：轮询当天前后的目录，按 session_meta 的 cwd 和创建时间认领；恢复：按文件名里的会话 id 找。
 import { EventEmitter } from 'node:events';
 import { closeSync, existsSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { extractCodexUserText } from './thread.ts';
 
 export interface RolloutLine {
   timestamp?: string;
@@ -32,6 +33,28 @@ export class RolloutRegistry {
 export interface RolloutEvents {
   line: [RolloutLine, boolean];
   file: [string];
+  ambiguous: [];
+}
+
+/** 用真实首条输入核实归属，跳过系统注入的上下文。 */
+function firstUser(file: string, header: string): string {
+  const fd = openSync(file, 'r');
+  try {
+    const bytes = Buffer.alloc(512 << 10);
+    const n = readSync(fd, bytes, 0, bytes.length, Buffer.byteLength(header) + 1);
+    for (const raw of bytes.toString('utf8', 0, n).split('\n').slice(0, -1)) {
+      if (!raw.trim()) continue;
+      const line = JSON.parse(raw) as RolloutLine;
+      const p = line.payload;
+      if (line.type === 'response_item' && p?.type === 'message' && p.role === 'user') {
+        const text = extractCodexUserText(p);
+        if (text) return text.replace(/\r\n/g, '\n');
+      }
+    }
+    return '';
+  } finally {
+    closeSync(fd);
+  }
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -106,6 +129,8 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
   private timer: NodeJS.Timeout | null = null;
   private readonly ignored = new Set<string>();
   private discoverSince: number;
+  private readyAt?: number;
+  private firstPrompt?: string;
 
   constructor(private readonly o: RolloutTailOptions) {
     super();
@@ -120,6 +145,14 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
     return this.discoverSince;
   }
 
+  markReady(): void {
+    this.readyAt ??= Date.now();
+  }
+
+  expectPrompt(text: string): void {
+    if (!this.file) this.firstPrompt ??= text.trim().replace(/\r\n/g, '\n');
+  }
+
   /** 发送 /new 开启全新 Codex 对话时，忽略旧 rollout 并重新发现新文件 */
   resetForNewSession(now = Date.now()): void {
     if (this.file) {
@@ -130,6 +163,8 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
     this.offset = 0;
     this.rest = Buffer.alloc(0);
     this.discoverSince = now - 1000;
+    this.firstPrompt = undefined;
+    this.readyAt = undefined;
     this.o.resumeId = null;
     this.o.registry.pending.add(this);
   }
@@ -158,6 +193,7 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
 
   private attach(file: string, replay: boolean): void {
     this.file = file;
+    this.firstPrompt = undefined;
     this.o.registry.claimed.add(file);
     this.o.registry.pending.delete(this);
     this.emit('file', file);
@@ -194,11 +230,38 @@ export class RolloutTail extends EventEmitter<RolloutEvents> {
           const meta = JSON.parse(first) as RolloutLine;
           const p = meta.payload ?? {};
           if (meta.type !== 'session_meta' || typeof p.cwd !== 'string' || normPath(p.cwd) !== want) continue;
-          // session_meta.timestamp 是 codex 启动后创建会话（线程）的时间，一定晚于我们启动进程的时间。
-          // 同一目录同时有多个会话在等：文件归启动时间不晚于它、且最晚启动的那个
+          if (p.source === 'subagent' || (p.source && typeof p.source === 'object' && 'subagent' in p.source)) continue;
           const created = Date.parse(String(p.timestamp ?? meta.timestamp ?? ''));
           if (!Number.isFinite(created) || created < since) continue;
-          if ([...pending].some((t) => t !== this && this.sameTarget(t) && t.since <= created && t.since > since)) continue;
+          const candidates = [...pending].filter((t) => t.since <= created && this.sameTarget(t));
+          // 部分版本在提交时才写入时间戳。同一目录下优先核对原文，时间窗只用于没有提交记录的终端输入。
+          if (candidates.some((t) => t.firstPrompt)) {
+            const prompt = firstUser(f, first);
+            if (!prompt) continue;
+            const matches = candidates.filter((t) => t.firstPrompt === prompt);
+            if (matches.length > 1) {
+              // 另一个进程退出后，这份文件的归属也不会变得更明确。
+              for (const t of candidates) {
+                t.ignored.add(f);
+                t.emit('ambiguous');
+              }
+              continue;
+            }
+            if (matches.length === 1 && matches[0] !== this) continue;
+            if (this.firstPrompt && this.firstPrompt !== prompt) {
+              this.ignored.add(f);
+              this.emit('ambiguous');
+              continue;
+            }
+          }
+          if (!this.firstPrompt && candidates.length > 1) {
+            const inWindow = candidates.filter((t) => !t.readyAt || created <= t.readyAt);
+            if (inWindow.length !== 1 || !p.timestamp) {
+              this.emit('ambiguous');
+              continue;
+            }
+            if (inWindow[0] !== this) continue;
+          }
           this.offset = 0;
           this.attach(f, false);
           return;

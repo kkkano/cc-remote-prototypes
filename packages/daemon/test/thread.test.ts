@@ -65,6 +65,45 @@ describe('TranscriptTail', () => {
 });
 
 describe('ThreadStore 结构化流与待办卡片', () => {
+  it('Claude 长输出只在展开时读取全文，同一调用的后续回填替换旧引用', () => {
+    const store = new ThreadStore('claude', '/work');
+    const call = { tool_use_id: 'bash-1', tool_name: 'Bash' };
+    const long = '首行\n' + '测试输出\n'.repeat(1800) + '末尾标记';
+    store.ingestClaudeHook({ ...call, hook_event_name: 'PreToolUse', tool_input: { command: 'pnpm test' } }, 100);
+    const item = store.ingestClaudeHook({ ...call, hook_event_name: 'PostToolUse', tool_response: { stdout: long } }, 200).changed[0];
+    if (item?.kind !== 'tool' || !item.outputRef) throw new Error('缺少长输出引用');
+    expect(item.output).toContain('已截断');
+    expect(JSON.stringify(store.snapshot())).not.toContain('末尾标记');
+    expect(store.toolOutput(item.outputRef)).toBe(long);
+    const next = store.ingestClaudeLine({
+      type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: '核实后的短输出' }] },
+    }, 300).changed[0];
+    expect(next).toMatchObject({ kind: 'tool', output: '核实后的短输出' });
+    expect(next).not.toHaveProperty('outputRef');
+    expect(store.toolOutput(item.outputRef)).toBeUndefined();
+  });
+
+  it('Codex 按全文读取尾部退出码，缓存逐个淘汰，超限单条明确提示', () => {
+    const store = new ThreadStore('codex', '/work');
+    const execute = (callId: string, output: string) => {
+      store.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: callId, arguments: { cmd: 'pnpm test' } } });
+      const item = store.ingestCodexLine({ type: 'response_item', payload: { type: 'function_call_output', call_id: callId, output } }).changed[0];
+      if (item?.kind !== 'tool') throw new Error('缺少工具步骤');
+      return item;
+    };
+    const long = 'a'.repeat(1024 * 1024) + '\n[exit code: 2]';
+    const first = execute('a', long);
+    expect(first).toMatchObject({ status: 'error', exitCode: 2 });
+    expect(first.output).not.toContain('[exit code: 2]');
+    expect(store.toolOutput(first.outputRef!)).toBe(long);
+    const second = execute('b', long);
+    expect(store.toolOutput(first.outputRef!)).toBeUndefined();
+    const oversized = execute('c', long + long);
+    expect(oversized.output).toContain('超过缓存上限');
+    expect(oversized.outputRef).toBeUndefined();
+    expect(store.toolOutput(second.outputRef!)).toBe(long);
+  });
+
   it('Claude transcript + hooks 去重合并，Edit 生成 Diff，AskUserQuestion 生成提问卡', () => {
     const store = new ThreadStore('claude', '/work');
     // 先由 UserPromptSubmit 乐观写入

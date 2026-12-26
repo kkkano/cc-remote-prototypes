@@ -35,29 +35,33 @@ function minutes(ms: number): string {
 }
 
 /** 状态变化 → 要不要推、推什么。纯函数，方便测试。 */
-export function decide(prev: SessionState | undefined, info: SessionInfo, runningSince: number | null, now: number, longTaskMs: number): Omit<PushMessage, 'sid' | 'path'> | null {
+export function decide(prev: SessionState | undefined, info: SessionInfo, previousId: string | null, now: number, longTaskMs: number): Omit<PushMessage, 'sid' | 'path'> | null {
   const s = info.state;
-  if (s === prev) return null;
-  const name = info.title || info.cwd;
-  if (s === 'needs_confirm') return { kind: 'confirm', title: `需要确认：${name}`, body: info.activity ? `${info.activity} 在等你批准` : '电脑上的会话在等你批准' };
-  if (s === 'idle' && prev === 'running' && runningSince !== null && now - runningSince >= longTaskMs) {
-    return { kind: 'done', title: `任务完成：${name}`, body: `跑了 ${minutes(now - runningSince)}，等你回复` };
+  const name = info.title || '会话';
+  const turn = info.turn;
+  if (s === 'needs_confirm' && (prev !== s || (info.pending && info.pending.id !== previousId))) {
+    if (info.pending?.kind === 'question') return { kind: 'confirm', title: `需要回答：${name}`, body: '打开会话回答问题' };
+    return { kind: 'confirm', title: `需要确认：${name}`, body: '打开会话核对待办' };
   }
+  if (s === 'idle' && turn?.outcome === 'completed' && turn.id !== previousId && turn.endedAt != null && turn.endedAt - turn.startedAt >= longTaskMs) {
+    return { kind: 'done', title: `本轮已完成：${name}`, body: `耗时${minutes(turn.endedAt - turn.startedAt)}，打开查看结果` };
+  }
+  if (s === prev && !(s === 'error' && turn && turn.id !== previousId)) return null;
   if (s === 'limited') {
     const l = info.limit;
     const left = l?.resetsAt ? l.resetsAt * 1000 - now : null;
     const when = left && left > 0 ? `约 ${minutes(left)}后恢复` : '额度恢复时间未知';
-    const plan =
-      l?.resumeAt == null ? (l?.reason ? `，${l.reason}` : '') : l.strategy === 'fallback' ? `，${minutes(l.resumeAt * 1000 - now)}后换 ${l.fallback} 接着跑` : '，到时自动继续';
+    const plan = l?.resumeAt == null ? '' : `，约${minutes(l.resumeAt * 1000 - now)}后续跑`;
     return { kind: 'limited', title: `额度用尽：${name}`, body: when + plan };
   }
-  if (s === 'error') return { kind: 'error', title: `出错：${name}`, body: info.activity ?? '会话出错了，打开看看' };
+  if (s === 'error') return { kind: 'error', title: `执行失败：${name}`, body: '打开会话查看原因' };
   return null;
 }
 
 export class Notifier {
   private readonly prev = new Map<string, SessionState>();
-  private readonly runningSince = new Map<string, number>();
+  private readonly lastResult = new Map<string, string>();
+  private readonly lastPending = new Map<string, string>();
   private readonly lastSent = new Map<string, number>();
 
   constructor(private readonly o: NotifierOptions) {}
@@ -69,28 +73,20 @@ export class Notifier {
   /** 每次会话信息变化后调用（info 是合并后的完整信息） */
   onSession(info: SessionInfo, now = Date.now()): void {
     const prev = this.prev.get(info.sid);
-    if (info.state === prev) return;
     this.prev.set(info.sid, info.state);
-    const since = this.runningSince.get(info.sid) ?? null;
-    if (info.state === 'running') {
-      if (since === null) this.runningSince.set(info.sid, now);
-    } else if (info.state !== 'needs_confirm') this.runningSince.delete(info.sid); // 确认之后继续算同一次任务
+    const previousId = (info.state === 'needs_confirm' ? this.lastPending : this.lastResult).get(info.sid) ?? null;
+    if (info.pending) this.lastPending.set(info.sid, info.pending.id);
+    if (info.turn && ['completed', 'failed', 'interrupted'].includes(info.turn.outcome)) this.lastResult.set(info.sid, info.turn.id);
     if (prev === undefined && info.state !== 'needs_confirm') return; // 刚登记的会话（含恢复）不推
-    const d = decide(prev, info, since, now, this.o.longTaskMs);
+    const d = decide(prev, info, previousId, now, this.o.longTaskMs);
     if (d) this.push(info, d, now);
   }
 
   /** 进程退出：不是用户要求结束、也不是 claude 自己正常退出时推送 */
   onExit(info: SessionInfo, unexpected: boolean, now = Date.now()): void {
     this.prev.set(info.sid, 'exited');
-    this.runningSince.delete(info.sid);
     if (!unexpected) return;
-    this.push(info, { kind: 'exited', title: `会话意外退出：${info.title || info.cwd}`, body: `退出码 ${info.exitCode ?? '未知'}，可以在首页恢复` }, now);
-  }
-
-  /** 用户自己打断的任务，回到等你回复时不推"任务完成" */
-  interrupted(sid: string): void {
-    this.runningSince.delete(sid);
+    this.push(info, { kind: 'exited', title: `会话意外退出：${info.title || '会话'}`, body: `退出码 ${info.exitCode ?? '未知'}，可以在首页恢复` }, now);
   }
 
   /** 其他模块的推送（如额度续跑结果），同样受静音和节流约束 */
@@ -102,17 +98,17 @@ export class Notifier {
   attach(mgr: SessionManager): void {
     mgr.on('added', (info) => this.onSession(info));
     mgr.on('session', ({ sid, patch }) => {
-      const info = patch.state ? mgr.get(sid) : undefined;
+      const info = patch.state || 'turn' in patch || 'pending' in patch ? mgr.get(sid) : undefined;
       if (info && info.state !== 'exited') this.onSession(info);
     });
-    mgr.on('interrupted', (sid) => this.interrupted(sid));
     mgr.on('exit', ({ info, unexpected }) => this.onExit(info, unexpected));
     mgr.on('removed', (sid) => this.forget(sid));
   }
 
   forget(sid: string): void {
     this.prev.delete(sid);
-    this.runningSince.delete(sid);
+    this.lastResult.delete(sid);
+    this.lastPending.delete(sid);
     for (const k of this.lastSent.keys()) if (k.startsWith(`${sid}:`)) this.lastSent.delete(k);
   }
 
@@ -135,7 +131,7 @@ export class Notifier {
           return { channel: c.name, ok: true };
         } catch (e) {
           const error = String((e as Error).message ?? e);
-          this.o.log.warn('push.failed', { channel: c.name, kind: m.kind, err: error });
+          this.o.log.warn('push.failed', { channel: c.name, kind: m.kind });
           return { channel: c.name, ok: false, error };
         }
       }),

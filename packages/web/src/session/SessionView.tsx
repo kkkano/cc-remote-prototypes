@@ -1,20 +1,20 @@
-// Kettu 风格黑白极简会话详情页：默认结构化对话流（Markdown、工具时间线、内联审批白卡、多步提问卡）+ 原始终端兜底。
+// 会话详情页：结构化对话流、内联审批和原始终端。
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type { LimitInfo, LimitStrategy, SessionInfo } from '@ccremote/protocol';
 import { conn, useConn } from '../lib/conn.ts';
 import { isInteractiveSlashCommand } from '../lib/commands.ts';
-import { STATE_LABEL } from '../lib/labels.ts';
+import { attentionCount, canRespond, orderedTasks, taskGroup, taskStatus, taskTitles, unread } from '../lib/tasks.ts';
 import { limitPlanText } from '../lib/limit.ts';
-import { clock, hms, useNow } from '../lib/time.ts';
+import { ago, clock, hms, useNow } from '../lib/time.ts';
 import { setViewPrefs, useViewPrefs, type DockMode, type KeysMode, type SessionViewMode } from '../lib/viewPrefs.ts';
 import { ButtonsEditor } from '../settings/ButtonsEditor.tsx';
-import { IconBack, IconChat, IconChevronDown, IconMore, IconTerminal } from '../ui/Icons.tsx';
+import { AgentMark, IconBack, IconChat, IconCheck, IconChevronDown, IconMore, IconTerminal } from '../ui/Icons.tsx';
 import { Sheet } from '../ui/Sheet.tsx';
 import { Composer } from './Composer.tsx';
 import { Dock } from './Dock.tsx';
 import { SideChatPanel } from './SideChatPanel.tsx';
 import { TermComposer } from './TermComposer.tsx';
-import { ThreadView, fallbackApprovalPrompt } from './ThreadView.tsx';
+import { ThreadView } from './ThreadView.tsx';
 
 const TerminalPane = lazy(() => import('./TerminalPane.tsx').then((m) => ({ default: m.TerminalPane })));
 
@@ -24,8 +24,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
   const st = useConn();
   const now = useNow();
   const view = useViewPrefs();
-  const [viewMode, setViewMode] = useState<SessionViewMode>(view.defaultView);
+  const [viewMode, setViewMode] = useState<SessionViewMode>(location.hash === `#/s/${session.sid}/term` ? 'term' : view.defaultView);
   const [termHint, setTermHint] = useState<string | null>(null);
+  const [switcher, setSwitcher] = useState(false);
   const [menu, setMenu] = useState(false);
   const [panel, setPanel] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -33,6 +34,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
   const [termChoosing, setTermChoosing] = useState(false);
   const [sideVisible, setSideVisible] = useState(false);
   const [sideExpanded, setSideExpanded] = useState(true);
+  const [taking, setTaking] = useState(false);
 
   const onSlashSent = (value: string) => {
     if (viewMode === 'thread' && isInteractiveSlashCommand(value)) {
@@ -42,6 +44,30 @@ export function SessionView({ session }: { session: SessionInfo }) {
   };
 
   const sid = session.sid;
+  const control = st.controls[sid];
+  const observing = control?.mine === false;
+  const editing = !!control?.draft && control.mine;
+  useEffect(() => {
+    if (observing || editing) {
+      setPanel(false);
+      setModelOpen(false);
+      setTyping(false);
+    }
+    if (editing) {
+      setTermHint(null);
+      setViewMode('term');
+    }
+  }, [observing, editing]);
+  const take = async () => {
+    setTaking(true);
+    try {
+      await conn.request('control.take', { sid }, 15_000);
+    } catch (err) {
+      conn.notify('error', (err as Error).message);
+    } finally {
+      setTaking(false);
+    }
+  };
   const items = st.threads[sid] ?? [];
   const side = st.sides[sid];
   const profile = st.profiles.find((p) => p.name === session.profile);
@@ -70,8 +96,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
     prevSideOpen.current = isOpen;
   }, [side?.open, side?.messages.length]);
 
-  // 全局待处理会话数（对齐 Kettu 顶栏标题旁的橙色数字角标）
-  const attentionCount = st.sessions.filter((s) => s.state === 'needs_confirm' || s.state === 'error').length;
+  const count = attentionCount(st.sessions, st.readTurns);
+  const titles = taskTitles(st.sessions);
+  const project = [session.taskTitle && session.title, session.branch].filter(Boolean).join(' · ');
 
   // 始终订阅结构化对话流；仅在切到原始终端时才在 TerminalPane 挂载 xterm 并订阅终端字节流
   useEffect(() => conn.attachThread(sid), [sid]);
@@ -83,32 +110,34 @@ export function SessionView({ session }: { session: SessionInfo }) {
     else typingTimer.current = window.setTimeout(() => setTyping(false), TYPING_RELEASE_MS);
   };
 
-  const activeApproval = session.pending?.kind === 'approval' ? session.pending : fallbackApprovalPrompt(session);
+  const activeApproval = session.pending?.kind === 'approval' && canRespond(session, st.capabilities);
 
   return (
     <div className="session k-session">
       <header className="bar-top k-session-bar">
         <a className="k-circle-btn back" href="#/" aria-label="返回会话列表">
           <IconBack size={19} />
+          {count > 0 && <span className="k-title-badge" aria-label={`${count} 项待处理`}>{count > 9 ? '9+' : count}</span>}
         </a>
-        <button type="button" className="title k-title-btn" onClick={() => setMenu(true)} aria-label="会话标题与详情">
+        <button
+          type="button"
+          className="title k-title-btn"
+          onClick={() => setSwitcher(true)}
+          aria-label="切换最近会话"
+          aria-expanded={switcher}
+        >
           <span className="k-title-line">
-            {attentionCount > 0 && (
-              <span className="k-title-badge" aria-label={`${attentionCount} 项待处理`}>
-                {attentionCount}
-              </span>
-            )}
-            <b className="truncate">{session.title}</b>
+            <b className="truncate">{titles.get(sid)}</b>
             <span className="k-title-chev" aria-hidden="true">
-              <IconChevronDown size={13} />
+              <IconChevronDown size={16} />
             </span>
           </span>
           <span className="sub">
-            <span className={`st st-${session.state}`}>{STATE_LABEL[session.state]}</span>
-            {session.branch && (
+            <span className={`st st-${session.state}`} data-outcome={session.turn?.outcome}>{taskStatus(session)}</span>
+            {project && (
               <>
                 <span className="sub-sep" aria-hidden="true">·</span>
-                <span className="truncate">{session.branch}</span>
+                <span className="truncate" title={session.cwd}>{project}</span>
               </>
             )}
             {session.muted && (
@@ -124,6 +153,28 @@ export function SessionView({ session }: { session: SessionInfo }) {
         </button>
       </header>
 
+      {control && session.state !== 'exited' && (
+        <div className="control-bar" role="status">
+          {observing ? (
+            <>
+              <span>{control.owner === 'terminal' ? '电脑操作中' : control.owner ? '其他设备操作中' : '等待接手'} · 只读</span>
+              <button type="button" disabled={taking || !st.threadReady.has(sid) || !conn.synced(sid)} onClick={() => void take()}>{taking ? '接手中…' : '接手操作'}</button>
+            </>
+          ) : editing ? (
+            <>
+              <span>终端有未提交的输入</span>
+              {viewMode === 'thread' ? (
+                <button type="button" onClick={() => setViewMode('term')}>查看输入</button>
+              ) : (
+                <>
+                  <button type="button" className="secondary" disabled={!st.termReady.has(sid)} onClick={() => conn.send('term.input', { sid, data: '\x15' })}>清行 Ctrl+U</button>
+                  <button type="button" disabled={!st.termReady.has(sid)} onClick={() => conn.send('term.input', { sid, data: '\r' })}>回车</button>
+                </>
+              )}
+            </>
+          ) : <span>本机操作中 · 电脑可按 Ctrl+G 接回</span>}
+        </div>
+      )}
       <LimitBar session={session} now={now} />
 
       {viewMode === 'term' ? (
@@ -144,7 +195,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
               )}
             </span>
             <span className="term-return-actions">
-              {termHint === '/diff' && session.agent === 'codex' && (
+              {!observing && termHint === '/diff' && session.agent === 'codex' && (
                 <button
                   type="button"
                   className="term-return-btn"
@@ -180,6 +231,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
           items={items}
           now={now}
           connStatus={st.status}
+          covered={switcher || menu || modelOpen || panel || (!observing && sideVisible && sideExpanded)}
           onOpenTerminal={() => {
             setTermHint(null);
             setViewMode('term');
@@ -187,7 +239,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
         />
       )}
 
-      <div className={`controls${viewMode === 'term' ? ' controls-term' : ''}`}>
+      {!observing && (!editing || viewMode === 'term') && <div className={`controls${viewMode === 'term' ? ' controls-term' : ''}`}>
         <Dock
           session={session}
           profile={profile}
@@ -204,6 +256,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
         {viewMode === 'term' ? (
           <TermComposer
             session={session}
+            editing={editing}
             side={side}
             choosing={termChoosing}
             onCommands={() => setPanel(true)}
@@ -227,7 +280,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
               quotaGroups={activeQuotaGroups}
               quotas={st.quotas}
               now={now}
-              onCommands={view.dock === 'panel' || viewMode === 'thread' ? () => setPanel(true) : undefined}
+              onCommands={() => setPanel(true)}
               onOpenModel={() => setModelOpen(true)}
               onOpenSide={() => {
                 setSideVisible(true);
@@ -241,7 +294,20 @@ export function SessionView({ session }: { session: SessionInfo }) {
             />
           </>
         )}
-      </div>
+      </div>}
+
+      {switcher && (
+        <SessionSwitcherSheet
+          sessions={st.sessions}
+          currentSid={session.sid}
+          now={now}
+          onPick={(targetSid) => {
+            setSwitcher(false);
+            if (targetSid !== session.sid) location.hash = `#/s/${targetSid}`;
+          }}
+          onClose={() => setSwitcher(false)}
+        />
+      )}
 
       {menu && (
         <SessionMenu
@@ -259,8 +325,88 @@ export function SessionView({ session }: { session: SessionInfo }) {
   );
 }
 
+function SessionSwitcherSheet({
+  sessions,
+  currentSid,
+  now,
+  onPick,
+  onClose,
+}: {
+  sessions: SessionInfo[];
+  currentSid: string;
+  now: number;
+  onPick: (sid: string) => void;
+  onClose: () => void;
+}) {
+  const { readTurns } = useConn();
+  const titles = taskTitles(sessions);
+  const sorted = orderedTasks(sessions, readTurns).filter((s) => !s.interrupted);
+
+  return (
+    <Sheet title="切换最近会话" onClose={onClose}>
+      <div className="switcher-list" role="listbox" aria-label="最近会话列表">
+        {sorted.map((s) => {
+          const active = s.sid === currentSid;
+          const attention = taskGroup(s, readTurns) === 0;
+          return (
+            <button
+              key={s.sid}
+              type="button"
+              role="option"
+              aria-selected={active}
+              className={`row switcher-row${active ? ' current' : ''}${attention ? ' attention' : ''}`}
+              onClick={() => onPick(s.sid)}
+            >
+              <span className="switcher-mark">
+                <AgentMark agent={s.agent} model={s.model} size={18} />
+                {attention && <span className="switcher-alert-dot" aria-hidden="true" />}
+              </span>
+              <span className="stack">
+                <span className="switcher-top">
+                  {unread(s, readTurns) && <span className="task-unread" aria-label="未读结果" />}
+                  <span className="t truncate">{titles.get(s.sid)}</span>
+                  <span className="meta">{ago(s.lastEventAt, now)}</span>
+                </span>
+                <span className="d switcher-sub truncate">
+                  <span className={`st st-${s.state}`}>{taskStatus(s)}</span>
+                  {s.branch && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="mono">{s.branch}</span>
+                    </>
+                  )}
+                  {s.activity && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">{s.activity}</span>
+                    </>
+                  )}
+                </span>
+              </span>
+              {active && (
+                <span className="switcher-check" aria-label="当前会话">
+                  <IconCheck size={15} />
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="switcher-foot">
+        <a
+          className="switcher-all-link"
+          href="#/"
+          onClick={onClose}
+        >
+          查看全部会话与新建 →
+        </a>
+      </div>
+    </Sheet>
+  );
+}
+
 const DOCK_OPTIONS: { v: DockMode; t: string; d: string }[] = [
-  { v: 'panel', t: '收进盾牌按钮', d: '点输入框左下角盾牌打开权限与命令面板' },
+  { v: 'panel', t: '收进工具菜单', d: '点输入框旁的加号，选择权限与快捷命令' },
   { v: 'row', t: '终端模式常驻一行', d: '切到原始终端时在输入框上方常驻' },
 ];
 const KEYS_OPTIONS: { v: KeysMode; t: string; d: string }[] = [
@@ -309,6 +455,7 @@ function SessionMenu({
         <button
           type="button"
           className={session.muted ? 'row mute on' : 'row mute'}
+          disabled={!conn.ready(session.sid)}
           aria-pressed={!!session.muted}
           aria-label={session.muted ? '这个会话的通知已静音，点一下恢复' : '静音这个会话的通知'}
           onClick={() => conn.send('mute', { sid: session.sid, muted: !session.muted })}
@@ -377,8 +524,9 @@ function SessionMenu({
           <button
             type="button"
             className="row danger-row"
+            disabled={!conn.ready(session.sid)}
             onClick={() => {
-              if (confirm(`结束会话「${session.title}」？稍后仍可从首页恢复。`)) {
+              if (confirm(`结束会话「${session.taskTitle || session.title}」？稍后仍可从首页恢复。`)) {
                 conn.send('stop', { sid: session.sid });
                 onClose();
               }
@@ -441,7 +589,7 @@ function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
               type="button"
               role="radio"
               aria-checked={!l.cancelled && l.strategy === s.id}
-              disabled={busy}
+              disabled={busy || !conn.ready(session.sid)}
               onClick={() => void call('limit.policy', { strategy: s.id })}
             >
               {s.label(l)}
@@ -449,7 +597,7 @@ function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
           ))}
         </div>
         {!l.cancelled && (
-          <button type="button" className="limit-cancel" disabled={busy} onClick={() => void call('limit.cancel', {})}>
+          <button type="button" className="limit-cancel" disabled={busy || !conn.ready(session.sid) || conn.state.controls[session.sid]?.draft} onClick={() => void call('limit.cancel', {})}>
             取消
           </button>
         )}

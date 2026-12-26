@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "pnpm --filter cc-remote dev",
     "dev:web": "pnpm --filter @ccremote/web dev",
+    "trial": "node --import tsx e2e/trial.ts",
     "build": "pnpm --filter @ccremote/web build && pnpm --filter cc-remote build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",

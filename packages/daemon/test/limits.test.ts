@@ -196,6 +196,7 @@ describe('fake-claude 额度续跑', () => {
     prompt(r, sid, 'go LIMIT AUTO');
     await until(() => r.manager.get(sid)?.state === 'limited', 10000, 'limited');
     const l = await until(() => (r.manager.get(sid)?.limit?.resumeAt ? r.manager.get(sid)!.limit : null), 10000, 'resumeAt');
+    const turnId = r.manager.get(sid)!.turn!.id;
     expect(l.strategy).toBe('wait');
     expect(r.awake.at(-1)).toBe(true);
     await until(() => (r.screen.get(sid) ?? '').includes('echo: continue (auto)'), 10000, 'official auto continue');
@@ -204,6 +205,7 @@ describe('fake-claude 额度续跑', () => {
     await new Promise((res) => setTimeout(res, 1500));
     expect(readFileSync(inputLog, 'utf8')).not.toContain('继续');
     expect(r.notes).toEqual([]);
+    expect(r.manager.get(sid)?.turn).toMatchObject({ id: turnId, outcome: 'completed' });
     expect(r.awake.at(-1)).toBe(false);
   }, 30000);
 
@@ -211,10 +213,12 @@ describe('fake-claude 额度续跑', () => {
     const sid = await launch(r, 'fake', home);
     prompt(r, sid, 'go LIMIT');
     await until(() => r.manager.get(sid)?.limit?.resumeAt, 10000, 'resumeAt');
+    const turnId = r.manager.get(sid)!.turn!.id;
     await until(() => (r.screen.get(sid) ?? '').includes('echo: 继续'), 15000, 'resumed by daemon');
     expect(readFileSync(inputLog, 'utf8')).toContain('\x1b[200~继续\x1b[201~\r');
     await until(() => r.manager.get(sid)?.state === 'idle', 5000, 'idle');
     expect(r.manager.get(sid)!.limit).toBeNull();
+    expect(r.manager.get(sid)?.turn).toMatchObject({ id: turnId, outcome: 'completed' });
     expect(r.notes.at(-1)?.title).toContain('已自动续跑');
   }, 30000);
 
@@ -256,10 +260,14 @@ describe('fake-claude 额度续跑', () => {
     const agentSid = r.manager.get(sid)!.agentSessionId;
     prompt(r, sid, 'go LIMIT');
     await until(() => r.manager.get(sid)?.limit?.strategy === 'fallback', 10000, 'fallback planned');
+    const turnId = r.manager.get(sid)!.turn!.id;
     expect(r.manager.get(sid)!.limit!.fallback).toBe('fake');
     const next = await until(() => r.manager.list().find((s) => s.profile === 'fake' && s.agentSessionId === agentSid && s.state !== 'exited'), 15000, 'switched');
     await until(() => r.manager.get(sid) === undefined, 5000, 'old removed');
     await until(() => (r.screen.get(next.sid) ?? '').includes('echo: 继续'), 15000, 'continued on fallback');
+    await until(() => r.manager.get(next.sid)?.turn?.outcome === 'completed');
+    expect(next).toMatchObject({ taskId: sid, taskTitle: 'go LIMIT', turn: { id: turnId } });
+    expect(JSON.stringify(r.notes)).not.toContain('go LIMIT');
     expect(r.notes.at(-1)?.title).toContain('已换线路继续');
   }, 40000);
 
@@ -268,13 +276,17 @@ describe('fake-claude 额度续跑', () => {
     const p = [fakeProfile('fake', { config_dir: configDir, env, on_limit: fast })];
     const a = await rig(p, { stateFile });
     rigs.push(a);
+    a.limits.start();
     const sid = await launch(a, 'fake', home);
     const agentSid = a.manager.get(sid)!.agentSessionId;
     prompt(a, sid, 'go LIMIT');
     await until(() => a.manager.get(sid)?.state === 'limited', 10000, 'limited');
     // 等 statusLine 带来精确的恢复时间（5 秒后）
     await until(() => (a.manager.get(sid)?.limit?.resetsAt ?? Infinity) < Date.now() / 1000 + 60, 10000, 'precise resetsAt');
+    expect(a.awake.at(-1)).toBe(true);
+    a.limits.stop();
     a.manager.shutdown();
+    expect(a.awake.at(-1)).toBe(false);
 
     // 第二次启动：时钟已经过了续跑时间
     let clock = Date.now() + 3600_000;

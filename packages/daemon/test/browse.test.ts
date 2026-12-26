@@ -48,7 +48,13 @@ describe('按 Profile 浏览全部项目', () => {
     const dir = join(home, 'sessions', '2025', '01', '02');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `rollout-2025-01-02T01-02-03-${id}.jsonl`);
-    writeFileSync(file, [line({ type: 'session_meta', payload: { id, cwd, source, base_instructions: { text: '不应下发的系统提示词' } } }), line({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '恢复 Codex 项目' }] } })].join('\n'));
+    writeFileSync(file, [
+      line({ type: 'session_meta', payload: { id, cwd, source, base_instructions: { text: '不应下发的系统提示词' } } }),
+      line({ type: 'response_item', payload: { type: 'message', role: 'user', content: [
+        { type: 'input_text', text: '# AGENTS.md instructions\n<INSTRUCTIONS>注入的项目说明</INSTRUCTIONS>' },
+        { type: 'input_text', text: '恢复 Codex 项目' },
+      ] } }),
+    ].join('\n'));
     return file;
   };
 

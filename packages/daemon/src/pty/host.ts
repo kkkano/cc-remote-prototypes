@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import pty from 'node-pty';
+import type { IPty } from 'node-pty';
 import xtermHeadless from '@xterm/headless';
 import serializePkg from '@xterm/addon-serialize';
 import type { SpawnTarget } from '../launch/resolve.ts';
@@ -53,7 +53,7 @@ export class FrameRing {
   since(lastSeq: number): Frame[] | null {
     const first = this.frames[0];
     if (!first) return lastSeq === 0 ? [] : null;
-    if (lastSeq < first.seq - 1) return null;
+    if (lastSeq < first.seq - 1 || lastSeq > this.frames.at(-1)!.seq) return null;
     return this.frames.filter((f) => f.seq > lastSeq);
   }
 }
@@ -76,7 +76,7 @@ export interface PtyHostEvents {
 
 export class PtyHost extends EventEmitter<PtyHostEvents> {
   readonly pid: number;
-  private readonly proc: pty.IPty;
+  private readonly proc: IPty;
   private readonly term: InstanceType<typeof Terminal>;
   private readonly ser: InstanceType<typeof SerializeAddon>;
   private readonly ring: FrameRing;
@@ -99,6 +99,8 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
     this.ser = new SerializeAddon();
     this.term.loadAddon(this.ser);
     ensureSpawnHelperExecutable();
+    // 原生模块损坏时仍让 CLI 进入 doctor，给出修复步骤。
+    const pty: typeof import('node-pty') = createRequire(import.meta.url)('node-pty');
     this.proc = pty.spawn(opts.target.file, opts.target.args, {
       name: 'xterm-256color',
       cols: this.cols,
@@ -149,8 +151,9 @@ export class PtyHost extends EventEmitter<PtyHostEvents> {
   async snapshot(): Promise<{ seq: number; data: string; cols: number; rows: number }> {
     this.flush();
     const seq = this.seqNo;
-    await new Promise<void>((r) => this.term.write('', r));
-    return { seq, data: this.ser.serialize({ scrollback: 1000 }), cols: this.cols, rows: this.rows };
+    return new Promise((resolve) => this.term.write('', () => {
+      resolve({ seq, data: this.ser.serialize({ scrollback: 1000 }), cols: this.cols, rows: this.rows });
+    }));
   }
 
   /** 屏幕上的纯文本（测试和"复制最近一屏"用）。 */

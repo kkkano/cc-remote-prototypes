@@ -1,4 +1,9 @@
-import type { SessionState } from '@ccremote/protocol';
+import type { AgentKind, SessionState } from '@ccremote/protocol';
+
+export function agentLabel({ agent, model }: { agent: AgentKind; model?: string | null }) {
+  if (model && /gemini/i.test(model)) return 'Gemini';
+  return agent === 'codex' ? 'Codex' : 'Claude';
+}
 
 export const STATE_LABEL: Record<SessionState, string> = {
   starting: '启动中',

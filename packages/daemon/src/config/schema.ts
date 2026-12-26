@@ -1,4 +1,4 @@
-// config.yaml 与 profiles.yaml 的结构定义。见 docs/plan.md 6.1 节。
+// config.yaml 与 profiles.yaml 的结构定义。见 docs/remote-access.md 和 docs/profiles.md。
 import { z } from 'zod';
 
 export const SecretRef = z.string().regex(/^(file|env|keychain):.+/, '密钥引用必须以 file: / env: / keychain: 开头');

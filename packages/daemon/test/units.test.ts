@@ -1,11 +1,11 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { SessionInfo } from '@ccremote/protocol';
 import { KEY_BYTES, bracketedPaste } from '@ccremote/protocol';
 import { checkProfiles } from '../src/config/check.ts';
 import { importLaunchScript, parseEnvLine } from '../src/config/importer.ts';
-import { ConfigError, parseProfiles } from '../src/config/load.ts';
+import { ConfigError, loadAppConfig, loadProfiles, parseProfiles, phoneOrigin } from '../src/config/load.ts';
 import { redact, resolveSecret } from '../src/config/secrets.ts';
 import { FrameRing } from '../src/pty/host.ts';
 import { submitDelay } from '../src/server/server.ts';
@@ -14,7 +14,48 @@ import { INTERRUPT_WINDOW_MS, InterruptWatch, isInterruptKey } from '../src/stat
 import { activityOf, applyHook, applyStatusLine } from '../src/state/machine.ts';
 import { profile, tmp } from './helpers.ts';
 
+describe('config.yaml', () => {
+  it('手机地址按 HTTPS 源规范化，回环、路径和凭据不会被写进二维码或推送', () => {
+    expect(phoneOrigin('https://Mobile.example:443/')).toBe('https://mobile.example');
+    expect(phoneOrigin('https://mobile.example:7443')).toBe('https://mobile.example:7443');
+    for (const url of [undefined, 'http://mobile.example', 'https://127.0.0.1', 'https://[::1]', 'https://user@mobile.example', 'https://mobile.example/app', 'https://mobile.example/?private', 'https://mobile.example/#private']) {
+      expect(phoneOrigin(url)).toBeUndefined();
+    }
+  });
+});
+
 describe('profiles.yaml', () => {
+  it('没有配置和引擎时保留本机默认值，提示安装入口且不写配置', () => {
+    const dir = tmp();
+    const file = join(dir, 'profiles.yaml');
+    expect(loadAppConfig(join(dir, 'config.yaml'))).toMatchObject({ host: '127.0.0.1', port: 18765 });
+    expect(loadProfiles(file, { PATH: dir })).toEqual([]);
+    expect(checkProfiles([])).toMatchObject([{ level: 'error', text: expect.stringMatching(/claude.*codex.*exec/) }]);
+    expect(existsSync(file)).toBe(false);
+  });
+  it('仅 Codex、双引擎自动发现和显式多 Profile 分别使用正确的顺序与配置', () => {
+    const dir = tmp();
+    const file = join(dir, 'profiles.yaml');
+    const env = { PATH: dir };
+    const engine = (name: string) => writeFileSync(join(dir, process.platform === 'win32' ? `${name}.cmd` : name), '', { mode: 0o755 });
+    engine('codex');
+    const onlyCodex = loadProfiles(file, env);
+    expect(onlyCodex).toMatchObject([{ name: 'codex', agent: 'codex' }]);
+    expect(checkProfiles(onlyCodex, env).every((item) => item.level === 'ok')).toBe(true);
+    engine('claude');
+    writeFileSync(file, 'profiles: []');
+    expect(loadProfiles(file, env).map((p) => p.name)).toEqual(['claude', 'codex']);
+    const yaml = 'profiles:\n  - name: work\n    agent: codex\n  - name: personal\n    agent: codex\n    model: alternative\n';
+    writeFileSync(file, yaml);
+    expect(loadProfiles(file, env)).toMatchObject([{ name: 'work' }, { name: 'personal', model: 'alternative' }]);
+    expect(readFileSync(file, 'utf8')).toBe(yaml);
+  });
+  it('配置格式错误定位行号，不打印出错行的凭据', () => {
+    const file = join(tmp(), 'profiles.yaml');
+    writeFileSync(file, 'profiles: [private-example, ] invalid');
+    expect(() => loadProfiles(file)).toThrow(/第 1 行/);
+    expect(() => loadProfiles(file)).not.toThrow(/private-example/);
+  });
   it('解析默认值', () => {
     const [p] = parseProfiles('profiles:\n  - name: a\n');
     expect(p).toMatchObject({ name: 'a', agent: 'claude', args: [], env: {}, env_clear: [] });
@@ -43,6 +84,17 @@ describe('secrets', () => {
 });
 
 describe('profiles check', () => {
+  it('按启动时的 PATH 和 env_clear 检查，缺失的 shell 报错且不回显命令', () => {
+    const dir = tmp();
+    writeFileSync(join(dir, process.platform === 'win32' ? 'codex.cmd' : 'codex'), '', { mode: 0o755 });
+    const items = checkProfiles([
+      profile({ name: 'working', agent: 'codex', env: { PATH: dir } }),
+      profile({ name: 'cleared', agent: 'codex', env_clear: ['PATH'] }),
+      profile({ name: 'shell', shell: { type: 'sh', run: 'private-command' } }),
+    ], { PATH: dir });
+    expect(items.filter((i) => i.level === 'error').map((i) => i.profile)).toEqual(['cleared', 'shell']);
+    expect(JSON.stringify(items)).not.toContain('private-command');
+  });
   it('明文密钥告警、缺失密钥报错，不输出密钥值', () => {
     const items = checkProfiles(
       [profile({ name: 'p', exec: process.execPath, env: { ANTHROPIC_AUTH_TOKEN: 'sk-secretvalue123456', X: { secret: 'env:MISSING_X' } } })],

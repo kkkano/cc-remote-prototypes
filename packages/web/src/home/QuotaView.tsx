@@ -7,7 +7,7 @@ import { AgentMark } from '../ui/Icons.tsx';
 import { BottomNav } from './BottomNav.tsx';
 import { Gauge } from './Gauge.tsx';
 import { NewSessionSheet } from './NewSessionSheet.tsx';
-import { needsAttention } from './SessionCard.tsx';
+import { attentionCount, orderedTasks, taskTitles } from '../lib/tasks.ts';
 
 export function QuotaView() {
   const st = useConn();
@@ -15,8 +15,8 @@ export function QuotaView() {
   const [sheet, setSheet] = useState(false);
 
   const groups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id));
-  const limited = st.sessions.filter((s) => s.state === 'limited');
-  const attentionCount = st.sessions.filter((s) => needsAttention(s, now)).length;
+  const titles = taskTitles(st.sessions);
+  const limited = orderedTasks(st.sessions, st.readTurns).filter((s) => s.state === 'limited');
 
   return (
     <div className="home kettu-home">
@@ -33,15 +33,10 @@ export function QuotaView() {
             账号窗口 <span>{groups.length}</span>
           </h2>
           <div className="quota-grid">
-            {groups.map((g) => (
-              <Gauge
-                key={g.id}
-                group={g}
-                quota={st.quotas[g.id]}
-                now={now}
-                agent={st.profiles.find((p) => p.quotaGroup === g.id)?.agent}
-              />
-            ))}
+            {groups.map((g) => {
+              const profile = st.profiles.find((p) => p.quotaGroup === g.id);
+              return <Gauge key={g.id} group={g} quota={st.quotas[g.id]} now={now} agent={profile?.agent} model={profile?.model} />;
+            })}
           </div>
         </section>
       ) : (
@@ -67,7 +62,7 @@ export function QuotaView() {
                     </span>
                     <div className="att-titles">
                       <a className="title" href={`#/s/${s.sid}`}>
-                        {s.title}
+                        {titles.get(s.sid)}
                       </a>
                       <div className="att-meta">
                         <span className="meta-chip">{s.profile}</span>
@@ -88,8 +83,8 @@ export function QuotaView() {
 
       <BottomNav
         active="quotas"
-        attentionCount={attentionCount}
-        canLaunch={st.status === 'open' && st.profiles.length > 0}
+        attentionCount={attentionCount(st.sessions, st.readTurns)}
+        canLaunch={st.status === 'open'}
         onNew={() => setSheet(true)}
       />
 

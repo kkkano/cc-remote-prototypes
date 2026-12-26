@@ -1,9 +1,12 @@
 // 集成测试：SessionManager + AppServer + fake-claude（真实 ConPTY），通过 WebSocket 驱动。
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ServerMessage } from '@ccremote/protocol';
 import { silentLogger } from '../src/log.ts';
 import { AppServer } from '../src/server/server.ts';
 import { SessionManager } from '../src/session/manager.ts';
+import { Notifier, type PushMessage } from '../src/push/notifier.ts';
 import { Client, TOKEN } from './client.ts';
 import { fakeProfile, freePort, tmp, until } from './helpers.ts';
 
@@ -13,6 +16,9 @@ describe('fake-claude 端到端', () => {
   let server: AppServer;
   let home: string;
   const states: string[] = [];
+  const pushes: PushMessage[] = [];
+  const log = (name: string) => join(home, `${name}.input`);
+  const input = (name: string) => existsSync(log(name)) ? readFileSync(log(name), 'utf8') : '';
 
   beforeAll(async () => {
     home = tmp();
@@ -20,9 +26,13 @@ describe('fake-claude 端到端', () => {
     port = await freePort();
     manager = new SessionManager({
       port,
-      profiles: [fakeProfile('fake', { config_dir: tmp() })],
+      profiles: ['fake', 'menu', 'shared', 'question', 'deny'].map((name) => fakeProfile(name, {
+        config_dir: tmp(),
+        env: { FAKE_CLAUDE_INPUT_LOG: log(name), FAKE_RELEASE_FILE: join(home, 'release'), ...(name === 'menu' ? { FAKE_START_MENU: '1' } : {}) },
+      })),
       log: silentLogger,
     });
+    new Notifier({ channels: [{ name: 'test', send: async (m) => { pushes.push(m); } }], longTaskMs: 0, throttleMs: 0, log: silentLogger }).attach(manager);
     manager.on('session', (e) => {
       if (e.patch.state) states.push(e.patch.state);
     });
@@ -147,9 +157,60 @@ describe('fake-claude 端到端', () => {
     await until(() => c.sessions.get(sid)?.exitCode !== null, 10000, 'pty exit');
     // WebSocket 收到的状态序列（plan M2 验证项）
     const seqStates = c.msgs.filter((m): m is Extract<ServerMessage, { t: 'session' }> => m.t === 'session' && m.data.sid === sid && !!m.data.patch.state).map((m) => m.data.patch.state);
-    expect(seqStates).toEqual(['idle', 'running', 'idle', 'running', 'needs_confirm', 'running', 'idle', 'running', 'limited', 'exited']);
+    // ASK 只有匿名通知，无法把某个工具的返回认作审批完成。直到 Stop 才解除。
+    expect(seqStates).toEqual(['idle', 'running', 'idle', 'running', 'needs_confirm', 'idle', 'running', 'limited', 'exited']);
     c.ws.close();
   }, 90000);
+
+  it('双端同时审批只写一次，旧卡无法操作下一张相同的审批', async () => {
+    const a = new Client(port);
+    const b = new Client(port);
+    const { sid } = await manager.launch('shared', { cwd: home });
+    try {
+      for (const c of [a, b]) {
+        await c.auth();
+        c.send('sub', { sid });
+        await until(() => c.sessions.get(sid)?.state === 'idle');
+      }
+      a.send('cmd', { sid, kind: 'paste', value: 'private-sample EDIT_ASK HOLD_FEEDBACK' });
+      await until(() => b.text(sid).includes('Allow Edit?') && a.sessions.get(sid)?.pending);
+      const card = b.sessions.get(sid)!.pending!;
+      expect(a.sessions.get(sid)?.pending).toEqual(card);
+      const request = { sid, pendingId: card.id, action: 'allow' };
+      a.send('approval', request, 'first');
+      await until(() => a.find('ack', (m) => m.data.id === 'first'));
+      b.send('approval', request, 'duplicate');
+      await until(() => b.find('error', (m) => m.data.id === 'duplicate') || b.find('ack', (m) => m.data.id === 'duplicate'));
+      expect(b.find('error', (m) => m.data.id === 'duplicate')?.data.text).toBeTruthy();
+      await until(() => b.text(sid).includes('allowed'));
+      expect(input('shared').match(/\r/g)).toHaveLength(2);
+      manager.onHook(sid, { hook_event_name: 'PostToolUse', tool_name: 'Read', tool_use_id: 'other' });
+      manager.onHook(sid, { hook_event_name: 'Notification', notification_type: 'permission_prompt' });
+      expect(manager.get(sid)?.interaction).toEqual({ pendingId: card.id, status: 'awaitingFeedback' });
+      a.ws.close();
+      await until(() => b.sessions.get(sid)?.interaction?.status === 'uncertain', 12_000, 'feedback deadline');
+      expect(input('shared').match(/\r/g)).toHaveLength(2);
+      writeFileSync(join(home, 'release'), 'ok');
+      await until(() => b.sessions.get(sid)?.state === 'idle');
+      expect(b.sessions.get(sid)?.interaction).toBeNull();
+      expect(b.find('session', (m) => m.data.sid === sid && m.data.patch.state === 'running' && m.data.patch.pending === null)).toBeDefined();
+      b.send('cmd', { sid, kind: 'paste', value: 'EDIT_ASK' });
+      await until(() => b.text(sid).split('Allow Edit?').length === 3);
+      expect(b.sessions.get(sid)?.pending?.id).not.toBe(card.id);
+      b.send('approval', request, 'stale');
+      b.send('approval', { sid, action: 'allow' }, 'legacy');
+      b.send('approval', { sid, pendingId: b.sessions.get(sid)?.pending?.id, action: 'always' }, 'unsupported');
+      for (const id of ['stale', 'legacy', 'unsupported']) await until(() => b.find('error', (m) => m.data.id === id));
+      expect(input('shared').match(/\r/g)).toHaveLength(3);
+      const notes = pushes.filter((m) => m.sid === sid);
+      expect(notes.map((m) => m.kind)).toEqual(['confirm', 'done', 'confirm']);
+      expect(JSON.stringify(notes)).not.toMatch(/private-sample|usage-store/);
+    } finally {
+      a.ws.close();
+      b.ws.close();
+      manager.stop(sid);
+    }
+  }, 30000);
 
   it('启动失败（目录不存在）返回错误', async () => {
     const c = new Client(port);
@@ -158,5 +219,76 @@ describe('fake-claude 端到端', () => {
     const err = await until(() => c.find('error', (m) => m.data.id === 'L2'), 5000, 'error');
     expect(err.data.text).toContain('目录不存在');
     c.ws.close();
+  });
+
+  it('启动信任菜单等待用户选择，零自动输入；空闲提示不冒充完成', async () => {
+    const { sid } = await manager.launch('menu', { cwd: home });
+    try {
+      await until(() => manager.get(sid)?.startupPrompt);
+      expect(input('menu')).toBe('');
+      expect(manager.get(sid)?.pending).toBeNull();
+      manager.write(sid, '\r');
+      await until(() => manager.get(sid)?.state === 'idle');
+      expect(manager.get(sid)?.startupPrompt).toBeNull();
+      manager.onHook(sid, { hook_event_name: 'UserPromptSubmit', prompt: '一个任务' });
+      const id = manager.get(sid)?.turn?.id;
+      manager.onHook(sid, { hook_event_name: 'Notification', notification_type: 'idle_prompt' });
+      expect(manager.get(sid)?.turn).toMatchObject({ id, outcome: 'unknown' });
+      expect(pushes.filter((m) => m.sid === sid)).toHaveLength(0);
+      for (let i = 0; i < 2; i++) manager.onHook(sid, { hook_event_name: 'Stop', last_assistant_message: '最后回复' });
+      expect(manager.get(sid)?.turn).toMatchObject({ id, outcome: 'completed' });
+      expect(pushes.filter((m) => m.sid === sid)).toHaveLength(1);
+    } finally { manager.stop(sid); }
+  });
+
+  it('先校验整组回答；过程中待办变化会停止写入', async () => {
+    const { sid } = await manager.launch('question', { cwd: home });
+    try {
+      await until(() => manager.get(sid)?.state === 'idle');
+      manager.write(sid, 'QUESTION\r');
+      const card = await until(() => manager.get(sid)?.pending);
+      const valid = { indexes: [0] };
+      await expect(manager.respondAnswer(sid, card.id, [valid])).rejects.toThrow('全部');
+      await expect(manager.respondAnswer(sid, card.id, [valid, { indexes: [2] }])).rejects.toThrow('选项');
+      await expect(manager.respondApproval(sid, card.id, 'allow')).rejects.toThrow('终端');
+      expect(input('question')).toBe('QUESTION\r');
+      const submit = manager.respondAnswer(sid, card.id, [valid, valid]);
+      manager.onHook(sid, { hook_event_name: 'StopFailure', error: 'test failure' });
+      await expect(submit).rejects.toThrow('已写入 1 步');
+      expect(input('question')).toBe('QUESTION\r\r');
+      expect(manager.get(sid)?.turn?.outcome).toBe('failed');
+      expect(manager.get(sid)?.interaction).toBeNull();
+    } finally { manager.stop(sid); }
+  });
+
+  it('拒绝后进程退出，补充文字不会写入', async () => {
+    const { sid } = await manager.launch('deny', { cwd: home });
+    await until(() => manager.get(sid)?.state === 'idle');
+    manager.write(sid, 'EDIT_ASK EXIT_ON_DENY\r');
+    const card = await until(() => manager.get(sid)?.pending);
+    await expect(manager.respondApproval(sid, card.id, 'deny', 'extra')).rejects.toThrow('补充文字未发送');
+    expect(input('deny')).toBe('EDIT_ASK EXIT_ON_DENY\r\x1b');
+    expect(manager.get(sid)?.state).toBe('exited');
+  });
+
+  it('清空对话后重置标题和结果，脱敏先于摘要截断，普通追加保留标题', async () => {
+    const { sid } = await manager.launch('fake', { cwd: home });
+    try {
+      await until(() => manager.get(sid)?.state === 'idle');
+      const task = manager.get(sid)?.taskId;
+      const text = 'a'.repeat(83) + ' Bearer ' + 'Z'.repeat(45);
+      manager.write(sid, `${text}\r`);
+      await until(() => manager.get(sid)?.turn?.outcome === 'completed');
+      expect(manager.get(sid)?.taskTitle).toBe('a'.repeat(83) + ' Bearer ***');
+      expect(manager.get(sid)?.lastPreview).not.toContain('Z');
+      await manager.runSlashCommand(sid, '/clear', async () => { manager.write(sid, '/clear\r'); });
+      expect(manager.get(sid)?.taskId).not.toBe(task);
+      expect(manager.get(sid)).toMatchObject({ turn: null, lastPreview: null, taskTitle: null });
+      manager.write(sid, '另一项任务\r');
+      await until(() => manager.get(sid)?.turn?.outcome === 'completed');
+      manager.write(sid, '追加要求\r');
+      await until(() => manager.get(sid)?.lastPreview === 'echo: 追加要求');
+      expect(manager.get(sid)?.taskTitle).toBe('另一项任务');
+    } finally { manager.stop(sid); }
   });
 });

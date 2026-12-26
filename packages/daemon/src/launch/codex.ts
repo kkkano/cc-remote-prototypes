@@ -1,8 +1,7 @@
-// Profile → codex 的启动参数和环境变量。见 docs/plan.md M6。
-// 两种模式：
+// Profile → codex 的启动参数和环境变量。原生配置之外支持两种覆盖方式，见 docs/profiles.md。
 //   叠加（overlay）：沿用用户自己的 CODEX_HOME（默认 ~/.codex），差异用 -c 覆盖，密钥走 provider 的 env_key。
 //   整份文件（files）：在 ~/.ccremote/codex-homes/<profile>/ 准备独立的 CODEX_HOME，config.toml / auth.json 从指定文件复制。
-//     会话记录（sessions）不和 ~/.codex 共用：历史按 Profile 分开（docs/spikes.md M6）。
+//     会话记录（sessions）随独立目录保存。
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';

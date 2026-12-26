@@ -4,7 +4,7 @@ import type { AgentKind, QuotaGroupInfo, QuotaSnapshot } from '@ccremote/protoco
 import { agoText, heat, resetText } from '../lib/time.ts';
 import { AgentMark } from '../ui/Icons.tsx';
 
-const STROKE = { ok: 'var(--done)', warm: 'var(--warn)', hot: 'var(--danger)' };
+const STROKE = { ok: 'var(--limit-ok)', warm: 'var(--limit-warn)', hot: 'var(--limit-bad)' };
 
 function Ring({ five, seven }: { five: number | null; seven: number | null }) {
   const [drawn, setDrawn] = useState(false);
@@ -42,14 +42,14 @@ function Empty({ text }: { text: string }) {
   );
 }
 
-export function Gauge({ group, quota, now, agent = 'claude' }: { group: QuotaGroupInfo; quota: QuotaSnapshot | undefined; now: number; agent?: AgentKind }) {
+export function Gauge({ group, quota, now, agent = 'claude', model }: { group: QuotaGroupInfo; quota: QuotaSnapshot | undefined; now: number; agent?: AgentKind; model?: string | null }) {
   const five = quota?.fiveHour ?? null;
   const seven = quota?.sevenDay ?? null;
   const hasData = !!(five || seven);
   return (
     <div className={`gauge agent-${agent}${hasData ? '' : ' none'}`}>
       <div className="gauge-head" title={group.profiles.join('、')}>
-        <AgentMark agent={agent} size={16} />
+        <AgentMark agent={agent} model={model} size={20} />
         <span className="name">{group.label}</span>
       </div>
       {hasData ? <Ring five={five?.usedPercentage ?? null} seven={seven?.usedPercentage ?? null} /> : <Empty text={quota ? '无数据' : '—'} />}

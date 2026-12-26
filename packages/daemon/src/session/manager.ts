@@ -1,23 +1,26 @@
-// 会话登记表：启动、输入、状态更新、退出、持久化与恢复。见 docs/plan.md 6.2、6.3 节。
+// 会话登记表：启动、输入、状态更新、退出、持久化与恢复。见 docs/architecture.md。
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { bracketedPaste, KEY_BYTES, type AgentKind, type ClientMessage, type CommandCount, type LimitInfo, type ProfileSummary, type QuotaGroupInfo, type QuotaSnapshot, type SessionInfo, type SideChatState, type ThreadItem } from '@ccremote/protocol';
+import { bracketedPaste, KEY_BYTES, type AgentKind, type ClientMessage, type CommandCount, type LaunchCheck, type LimitInfo, type ProfileSummary, type QuotaGroupInfo, type QuotaSnapshot, type SessionInfo, type SideChatState, type ThreadItem } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { countCommands, historyFiles } from '../ingest/history.ts';
-import { projectKey, recordDirKey, recordDirOf } from '../ingest/browse.ts';
+import { listProfileConversations, projectKey, recordDirKey, recordDirOf } from '../ingest/browse.ts';
 import { buildClaudeLaunch, type LaunchPlan, type LaunchRequest } from '../launch/claude.ts';
 import { buildCodexLaunch } from '../launch/codex.ts';
 import { RolloutRegistry, RolloutTail, type RolloutLine } from '../ingest/rollout.ts';
 import { TranscriptTail } from '../ingest/transcript.ts';
 import { extractClaudeBtwOverlay, hasClaudeBtwOverlay, mergeCodexSideMessages, parseCodexSideViewport, type CodexSideScan } from '../ingest/side.ts';
-import { ThreadStore, buildApprovalPrompt, extractScreenApproval, extractSlashScreenOutput, type IngestResult } from '../ingest/thread.ts';
-import { applyRollout, codexFooter, codexScreenState } from '../state/codex.ts';
-import { dirExists } from '../launch/resolve.ts';
+import { ThreadStore, extractScreenApproval, extractSlashScreenOutput, shortTitle, type IngestResult } from '../ingest/thread.ts';
+import { applyRollout, codexFooter, codexIdle, codexScreenState } from '../state/codex.ts';
+import { dirExists, profileExecutable } from '../launch/resolve.ts';
 import { appHome, paths, expandHome } from '../paths.ts';
 import { PtyHost, type Frame } from '../pty/host.ts';
+import { scanClaudeScreen } from '../state/claude-screen.ts';
+import { detectClaudeStartupPrompt } from '../state/startup.ts';
+import { closeTurn, reduceTurn } from '../state/turn.ts';
 import { applyHook, applyStatusLine, type HookPayload, type StatusLineInput } from '../state/machine.ts';
 import { InterruptWatch, isInterruptKey } from '../state/interrupt.ts';
 import { cleanupOrphans } from '../state/orphans.ts';
@@ -25,6 +28,7 @@ import { StateWriter, loadState, restoreSessions, type PersistedState } from '..
 import type { Logger } from '../log.ts';
 
 import { relayPath } from '../assets.ts';
+import { draftAfter } from '../pty/input.ts';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -99,12 +103,21 @@ interface Entry {
   transcript?: TranscriptTail;
   /** 用户要求结束（stop），退出不算意外 */
   stopRequested?: boolean;
+  inputPending?: boolean;
   /** codex：跟踪 rollout 文件 */
   tail?: RolloutTail;
-  /** codex：rollout 里有进行中的任务 */
-  turnActive?: boolean;
-  /** codex：按画面认状态的节流计时器 */
+  nativeTurnId?: string;
+  seenTurns?: Set<string>;
+  finalText?: string;
+  continuing?: boolean;
+  revision?: number;
+  feedbackTimer?: NodeJS.Timeout;
+  /** codex / claude：按画面认状态的节流计时器 */
   screenTimer?: NodeJS.Timeout | null;
+  /** claude：由终端画面扫描接管的瞬态（重连 / 压缩），避免与 Hook 冲突 */
+  claudeScreenOwned?: 'compacting' | null;
+  /** /compact 压缩完成追踪的取消句柄 */
+  compactStop?: (() => void) | null;
 }
 
 export interface ManagerEvents {
@@ -194,6 +207,7 @@ const hasData = (q: QuotaSnapshot | undefined) => !!(q && (q.fiveHour || q.seven
 
 export class SessionManager extends EventEmitter<ManagerEvents> {
   private readonly entries = new Map<string, Entry>();
+  private readonly queues = new Map<string, Promise<void>>();
   private readonly quotas = new Map<string, QuotaSnapshot>();
   private readonly writer: StateWriter | null;
   private readonly outbox: { sid: string; patch: Partial<SessionInfo> }[] = [];
@@ -233,8 +247,27 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return this.entries.get(sid)?.pty ?? null;
   }
 
+  /** 每个会话共用一个队尾，包含终端输入、交接和后台的延迟写入。 */
+  inOrder(sid: string, step: () => unknown): Promise<void> {
+    const run = (this.queues.get(sid) ?? Promise.resolve()).then(async () => void (await step()));
+    const tail = run.catch(() => undefined);
+    this.queues.set(sid, tail);
+    void tail.then(() => {
+      if (this.queues.get(sid) === tail) this.queues.delete(sid);
+    });
+    return run;
+  }
+
+  hasInput(sid: string): boolean {
+    return !!this.entries.get(sid)?.inputPending;
+  }
+
   threadSnapshot(sid: string): ThreadItem[] {
     return this.entries.get(sid)?.thread.snapshot() ?? [];
+  }
+
+  toolOutput(sid: string, ref: string): string | undefined {
+    return this.entries.get(sid)?.thread.toolOutput(ref);
   }
 
   sideSnapshot(sid: string): SideChatState | null {
@@ -258,6 +291,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     return !!e && e.info.agent === 'codex' && e.side.open && e.side.focus === 'side';
   }
 
+  /** 读屏和按键间隔期间，主会话可能弹出审批菜单。每一步都要重新检查。 */
+  private writeSide(e: Entry, data: string): void {
+    if (!e.pty?.alive || e.stopRequested || e.info.state === 'exited' || e.info.pending) {
+      throw new Error('会话已结束或正在等待确认，侧边操作已停止，请核对终端');
+    }
+    e.pty.write(data);
+  }
+
   /** 若 Codex 当前聚焦在侧边窗格，在发主对话消息前切回主输入框，避免消息串台 */
   async ensureMainFocus(sid: string): Promise<void> {
     const e = this.entries.get(sid);
@@ -267,11 +308,11 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.applyCodexSideScan(sid, scan);
     if (!scan.open || scan.focus !== 'side') return;
     if (scan.split) {
-      p.write('\x18');
+      this.writeSide(e, '\x18');
       await sleep(60);
-      p.write('c');
+      this.writeSide(e, 'c');
     } else {
-      p.write(KEY_BYTES['Ctrl+C']);
+      this.writeSide(e, KEY_BYTES['Ctrl+C']);
     }
     await sleep(160);
     if (p.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await p.viewportState()));
@@ -378,17 +419,16 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const finalize = async (finalText: string) => {
       if (done) return;
       cleanup();
-      let stillOpen = false;
-      if (pty.alive && this.entries.get(sid) === e) {
+      await this.inOrder(sid, async () => {
+        if (!pty.alive || this.entries.get(sid) !== e || e.side.messages.at(-1)?.id !== asstId) return;
         const vp = await pty.viewportState();
-        stillOpen = hasClaudeBtwOverlay(vp.lines);
-        if (stillOpen && opts.autoDismiss) {
-          // 确认屏幕确实存在 /btw 浮层关闭提示后再发 Esc，避免误打断主任务
+        let stillOpen = hasClaudeBtwOverlay(vp.lines);
+        if (stillOpen && opts.autoDismiss && e.side.open && !e.info.pending && !e.inputPending && !e.stopRequested && e.pty === pty) {
           pty.write(KEY_BYTES.Esc);
           stillOpen = false;
         }
-      }
-      updateAssistant(finalText || '（未捕获到浮层正文，可切到原始终端查看）', false, stillOpen);
+        updateAssistant(finalText || '（未捕获到浮层正文，可切到原始终端查看）', false, stillOpen);
+      });
     };
 
     const inspect = async () => {
@@ -462,6 +502,8 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
     const pty = e.pty;
     if (!pty?.alive) throw new Error('会话已结束');
+    if (e.stopRequested || e.info.pending) throw new Error('会话正在结束或等待确认，请先核对终端');
+    const write = (data: string) => this.writeSide(e, data);
     const isCodex = e.info.agent === 'codex';
     const slashDelay = delayMs ?? (isCodex ? 160 : 80);
     const pasteDelay = delayMs ?? (isCodex ? 260 : 80);
@@ -471,7 +513,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         e.sideWatcher?.();
         e.sideWatcher = null;
         const vp = await pty.viewportState();
-        if (hasClaudeBtwOverlay(vp.lines)) pty.write(KEY_BYTES.Esc);
+        if (hasClaudeBtwOverlay(vp.lines)) write(KEY_BYTES.Esc);
         e.side = {
           ...e.side,
           open: false,
@@ -485,16 +527,16 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       if (scan.open) {
         if (scan.split) {
           if (scan.focus !== 'side') {
-            pty.write('\x18');
+            write('\x18');
             await sleep(60);
-            pty.write('s');
+            write('s');
             await sleep(120);
           }
-          pty.write('\x18');
+          write('\x18');
           await sleep(60);
-          pty.write(data.hard ? 'w' : '-');
+          write(data.hard ? 'w' : '-');
         } else {
-          pty.write(KEY_BYTES['Ctrl+C']);
+          write(KEY_BYTES['Ctrl+C']);
         }
         await sleep(200);
       }
@@ -506,14 +548,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       if (!isCodex) return;
       const scan = parseCodexSideViewport(await pty.viewportState());
       if (!scan.open) {
-        pty.write('/side');
+        write('/side');
         await sleep(slashDelay);
-        pty.write('\r');
+        write('\r');
         await sleep(240);
       } else if (scan.split && scan.focus !== 'side') {
-        pty.write('\x18');
+        write('\x18');
         await sleep(60);
-        pty.write('s');
+        write('s');
         await sleep(140);
       }
       if (pty.alive) this.applyCodexSideScan(sid, parseCodexSideViewport(await pty.viewportState()));
@@ -525,21 +567,21 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       const scan = parseCodexSideViewport(await pty.viewportState());
       if (data.target === 'main') {
         if (scan.open && scan.split && scan.focus !== 'main') {
-          pty.write('\x18');
+          write('\x18');
           await sleep(60);
-          pty.write('c');
+          write('c');
         } else if (scan.open && !scan.split) {
-          pty.write(KEY_BYTES['Ctrl+C']);
+          write(KEY_BYTES['Ctrl+C']);
         }
       } else {
         if (!scan.open) {
-          pty.write('/side');
+          write('/side');
           await sleep(slashDelay);
-          pty.write('\r');
+          write('\r');
         } else if (scan.split && scan.focus !== 'side') {
-          pty.write('\x18');
+          write('\x18');
           await sleep(60);
-          pty.write('s');
+          write('s');
         }
       }
       await sleep(180);
@@ -555,9 +597,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       const before = (await pty.viewportState()).lines;
       const oneLine = clean.replace(/\s*\n\s*/g, ' ').slice(0, 1990);
       this.startClaudeBtwCapture(sid, clean, before, { autoDismiss: true });
-      pty.write(`/btw ${oneLine}`);
+      write(`/btw ${oneLine}`);
       await sleep(slashDelay);
-      pty.write('\r');
+      write('\r');
       return;
     }
 
@@ -579,28 +621,28 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const scan = parseCodexSideViewport(await pty.viewportState());
     if (!scan.open) {
       if (!clean.includes('\n') && clean.length <= 1990) {
-        pty.write(`/side ${clean}`);
+        write(`/side ${clean}`);
         await sleep(slashDelay);
-        pty.write('\r');
+        write('\r');
       } else {
-        pty.write('/side');
+        write('/side');
         await sleep(slashDelay);
-        pty.write('\r');
+        write('\r');
         await sleep(360);
-        pty.write(bracketedPaste(clean, false));
+        write(bracketedPaste(clean, false));
         await sleep(pasteDelay);
-        pty.write('\r');
+        write('\r');
       }
     } else {
       if (scan.split && scan.focus !== 'side') {
-        pty.write('\x18');
+        write('\x18');
         await sleep(60);
-        pty.write('s');
+        write('s');
         await sleep(150);
       }
-      pty.write(bracketedPaste(clean, false));
+      write(bracketedPaste(clean, false));
       await sleep(pasteDelay);
-      pty.write('\r');
+      write('\r');
     }
 
     // 主动探测一次初始打开/回复变化，后续由 watchCodex 帧回调持续流式更新
@@ -616,6 +658,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     if (!e || !text.trim() || text.trim().startsWith('/')) return;
     // 启动中或审批/信任确认阶段输入不会进入对话记录，避免乐观写入造成重复气泡
     if (e.info.state === 'starting' || e.info.state === 'needs_confirm') return;
+    if (e.info.state === 'limited') e.continuing = false;
+    if (!e.info.taskTitle) this.patch(sid, { taskTitle: shortTitle(text) });
+    if (e.info.agent === 'codex' && !e.info.agentSessionId) {
+      e.tail?.expectPrompt(text);
+      this.patch(sid, { associating: true });
+    }
     const changed = e.thread.addUser(text, Date.now());
     if (changed.length) this.emit('thread', sid, changed);
   }
@@ -669,18 +717,22 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       return;
     }
 
-    if (name === 'new') {
+    if (name === 'new' || name === 'clear') {
       const now = Date.now();
       e.tail?.resetForNewSession(now);
-      this.patch(sid, { agentSessionId: null, ctx: null, lastEventAt: now });
-      const changed = e.thread.addNotice('info', '已开始新对话（/new）', now);
+      e.nativeTurnId = undefined;
+      e.finalText = undefined;
+      this.patch(sid, {
+        ...(e.tail || name === 'new' ? { agentSessionId: null } : {}), ctx: null, lastEventAt: now, associating: false,
+        taskId: randomBytes(9).toString('base64url'), taskTitle: null, lastPreview: null,
+        turn: null, turnStartedAt: null, pending: null, transient: null, activity: null, state: 'idle', limit: null,
+      });
+      const changed = e.thread.addNotice('info', name === 'new' ? '已开始新对话（/new）' : '已清空对话（/clear）', now);
       if (changed.length) this.emit('thread', sid, changed);
       return;
     }
-    if (name === 'clear') {
-      const now = Date.now();
-      const changed = e.thread.addNotice('info', '已清空对话（/clear）', now);
-      if (changed.length) this.emit('thread', sid, changed);
+    if (name === 'compact') {
+      this.trackCompact(sid, e, before, trimmed);
       return;
     }
 
@@ -801,7 +853,17 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
 
   // ---------------- 启动、恢复 ----------------
 
-  async launch(profileName: string, req: LaunchRequest & { cols?: number; rows?: number }): Promise<SessionInfo> {
+  /** 只读预检。不运行 before、shell 命令或密钥解析，启动时仍按完整配置解析。 */
+  checkLaunch(profile: Profile, cwd: string): LaunchCheck {
+    const check: LaunchCheck = {};
+    if (cwd) check.directoryExists = dirExists(expandHome(cwd));
+    if (this.opts.buildPlan) return check;
+    const resolved = profileExecutable(profile, this.opts.baseEnv ?? process.env);
+    if (resolved !== undefined) check.engineAvailable = !!resolved;
+    return check;
+  }
+
+  async launch(profileName: string, req: LaunchRequest & { cols?: number; rows?: number }, previous?: SessionInfo): Promise<SessionInfo> {
     const profile = this.profiles.find((p) => p.name === profileName);
     if (!profile) throw new Error(`没有名为 ${profileName} 的 Profile`);
     const cwd = expandHome(req.cwd);
@@ -815,13 +877,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       this.pendingResumes.add(key);
     }
     try {
-      return await this.launchPrepared(profile, req, cwd);
+      return await this.launchPrepared(profile, req, cwd, previous);
     } finally {
       if (key) this.pendingResumes.delete(key);
     }
   }
 
-  private async launchPrepared(profile: Profile, req: LaunchRequest & { cols?: number; rows?: number }, cwd: string): Promise<SessionInfo> {
+  private async launchPrepared(profile: Profile, req: LaunchRequest & { cols?: number; rows?: number }, cwd: string, previous?: SessionInfo): Promise<SessionInfo> {
     const sid = randomBytes(6).toString('base64url');
     const secret = randomBytes(24).toString('base64url');
     const runDir = paths.run(sid);
@@ -838,7 +900,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       nodePath: process.execPath,
       baseEnv: this.opts.baseEnv ?? process.env,
     });
-    for (const w of plan.warnings) this.emit('notice', { level: 'warn', text: w });
+    for (const w of plan.warnings) this.opts.log.warn('launch.warning', { sid, profile: profile.name, text: w });
     // 文件里只有 hook 地址和 statusLine 命令，没有密钥（密钥走环境变量插值）
     if (plan.settings) writeFileSync(settingsPath, JSON.stringify(plan.settings, null, 2));
 
@@ -849,9 +911,18 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       throw e;
     }
 
+    let taskTitle = previous?.taskTitle;
+    if (req.resume && !taskTitle) {
+      const history = await listProfileConversations(profile, cwd, this.opts.baseEnv);
+      taskTitle = history.find((item) => item.id === req.resume)?.title;
+    }
     const now = Date.now();
     const info: SessionInfo = {
       sid,
+      taskTitle: taskTitle ?? null,
+      taskId: previous?.taskId ?? previous?.sid ?? sid,
+      turn: previous?.turn ?? null,
+      muted: previous?.muted,
       agent: profile.agent,
       profile: profile.name,
       title: basename(cwd) || cwd,
@@ -860,7 +931,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       state: 'starting',
       activity: null,
       pending: null,
-      lastPreview: null,
+      lastPreview: previous?.lastPreview ?? null,
       agentSessionId: req.resume ?? null,
       model: req.model ?? profile.model ?? null,
       effort: req.effort ?? profile.effort ?? null,
@@ -870,7 +941,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       startedAt: now,
       lastEventAt: now,
       turnStartedAt: null,
-      limit: null,
+      limit: previous?.interrupted ? previous.limit : null,
       exitCode: null,
     };
     const host = new PtyHost({ target: plan.target, env: plan.env, cwd: plan.cwd, cols: req.cols ?? 100, rows: req.rows ?? 32 });
@@ -890,7 +961,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.entries.set(sid, entry);
     if (profile.agent === 'claude') {
       const transcript = new TranscriptTail();
-      transcript.on('line', (line, replay) => this.applyThreadIngest(sid, entry.thread.ingestClaudeLine(line, Date.now(), replay)));
+      transcript.on('line', (line, replay) => {
+        const now = Date.now();
+        this.applyThreadIngest(sid, entry.thread.ingestClaudeLine(line, now, replay), {}, { now, replay });
+      });
       entry.transcript = transcript;
       if (req.resume) {
         const candidate = join(plan.configDir, 'projects', projectKey(cwd), `${req.resume}.jsonl`);
@@ -903,16 +977,20 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       if (entry.watch.armed && entry.watch.feed(f.data, now) && (entry.info.state === 'running' || entry.info.state === 'needs_confirm')) {
         // 打断不触发 Stop hook，靠终端提示回到"等你回复"
         this.opts.log.info('session.interrupted', { sid });
+        entry.claudeScreenOwned = null;
+        entry.compactStop?.();
+        entry.compactStop = null;
         this.emit('interrupted', sid);
         const changed = [
           ...entry.thread.finishStreaming({ finalizeToolsAs: 'aborted', now }),
           ...entry.thread.addNotice('info', '已中断当前任务', now),
         ];
         if (changed.length) this.emit('thread', sid, changed);
-        this.patch(sid, { state: 'idle', activity: null, pending: null, lastEventAt: now });
+        this.patch(sid, reduceTurn(entry.info, { state: 'idle', activity: null, lastEventAt: now }, { now, end: 'interrupted' }));
       }
     });
     if (profile.agent === 'codex') this.watchCodex(entry, plan, now, req.resume ?? null);
+    else this.watchClaudeScreen(entry);
     host.on('exit', (e) => {
       this.opts.log.info('session.exit', { sid, exitCode: e.exitCode });
       if (entry.tail) {
@@ -925,6 +1003,9 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
         entry.transcript.stop();
       }
       if (entry.screenTimer) clearTimeout(entry.screenTimer);
+      entry.compactStop?.();
+      entry.compactStop = null;
+      entry.claudeScreenOwned = null;
       entry.sideWatcher?.();
       entry.sideWatcher = null;
       if (entry.side.open || entry.side.busy) {
@@ -940,8 +1021,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       const finished = entry.thread.finishStreaming({ finalizeToolsAs: e.exitCode ? 'error' : 'incomplete' });
       if (finished.length) this.emit('thread', sid, finished);
       const already = this.entries.get(sid)?.info.state === 'exited';
-      this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, activity: null, pending: null, lastEventAt: Date.now() });
-      this.emit('exit', { info: entry.info, unexpected: !entry.stopRequested && !already && e.exitCode !== 0 });
+      const unexpected = !entry.stopRequested && !already && e.exitCode !== 0;
+      this.patch(sid, { ...(already ? {} : { state: 'exited' as const }), exitCode: e.exitCode, unexpectedExit: unexpected,
+        turn: closeTurn(entry.info.turn, Date.now()), activity: null, transient: null, pending: null, lastEventAt: Date.now() });
+      this.emit('exit', { info: entry.info, unexpected });
     });
     this.opts.log.info('session.launch', { sid, profile: profile.name, cwd, cmd: plan.target.display, resume: !!req.resume });
     this.emit('added', info);
@@ -953,10 +1036,12 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
    * 用 --resume 重新打开已退出的会话；成功后旧卡片被新会话替换。
    * 传 profile 时换成另一个 Profile 接着跑（额度续跑的备用线路）：还在运行的会话先结束。
    */
-  async resume(sid: string, opts: { profile?: string } = {}): Promise<SessionInfo> {
+  async resume(sid: string, opts: { profile?: string; automatic?: boolean } = {}): Promise<SessionInfo> {
     const old = this.entries.get(sid)?.info;
     if (!old) throw new Error(`会话 ${sid} 不存在`);
     if (!old.agentSessionId) throw new Error('这个会话还没有产生会话记录，没法恢复；请新开一个');
+    // 自动续跑已经消费了本次计划。手动恢复中断记录时，保留还在等待的额度策略。
+    const previous = { ...old, limit: opts.automatic ? null : old.limit };
     if (old.state !== 'exited') {
       if (!opts.profile) throw new Error('会话还在运行，不需要恢复');
       // 两个进程同时写同一份会话记录会出问题：先等旧的退出
@@ -969,8 +1054,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       // 换线路时模型名不一定通用，用新 Profile 自己的
       ...(old.model && !switching ? { model: old.model } : {}),
       ...(old.effort ? { effort: old.effort } : {}),
-    });
-    if (old.muted) this.setMuted(next.sid, true);
+    }, previous);
     this.remove(sid);
     return next;
   }
@@ -994,8 +1078,16 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const e = this.entries.get(sid);
     if (!e || !Object.keys(rawPatch).length) return;
     const patch: Partial<SessionInfo> = { ...rawPatch };
+    if (patch.state === 'idle' && e.info.state === 'starting' && e.info.limit) patch.state = 'limited';
+    if (patch.state && patch.state !== 'starting' && e.info.startupPrompt) patch.startupPrompt = null;
+    if (patch.state === 'exited' && e.info.associating) patch.associating = false;
+    if (patch.pending !== undefined && patch.pending?.id !== e.info.pending?.id) {
+      clearTimeout(e.feedbackTimer);
+      if (e.info.interaction) patch.interaction = null;
+    }
+    if ('turn' in patch || 'state' in patch || 'pending' in patch || 'activity' in patch || 'interaction' in patch) e.revision = (e.revision ?? 0) + 1;
     if (patch.state === 'running' && e.info.state !== 'running' && e.info.state !== 'needs_confirm' && patch.turnStartedAt === undefined) {
-      patch.turnStartedAt = Date.now();
+      patch.turnStartedAt = patch.turn?.startedAt ?? Date.now();
     } else if (patch.state && patch.state !== 'running' && patch.state !== 'needs_confirm' && e.info.turnStartedAt != null && patch.turnStartedAt === undefined) {
       patch.turnStartedAt = null;
     }
@@ -1015,48 +1107,176 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.save();
   }
 
-  private applyThreadIngest(sid: string, res: IngestResult): void {
+  private applyThreadIngest(sid: string, ingest: IngestResult, base: Partial<SessionInfo>, event: Parameters<typeof reduceTurn>[2]): void {
     const e = this.entries.get(sid);
-    if (!e) return;
-    if (res.changed.length) this.emit('thread', sid, res.changed);
-    const patch: Partial<SessionInfo> = {};
-    if (res.branch && res.branch !== e.info.branch) patch.branch = res.branch;
-    if (res.lastPreview && res.lastPreview !== e.info.lastPreview) patch.lastPreview = res.lastPreview;
-    if (res.pending !== undefined) {
-      patch.pending = res.pending;
-      if (res.pending && e.info.state !== 'needs_confirm') patch.state = 'needs_confirm';
-    } else if (res.resolvedCallId && e.info.pending) {
-      // 并行工具返回时，仅当 callId 匹配当前待办卡片（或卡片未绑定 callId）才清理，避免误关另一项审批/提问
-      if (!e.info.pending.callId || e.info.pending.callId === res.resolvedCallId) {
-        patch.pending = null;
-      }
+    if (!e || e.info.state === 'exited') return;
+    if (event.startId) {
+      e.watch = new InterruptWatch();
+      e.finalText = undefined;
+      e.continuing = undefined;
     }
-    if (Object.keys(patch).length) this.patch(sid, patch);
+    if (!event.replay && e.info.turn?.outcome === 'active') {
+      const final = ingest.changed.findLast((item) => item.kind === 'assistant' && item.phase === 'final_answer');
+      if (final?.kind === 'assistant') e.finalText = final.text;
+    }
+    const patch = reduceTurn(e.info, base, { ...event, ingest, finalText: e.finalText });
+    if (ingest.changed.length) this.emit('thread', sid, ingest.changed);
+    this.patch(sid, patch);
   }
 
   onHook(sid: string, payload: HookPayload): void {
     const e = this.entries.get(sid);
-    if (!e) return;
+    if (!e || e.info.state === 'exited') return;
     const now = Date.now();
+    const ev = payload.hook_event_name;
     if (payload.transcript_path && e.transcript) {
       e.transcript.attach(payload.transcript_path, true);
       e.transcript.pollNow();
     }
-    const prev = e.info.state;
+    if (ev === 'SessionStart' && e.info.state !== 'starting') return;
+    if ((ev === 'Stop' || ev === 'StopFailure') && (e.info.state === 'limited' || !['active', 'unknown'].includes(e.info.turn?.outcome ?? ''))) return;
+    if (ev === 'UserPromptSubmit' || ev === 'PreToolUse' || ev === 'Stop' || ev === 'StopFailure' || ev === 'SessionEnd') {
+      e.claudeScreenOwned = null;
+      e.compactStop?.();
+      e.compactStop = null;
+    }
     const patch = applyHook(e.info, payload, now);
-    if (patch?.state && patch.state !== 'needs_confirm' && e.info.pending) patch.pending = null;
-    if (patch) this.patch(sid, patch);
-    if (patch?.state && patch.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: patch.state, event: payload.hook_event_name });
-    this.applyThreadIngest(sid, e.thread.ingestClaudeHook(payload as never, now));
+    if (!patch) return;
+    const start = ev === 'UserPromptSubmit';
+    const end = ev === 'Stop' ? 'completed' : ev === 'StopFailure' && payload.error !== 'rate_limit' ? 'failed'
+      : ev === 'Notification' && payload.notification_type === 'idle_prompt' && patch.state === 'idle' ? 'unknown' : undefined;
+    const prev = e.info.state;
+    const continuing = e.continuing ?? (prev === 'limited' && !e.info.limit?.cancelled);
+    this.applyThreadIngest(sid, e.thread.ingestClaudeHook(payload, now), patch, {
+      now, startId: start ? randomBytes(9).toString('base64url') : undefined, continuing, end,
+      notification: ev === 'Notification' && !payload.tool_use_id, resolvedTool: ev === 'PostToolUse' ? payload.tool_name : undefined,
+    });
+    if (e.info.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: e.info.state, event: ev });
     e.transcript?.pollNow();
   }
 
   onStatusLine(sid: string, s: StatusLineInput): void {
     const e = this.entries.get(sid);
-    if (!e) return;
+    if (!e || e.info.state === 'exited') return;
+    const prevCtx = e.info.ctx;
     const { patch, quota } = applyStatusLine(e.info, s, Date.now());
     this.patch(sid, patch);
     this.applyQuota(quota);
+    // /compact 执行后 statusLine 回报 ctx 明显下降时，立即收敛压缩态
+    if (e.claudeScreenOwned === 'compacting' && typeof patch.ctx === 'number' && (prevCtx === null || patch.ctx < prevCtx)) {
+      e.compactStop?.();
+    }
+  }
+
+  /** Claude Code 终端画面节流扫描：补齐 Hook 漏报的 API 重连/重试与压缩进度。 */
+  private watchClaudeScreen(entry: Entry): void {
+    const sid = entry.info.sid;
+    entry.pty?.on('frame', () => {
+      if (entry.screenTimer) return;
+      entry.screenTimer = setTimeout(async () => {
+        entry.screenTimer = null;
+        const host = entry.pty;
+        if (!host?.alive || this.entries.get(sid) !== entry) return;
+        const { state, turn } = entry.info;
+        const revision = entry.revision;
+        if (state !== 'starting' && state !== 'running') return;
+        const text = await host.viewportText();
+        if (!host.alive || this.entries.get(sid) !== entry || entry.revision !== revision || entry.info.turn !== turn) return;
+        if (state === 'starting') {
+          const menu = detectClaudeStartupPrompt(text);
+          const labels = { trust: '确认工作区信任', bypass: '选择权限模式', custom_api_key: '选择凭据来源' };
+          const startupPrompt = menu ? labels[menu.kind] : null;
+          if (startupPrompt !== entry.info.startupPrompt) this.patch(sid, { startupPrompt });
+          return;
+        }
+        const scan = scanClaudeScreen(text);
+        const activity = scan.activity;
+        if (activity?.kind === 'reconnecting' || activity?.kind === 'compacting') {
+          if (entry.info.activity !== activity.label) {
+            this.patch(sid, { transient: activity.kind === 'reconnecting' ? 'retrying' : 'compacting', activity: activity.label });
+          }
+        } else if (entry.claudeScreenOwned === 'compacting' && (activity?.kind === 'compacted' || scan.idlePrompt)) {
+          entry.compactStop?.();
+        } else if (entry.info.transient && scan.idlePrompt) {
+          this.patch(sid, reduceTurn(entry.info, { state: 'idle', activity: null }, { now: Date.now(), end: 'unknown' }));
+        }
+      }, 400);
+      entry.screenTimer.unref?.();
+    });
+  }
+
+  /** 追踪 /compact 压缩流程：立即给出可见运行态，待屏幕显示完成/回到提示符或 ctx 下降后回填结果。 */
+  private trackCompact(sid: string, e: Entry, before: string | null, command: string): void {
+    const pty = e.pty;
+    if (!pty?.alive || e.info.state !== 'idle') return;
+    e.compactStop?.();
+    const now = Date.now();
+    e.claudeScreenOwned = 'compacting';
+    this.patch(sid, { state: 'running', transient: 'compacting', activity: '正在压缩上下文…', lastEventAt: now });
+
+    let done = false;
+    let checkTimer: NodeJS.Timeout | null = null;
+    const startedAt = now;
+
+    const finish = async (withOutput: boolean) => {
+      if (done) return;
+      done = true;
+      pty.off('frame', onFrame);
+      if (checkTimer) clearTimeout(checkTimer);
+      clearTimeout(maxTimer);
+      if (e.compactStop === cancel) e.compactStop = null;
+      if (this.entries.get(sid) !== e) return;
+
+      const endNow = Date.now();
+      if (withOutput && pty.alive && before !== null) {
+        const revision = e.revision;
+        const after = await pty.screenText();
+        if (!pty.alive || this.entries.get(sid) !== e || e.revision !== revision || !e.claudeScreenOwned) return;
+        const out = extractSlashScreenOutput(before, after, command);
+        const changed = out
+          ? e.thread.addSlashOutput(command, out, endNow)
+          : e.thread.addNotice('info', '上下文已压缩（/compact）', endNow);
+        if (changed.length) this.emit('thread', sid, changed);
+      }
+      if (e.claudeScreenOwned === 'compacting') {
+        e.claudeScreenOwned = null;
+        if (e.info.state === 'running') this.patch(sid, { state: 'idle', transient: null, activity: null, lastEventAt: endNow });
+      }
+    };
+
+    const cancel = () => {
+      void finish(true);
+    };
+    e.compactStop = cancel;
+
+    const inspect = async () => {
+      if (done || !pty.alive || this.entries.get(sid) !== e) return;
+      if (Date.now() - startedAt < 700) return;
+      const revision = e.revision;
+      const after = await pty.viewportText();
+      if (done || !pty.alive || this.entries.get(sid) !== e || e.revision !== revision) return;
+      const scan = scanClaudeScreen(after);
+      if (scan.activity?.kind === 'compacting') return;
+      if (scan.activity?.kind === 'compacted' || scan.idlePrompt) {
+        await finish(true);
+      }
+    };
+
+    const onFrame = () => {
+      if (done) return;
+      if (checkTimer) clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => {
+        checkTimer = null;
+        void inspect();
+      }, 650);
+      checkTimer.unref?.();
+    };
+
+    pty.on('frame', onFrame);
+    const maxTimer = setTimeout(() => {
+      void finish(false);
+    }, 60_000);
+    maxTimer.unref?.();
   }
 
   // ---------------- codex ----------------
@@ -1065,156 +1285,228 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     const sid = entry.info.sid;
     const tail = new RolloutTail({ home: plan.configDir, cwd: plan.cwd, since, resumeId, registry: this.rollouts });
     entry.tail = tail;
+    tail.on('ambiguous', () => {
+      if (entry.info.state === 'idle' && !entry.info.associating) this.patch(sid, { associating: true });
+    });
     tail.on('file', (f) => this.opts.log.info('codex.rollout', { sid, file: f }));
     tail.on('line', (l, replay) => this.onRollout(sid, l, replay));
     tail.start();
     // rollout 里没有审批事件，启动完成也要等第一次提交才有文件：从画面认（节流，最多 4 次/秒）
-    entry.pty?.on('frame', () => {
+    const scheduleScan = () => {
       if (entry.screenTimer) return;
       entry.screenTimer = setTimeout(() => {
         entry.screenTimer = null;
         const host = entry.pty;
-        if (!host?.alive) return;
+        if (!host?.alive || this.entries.get(sid) !== entry) return;
+        const revision = entry.revision;
+        const turn = entry.info.turn;
         void host.viewportState().then((vp) => {
+          if (!host.alive || this.entries.get(sid) !== entry || entry.stopRequested || entry.info.state === 'exited') return;
+          if (entry.revision !== revision || entry.info.turn !== turn) {
+            // 读屏期间 rollout 可能刚认领文件。审批菜单静止后没有下一帧可触发重读。
+            if (entry.info.state === 'running' || entry.info.state === 'needs_confirm' || entry.info.state === 'starting') scheduleScan();
+            return;
+          }
           const scan = parseCodexSideViewport(vp);
           this.applyCodexSideScan(sid, scan);
-          const text = scan.leftText || vp.lines.join('\n');
+          if (scan.open && !scan.split) return;
+          const text = scan.leftText;
           const patch: Partial<SessionInfo> = {};
           const f = codexFooter(text);
           if (f && f.model !== entry.info.model) patch.model = f.model;
           if (f?.effort && f.effort !== entry.info.effort) patch.effort = f.effort;
-          const next = codexScreenState(text, { state: entry.info.state, turnActive: !!entry.turnActive });
+          if ((entry.info.state === 'running' || entry.info.state === 'needs_confirm') && turn?.outcome === 'active' && !scan.open && codexIdle(text)) {
+            tail.pollNow();
+            if (entry.revision !== revision) return;
+            const now = Date.now();
+            this.patch(sid, reduceTurn(entry.info, { ...patch, state: 'idle', activity: null, lastEventAt: now }, { now, end: 'unknown' }));
+            return;
+          }
+          const next = codexScreenState(text, { state: entry.info.state, turnActive: turn?.outcome === 'active' });
           if (next && next !== entry.info.state) {
             const now = Date.now();
+            if (entry.info.state === 'starting') tail.markReady();
             this.opts.log.info('session.state', { sid, from: entry.info.state, to: next, event: 'screen' });
             Object.assign(patch, { state: next, ...(next === 'idle' ? { activity: null, pending: null } : {}), lastEventAt: now });
-            if (next === 'needs_confirm' && !entry.info.pending) {
-              const lastTool = entry.thread.getLastTool();
-              patch.pending = lastTool
-                ? buildApprovalPrompt('codex', lastTool.name, lastTool.input, entry.info.cwd, now)
-                : extractScreenApproval('codex', text, now);
-            } else if (next !== 'needs_confirm' && entry.info.pending) {
-              patch.pending = null;
+            patch.transient = null;
+            if (next !== 'needs_confirm' && entry.info.pending) patch.pending = null;
+          }
+          const old = entry.info.pending;
+          if (next === 'needs_confirm' || (old && codexScreenState(text, { state: 'running', turnActive: true }) === 'needs_confirm')) {
+            const pending = extractScreenApproval('codex', text, Date.now());
+            if (pending.kind === 'approval' && (old?.kind !== 'approval' || old.detail !== pending.detail || old.terminalOnly !== pending.terminalOnly)) {
+              if (turn?.outcome === 'active') pending.callId = entry.thread.commandCallId(pending.detail);
+              patch.pending = pending;
+            }
+          }
+          // 同步识别终端底部的 Reconnecting / Compacting 瞬态，避免网络重试时对话流无反馈
+          if ((patch.state ?? entry.info.state) === 'running') {
+            const screenScan = scanClaudeScreen(text);
+            if (screenScan.activity && (screenScan.activity.kind === 'reconnecting' || screenScan.activity.kind === 'compacting')) {
+              if (entry.info.activity !== screenScan.activity.label) {
+                patch.transient = screenScan.activity.kind === 'compacting' ? 'compacting' : 'retrying';
+                patch.activity = screenScan.activity.label;
+              }
             }
           }
           this.patch(sid, patch);
         });
       }, 250);
-    });
+    };
+    entry.pty?.on('frame', scheduleScan);
   }
 
   onRollout(sid: string, line: RolloutLine, replay = false): void {
     const e = this.entries.get(sid);
-    if (!e) return;
+    if (!e || e.info.state === 'exited') return;
     const now = Date.now();
-    const sub = typeof line.payload?.type === 'string' ? line.payload.type : null;
-    if (!replay && line.type === 'event_msg') {
-      if (sub === 'task_started') e.turnActive = true;
-      else if (sub === 'task_complete' || sub === 'turn_aborted') e.turnActive = false;
+    const sub = line.type === 'event_msg' ? line.payload?.type : undefined;
+    const nativeId = typeof line.payload?.turn_id === 'string' ? line.payload.turn_id : undefined;
+    const start = !replay && sub === 'task_started';
+    const terminal = sub === 'task_complete' || sub === 'turn_aborted';
+    if (sub === 'task_started' && nativeId) {
+      e.seenTurns ??= new Set();
+      if (e.seenTurns.has(nativeId)) return;
+      e.seenTurns.add(nativeId);
+    }
+    if (start) {
+      e.nativeTurnId = nativeId;
+    } else if (!replay) {
+      if (nativeId && e.nativeTurnId && nativeId !== e.nativeTurnId) return;
+      if ((terminal || sub === 'error') && (e.info.state === 'limited' || !['active', 'unknown'].includes(e.info.turn?.outcome ?? ''))) return;
     }
     const prev = e.info.state;
     const { patch, quota } = applyRollout(e.info, line, now, replay, this.quotas.get(e.info.quotaGroup) ?? null);
-    if (patch.state && patch.state !== 'needs_confirm' && e.info.pending) patch.pending = null;
+    if (!replay && sub === 'error' && prev === 'running') patch.transient = 'retrying';
+    if (patch.agentSessionId && e.info.associating) patch.associating = false;
+    const end = !replay && terminal && patch.state !== 'limited'
+      ? sub === 'turn_aborted' ? 'interrupted' : line.payload?.error ? 'failed' : 'completed' : undefined;
+    if (end === 'interrupted') this.emit('interrupted', sid);
     this.applyQuota(quota);
-    this.patch(sid, patch);
-    if (patch.state && patch.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: patch.state, event: sub ?? line.type });
-    this.applyThreadIngest(sid, e.thread.ingestCodexLine(line, now, replay));
-    if (!replay && sub === 'turn_aborted' && line.payload?.reason === 'interrupted') this.emit('interrupted', sid);
+    const ingest = e.thread.ingestCodexLine(line, now, replay);
+    const pending = e.info.pending;
+    if (!replay && pending?.kind === 'approval' && !pending.callId && line.type === 'response_item' && line.payload?.type === 'function_call') {
+      const callId = e.thread.commandCallId(pending.detail);
+      if (callId) patch.pending = { ...pending, callId };
+    }
+    this.applyThreadIngest(sid, ingest, patch, {
+      now, replay, startId: start ? nativeId ?? randomBytes(9).toString('base64url') : undefined, continuing: e.continuing, end,
+    });
+    if (e.info.state !== prev) this.opts.log.info('session.state', { sid, from: prev, to: e.info.state, event: sub ?? line.type });
   }
 
-  /** 手机端一键审批（首页 Needs you 或会话详情审批卡片）。 */
-  async respondApproval(sid: string, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
+  /** 在按会话排队的实际执行点核对卡片，锁持续到工具结果或菜单关闭。 */
+  private requirePending(sid: string, pendingId?: string) {
+    if (!pendingId) throw new Error('网页版本过旧，请刷新页面后核对当前待办');
     const e = this.entries.get(sid);
-    const p = e?.pty;
-    if (!e || !p?.alive) throw new Error('会话已结束，无法审批');
-    this.patch(sid, { pending: null, ...(action === 'deny' ? {} : { state: 'running' }) });
-    if (action === 'allow') {
-      p.write('\r');
-      return;
-    }
-    if (action === 'always') {
-      // Claude TUI / Codex TUI 中"始终允许"通常是第 2 项：先下移一行再确认
-      p.write(KEY_BYTES.Down);
-      await sleep(70);
-      p.write('\r');
-      return;
-    }
-    // deny：发 Esc 取消审批；若附带回复文字，则稍等退出审批框后直接提交回复
-    p.write(KEY_BYTES.Esc);
-    const trimmed = reply?.trim();
-    if (trimmed) {
-      await sleep(240);
-      if (p.alive) {
-        this.recordSubmittedPrompt(sid, trimmed);
-        p.write(bracketedPaste(trimmed, false));
-        await sleep(80);
-        p.write('\r');
+    if (!e?.pty?.alive || e.stopRequested || e.info.state === 'exited') throw new Error('会话已结束，未写入');
+    const pending = e.info.pending;
+    if (e.info.state !== 'needs_confirm' || !pending || pending.id !== pendingId) throw new Error('这项待办已失效，请查看最新任务');
+    if (e.info.interaction) throw new Error('已经提交，请等待电脑确认或查看终端');
+    return { e, pending };
+  }
+
+  private async submitInteraction(e: Entry, pendingId: string, submit: (write: (data: string) => void) => Promise<void>): Promise<void> {
+    const sid = e.info.sid;
+    const current = () => this.entries.get(sid) === e && e.info.pending?.id === pendingId;
+    const status = (status: NonNullable<SessionInfo['interaction']>['status']) => {
+      if (current()) this.patch(sid, { interaction: { pendingId, status } });
+    };
+    let written = 0;
+    status('submitting');
+    try {
+      await submit((data) => {
+        if (!current() || !this.write(sid, data)) throw new Error('待办已变化或终端已关闭');
+        written++;
+      });
+    } catch (err) {
+      if (written) {
+        status('uncertain');
+        throw new Error(`已写入 ${written} 步，剩余操作已停止，结果待核实，请查看终端`);
       }
+      if (current()) this.patch(sid, { interaction: null });
+      throw err;
     }
+    if (!current()) return;
+    status('awaitingFeedback');
+    e.feedbackTimer = setTimeout(() => status('uncertain'), 10_000);
+    e.feedbackTimer.unref();
   }
 
-  /** 手机端提交结构化提问卡片（AskUserQuestion）答案。 */
-  async respondAnswer(sid: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
-    const e = this.entries.get(sid);
-    const p = e?.pty;
-    if (!e || !p?.alive) throw new Error('会话已结束，无法提交回答');
-    const pending = e.info.pending?.kind === 'question' ? e.info.pending : null;
-    const questions = pending?.questions ?? [];
-    this.patch(sid, { pending: null, state: 'running' });
+  async respondApproval(sid: string, pendingId: string | undefined, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
+    const { e, pending } = this.requirePending(sid, pendingId);
+    if (pending.kind !== 'approval' || pending.terminalOnly) throw new Error('请在终端核对当前选项');
+    if (action === 'always' && !pending.allowAlways) throw new Error('当前审批没有始终允许选项');
+    if (reply && action !== 'deny') throw new Error('仅拒绝时可附带回复');
+    const turnId = e.info.turn?.id;
+    await this.submitInteraction(e, pending.id, async (write) => {
+      if (e.info.agent === 'codex') {
+        const scan = parseCodexSideViewport(await e.pty!.viewportState());
+        const visible = extractScreenApproval('codex', scan.leftText, Date.now());
+        if (scan.focus !== 'main' || visible.kind !== 'approval' || visible.terminalOnly || visible.detail !== pending.detail) {
+          throw new Error('终端选项已变化，未写入，请在终端核对');
+        }
+      }
+      if (action === 'always') {
+        write(KEY_BYTES.Down);
+        await sleep(70);
+      }
+      write(action === 'deny' ? KEY_BYTES.Esc : KEY_BYTES.Enter);
+    });
+    const trimmed = reply?.trim();
+    if (!trimmed) return;
+    // 预留命令回执时间。过期后绝不在后台继续补写。
+    const deadline = Date.now() + 6500;
+    while (e.info.pending?.id === pending.id && e.pty?.alive && Date.now() < deadline) await sleep(40);
+    const ready = () => this.entries.get(sid) === e && e.info.turn?.id === turnId && !e.info.pending && (e.info.state === 'idle' || e.info.state === 'running');
+    if (!ready() || !this.write(sid, bracketedPaste(trimmed, false))) throw new Error('已写入拒绝，补充文字未发送，请核对终端');
+    await sleep(e.info.agent === 'codex' ? 260 : 80);
+    if (!ready() || !this.write(sid, KEY_BYTES.Enter)) throw new Error('已粘贴补充文字，提交结果待核实，请查看终端');
+    this.recordSubmittedPrompt(sid, trimmed);
+  }
 
-    const summaryLines: string[] = [];
-    for (let qi = 0; qi < answers.length; qi++) {
-      const ans = answers[qi]!;
-      const q = questions[qi];
-      const optCount = q?.options.length ?? 0;
-      const custom = ans.custom?.trim();
-
-      if (q?.multiSelect) {
-        // 多选题：按索引顺序移动到各选项按空格勾选，最后按回车提交
-        let cur = 0;
-        const sorted = [...new Set(ans.indexes)].sort((a, b) => a - b);
-        for (const target of sorted) {
-          for (let s = cur; s < target; s++) {
-            p.write(KEY_BYTES.Down);
+  async respondAnswer(sid: string, pendingId: string | undefined, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
+    const { e, pending } = this.requirePending(sid, pendingId);
+    if (pending.kind !== 'question') throw new Error('当前待办不是提问');
+    const questions = pending.questions;
+    if (!questions.length || answers.length !== questions.length) throw new Error('请回答全部问题');
+    const steps = answers.map(({ indexes, custom }, i) => {
+      const q = questions[i]!;
+      const text = custom?.trim();
+      if (text && (indexes.length || q.multiSelect)) throw new Error('自定义答案不能和选项混用');
+      if (!text && (!indexes.length || (!q.multiSelect && indexes.length !== 1))) throw new Error('请核对选择数量');
+      if (new Set(indexes).size !== indexes.length || indexes.some((n) => !Number.isInteger(n) || n < 0 || n >= q.options.length)) throw new Error('答案选项无效');
+      const targets = text ? [q.options.length] : [...indexes].sort((a, b) => a - b);
+      const summary = text || targets.map((idx) => q.options[idx]!.label).join('、');
+      return { targets, text, multi: q.multiSelect, summary };
+    });
+    await this.submitInteraction(e, pending.id, async (write) => {
+      for (const step of steps) {
+        let cursor = 0;
+        for (const target of step.targets) {
+          while (cursor < target) {
+            write(KEY_BYTES.Down);
+            cursor++;
             await sleep(35);
           }
-          cur = target;
-          p.write(' ');
-          await sleep(45);
+          if (step.multi) {
+            write(' ');
+            await sleep(45);
+          }
         }
-        p.write('\r');
-        summaryLines.push(sorted.map((i) => q.options[i]?.label ?? `#${i + 1}`).join('、'));
-      } else if (custom) {
-        for (let s = 0; s < optCount; s++) {
-          p.write(KEY_BYTES.Down);
-          await sleep(35);
+        write(KEY_BYTES.Enter);
+        if (step.text) {
+          await sleep(100);
+          write(bracketedPaste(step.text, false));
+          await sleep(80);
+          write(KEY_BYTES.Enter);
         }
-        p.write('\r');
-        await sleep(100);
-        p.write(bracketedPaste(custom, false));
-        await sleep(80);
-        p.write('\r');
-        summaryLines.push(custom);
-      } else {
-        const target = ans.indexes[0] ?? 0;
-        for (let s = 0; s < target; s++) {
-          p.write(KEY_BYTES.Down);
-          await sleep(35);
-        }
-        p.write('\r');
-        summaryLines.push(q?.options[target]?.label ?? `#${target + 1}`);
+        if (questions.length > 1) await sleep(140);
       }
-      await sleep(140);
-    }
-    if (questions.length > 1) {
-      // 多题 AskUserQuestion 最后有确认提交页
-      p.write('\r');
-    }
-    const text = summaryLines.filter(Boolean).join('\n');
-    if (text) {
-      const changed = e.thread.addUser(text, Date.now());
+      if (questions.length > 1) write(KEY_BYTES.Enter);
+      const changed = e.thread.addUser(steps.map((step) => step.summary).join('\n'), Date.now());
       if (changed.length) this.emit('thread', sid, changed);
-    }
+    });
   }
 
   private applyQuota(quota: QuotaSnapshot | null): void {
@@ -1227,12 +1519,14 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     this.save();
   }
 
-  write(sid: string, data: string): boolean {
+  write(sid: string, data: string, continuation = false): boolean {
     const e = this.entries.get(sid);
     const p = e?.pty;
-    if (!e || !p?.alive) return false;
+    if (!e || !p?.alive || e.stopRequested || e.info.state === 'exited') return false;
     if (isInterruptKey(data) && (e.info.state === 'running' || e.info.state === 'needs_confirm')) e.watch.arm(Date.now());
     p.write(data);
+    e.inputPending = draftAfter(!!e.inputPending, data);
+    if (continuation) e.continuing = true;
     return true;
   }
 
@@ -1258,6 +1552,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     e.tail?.stop();
     e.transcript?.stop();
     if (e.screenTimer) clearTimeout(e.screenTimer);
+    clearTimeout(e.feedbackTimer);
     e.pty?.dispose();
     this.entries.delete(sid);
     rmSync(e.runDir, { recursive: true, force: true });
@@ -1285,7 +1580,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       e.tail?.stop();
       e.transcript?.stop();
       if (e.screenTimer) clearTimeout(e.screenTimer);
-      if (e.info.state !== 'exited') Object.assign(e.info, { state: 'exited', activity: null, pending: null, interrupted: true, lastEventAt: now });
+      clearTimeout(e.feedbackTimer);
+      e.sideWatcher?.();
+      e.compactStop?.();
+      if (e.info.state !== 'exited') this.patch(e.info.sid, { state: 'exited', activity: null, pending: null, interrupted: true, lastEventAt: now });
       e.pty?.dispose();
       e.pty = null;
     }

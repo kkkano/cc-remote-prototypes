@@ -5,7 +5,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { SessionInfo } from '@ccremote/protocol';
-import { conn } from '../lib/conn.ts';
+import { conn, useConn } from '../lib/conn.ts';
 import { contentEnd, findInputFrame } from '../lib/frame.ts';
 import { useViewPrefs } from '../lib/viewPrefs.ts';
 import { Sheet } from '../ui/Sheet.tsx';
@@ -69,15 +69,19 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
   const [copy, setCopy] = useState<string | null>(null);
   const termRef = useRef<{ term: Terminal; fit: FitAddon; layout: () => void; place: () => void } | null>(null);
   const win = useRef({ offset: 0, rows: 0, hideFrom: null as number | null });
-  const live = useRef({ state: session.state, agent: session.agent, hide: view.hideClaudeInput, onChoosing });
-  live.current = { state: session.state, agent: session.agent, hide: view.hideClaudeInput, onChoosing };
   const sid = session.sid;
+  const { controls, termReady } = useConn();
+  const control = controls[sid];
+  const ready = termReady.has(sid);
+  const hide = view.hideClaudeInput && !control?.draft && control?.mine !== false;
+  const live = useRef({ state: session.state, agent: session.agent, hide, onChoosing });
+  live.current = { state: session.state, agent: session.agent, hide, onChoosing };
 
   useEffect(() => {
     const box = outer.current!;
     const el = host.current!;
     const term = new Terminal({
-      fontFamily: '"Maple Mono NF CN", "Cascadia Mono", Consolas, ui-monospace, monospace',
+      fontFamily: getComputedStyle(el).getPropertyValue('--mono').trim(),
       fontSize: view.fontSize,
       lineHeight: 1.15,
       theme: TERM_THEME,
@@ -96,10 +100,9 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
     let ch = 0;
 
     const sendSize = () => {
-      const size = `${term.cols}x${term.rows}`;
-      if (size !== lastSize && term.cols >= 20 && term.rows >= 5) {
-        lastSize = size;
-        conn.send('term.resize', { sid, cols: term.cols, rows: term.rows });
+      const size = `${conn.state.controls[sid]?.lease ?? 0}:${term.cols}x${term.rows}`;
+      if (size !== lastSize && conn.ready(sid) && term.cols >= 20 && term.rows >= 5) {
+        if (conn.send('term.resize', { sid, cols: term.cols, rows: term.rows })) lastSize = size;
       }
     };
 
@@ -130,6 +133,23 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
     };
 
     const layout = (now = false) => {
+      clearTimeout(settle);
+      const remote = conn.state.controls[sid];
+      if (remote && !remote.mine) {
+        // 观察端按控制端的行列数重建屏幕，本地滚动查看，避免 fit 反向压缩电脑终端。
+        lastSize = '';
+        reserve = 0;
+        term.resize(remote.cols, remote.rows);
+        box.style.overflow = 'auto';
+        const screen = el.querySelector<HTMLElement>('.xterm-screen');
+        el.style.width = screen?.style.width ?? '';
+        el.style.height = screen?.style.height ?? '';
+        place();
+        return;
+      }
+      if (!conn.state.termReady.has(sid)) lastSize = '';
+      box.style.overflow = '';
+      el.style.width = '';
       const cs = getComputedStyle(box);
       const avail = box.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
       if (avail <= 0) return;
@@ -145,7 +165,6 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
       } catch {
         return;
       }
-      clearTimeout(settle);
       if (now) sendSize();
       else settle = window.setTimeout(sendSize, PTY_RESIZE_SETTLE_MS);
       place();
@@ -160,11 +179,14 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
     ro.observe(box);
     layout(true);
 
-    const input = term.onData((d) => conn.send('term.input', { sid, data: d }));
+    const input = term.onData((d) => {
+      if (conn.ready(sid)) conn.send('term.input', { sid, data: d });
+    });
     const parsed = term.onWriteParsed(place);
     const scrolled = term.onScroll(place);
     const detach = conn.attach(sid, {
-      snapshot: (data) => {
+      snapshot: (data, cols, rows) => {
+        if (conn.state.controls[sid]?.mine === false) term.resize(cols, rows);
         term.write(`\x1bc${SYNC_BEGIN}${data}${SYNC_END}`, () => term.scrollToBottom());
         layout(true);
       },
@@ -190,7 +212,7 @@ export function TerminalPane({ session, onChoosing }: { session: SessionInfo; on
     if (!r) return;
     r.term.options.fontSize = view.fontSize;
     r.layout();
-  }, [view.fontSize, view.hideClaudeInput]);
+  }, [view.fontSize, hide, ready, control?.lease, control?.mine, control?.cols, control?.rows]);
 
   useEffect(() => termRef.current?.place(), [session.state]);
 

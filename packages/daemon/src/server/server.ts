@@ -16,7 +16,8 @@ import { summarizeProfile } from '../session/manager.ts';
 import type { Logger } from '../log.ts';
 import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
 import { listProfileConversations, listDirs } from '../ingest/browse.ts';
-import { ConfigError } from '../config/load.ts';
+import { ConfigError, phoneOrigin } from '../config/load.ts';
+import { TerminalInput } from '../pty/input.ts';
 
 export interface ServerOptions {
   host: string;
@@ -96,7 +97,7 @@ function json(res: ServerResponse, code: number, body: unknown): void {
   res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
 }
 
-/** 浏览器 Origin 是否允许：本机地址，或配置的 public_origin。没有 Origin 的是非浏览器客户端，仍然要令牌。 */
+/** 同源 GET 和 CLI 可能没有 Origin。受保护的接口还会单独验证令牌。 */
 export function originAllowed(origin: string | undefined, publicOrigin: string | undefined): boolean {
   if (!origin) return true;
   let u: URL;
@@ -119,11 +120,14 @@ const PushBody = z.object({
 interface Client {
   ws: WebSocket;
   authed: boolean;
+  terminal: boolean;
+  input: TerminalInput;
   deviceId: string | null;
   subs: Set<string>;
   threadSubs: Set<string>;
   /** 积压过多时暂停增量，恢复后补发快照 */
   stale: Set<string>;
+  syncing: Map<string, symbol>;
 }
 
 export class AppServer {
@@ -131,13 +135,16 @@ export class AppServer {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<Client>();
   private readonly o: ServerOptions;
+  private readonly mobileOrigin: string | null;
   readonly devices: DeviceStore;
   private readonly warnedOrigins = new Set<string>();
-  /** 每个会话的命令队列（队尾） */
-  private readonly queues = new Map<string, Promise<void>>();
+  /** 归属按 WebSocket 区分，同一个本机令牌的两个窗口也分别接手。 */
+  private readonly controls = new Map<string, { owner: Client | null; lease?: number; draft: boolean }>();
+  private nextLease = 0;
 
   constructor(o: ServerOptions) {
     this.o = o;
+    this.mobileOrigin = phoneOrigin(o.publicOrigin) ?? null;
     this.devices = o.devices ?? new DeviceStore({ file: null, localToken: o.token, idleDays: 0 });
     this.http = createServer((req, res) => {
       this.handle(req, res).catch((e) => {
@@ -183,25 +190,89 @@ export class AppServer {
     const ok = originAllowed(origin, this.o.publicOrigin);
     if (!ok && origin && !this.warnedOrigins.has(origin)) {
       this.warnedOrigins.add(origin);
-      this.o.log.warn('origin.rejected', { origin, hint: this.o.publicOrigin ? `只允许 ${this.o.publicOrigin}` : '没有配置 public_origin；手机通过 HTTPS 访问时要在 config.yaml 里写上这个地址' });
+      this.o.log.warn('origin.rejected', { origin, hint: this.mobileOrigin ? `只允许 ${this.mobileOrigin}` : '请在 config.yaml 把 public_origin 设为手机访问的 HTTPS 源地址' });
     }
     return ok;
   }
 
-  /** 同一会话的命令按到达顺序一条条执行 */
   private limits(): LimitScheduler {
     if (!this.o.limits) throw new Error('额度续跑没有启用');
     return this.o.limits;
   }
 
-  private inOrder(sid: string, step: () => unknown): Promise<void> {
-    const run = (this.queues.get(sid) ?? Promise.resolve()).then(async () => void (await step()));
-    const tail = run.catch(() => undefined);
-    this.queues.set(sid, tail);
-    void tail.then(() => {
-      if (this.queues.get(sid) === tail) this.queues.delete(sid);
+  private sendControl(c: Client, sid: string): void {
+    const p = this.o.manager.pty(sid);
+    if (!p) return;
+    const state = this.controls.get(sid);
+    this.send(c, msg('control', {
+      sid, lease: state?.lease, mine: !state?.lease || state.owner === c,
+      owner: state?.owner ? (state.owner.terminal ? 'terminal' : 'web') : null,
+      draft: !!state?.draft, cols: p.cols, rows: p.rows,
+    }));
+  }
+
+  private publishControl(sid: string): void {
+    for (const c of this.clients) if (c.authed) this.sendControl(c, sid);
+  }
+
+  private async refreshScreens(sid: string): Promise<void> {
+    const readers = [...this.clients].filter((c) => c.subs.has(sid) && !c.stale.has(sid));
+    await Promise.all(readers.map((c) => this.catchUp(c, sid, undefined)));
+  }
+
+  private changeOwner(sid: string, owner: Client | null): void {
+    for (const client of this.clients) client.input.cancel(sid);
+    const attached = [...this.clients].some((c) => c.terminal && c.subs.has(sid));
+    const draft = this.o.manager.hasInput(sid);
+    // 最后一个电脑离开后恢复原有手机流程，未提交的输入仍需在终端确认。
+    if (attached || draft) this.controls.set(sid, { owner: attached ? owner : null, lease: attached ? ++this.nextLease : undefined, draft });
+    else this.controls.delete(sid);
+    this.publishControl(sid);
+  }
+
+  private release(c: Client, sid: string): void {
+    c.input.cancel(sid);
+    const control = this.controls.get(sid);
+    if (!control || (!c.terminal && control.owner !== c)) return;
+    void this.o.manager.inOrder(sid, () => {
+      const state = this.controls.get(sid);
+      if (!state || (this.clients.has(c) && (c.subs.has(sid) || c.threadSubs.has(sid)))) return;
+      const hasDesktop = [...this.clients].some((other) => other.terminal && other.subs.has(sid));
+      if (state.owner === c || !hasDesktop) this.changeOwner(sid, null);
     });
-    return run;
+  }
+
+  private checkOwner(c: Client, sid: string, lease?: number): void {
+    const state = this.controls.get(sid);
+    if (state?.lease !== lease || (state?.lease && state.owner !== c)) {
+      throw new Error('控制权已变化，请在会话中点击“接手操作”或在电脑按 Ctrl+G。旧版页面请刷新');
+    }
+    if (c.ws.readyState !== c.ws.OPEN || (c.terminal && !c.subs.has(sid))) throw new Error('终端连接已断开');
+    if (c.stale.has(sid)) throw new Error('终端画面正在重新同步，请核对后再操作');
+  }
+
+  private write(c: Client, request: Extract<ClientMessage, { lease?: number }>, step: () => unknown): Promise<void> {
+    const { sid } = request.data;
+    this.checkOwner(c, sid, request.lease);
+    return this.o.manager.inOrder(sid, async () => {
+      this.checkOwner(c, sid, request.lease);
+      const state = this.controls.get(sid);
+      const editing = request.t === 'cmd' && (request.data.kind === 'key' ||
+        (request.data.kind === 'paste' && request.data.target === 'focused' && !request.data.submit));
+      if (state?.draft && !editing && !['term.input', 'term.resize', 'stop', 'mute', 'limit.policy'].includes(request.t)) {
+        throw new Error('终端还有未提交的输入，请先在原始终端继续编辑或清空');
+      }
+      try {
+        await step();
+      } finally {
+        const draft = this.o.manager.hasInput(sid);
+        if (state && this.controls.get(sid) === state && state.draft !== draft) {
+          state.draft = draft;
+          if (!state.lease && !state.draft) this.controls.delete(sid);
+          this.publishControl(sid);
+        }
+      }
+    });
   }
 
   /** Authorization: Bearer <令牌> → 设备 */
@@ -215,10 +286,6 @@ export class AppServer {
   /** 吊销设备：立即断开它的所有连接 */
   private disconnectDevice(id: string): void {
     for (const c of this.clients) if (c.deviceId === id) c.ws.close(4003, 'revoked');
-  }
-
-  private pairUrl(code: string): string {
-    return `${this.o.publicOrigin ? new URL(this.o.publicOrigin).origin : `http://127.0.0.1:${this.port}`}/#pair=${code}`;
   }
 
   // ---------------- HTTP ----------------
@@ -247,7 +314,9 @@ export class AppServer {
       return json(res, 200, {});
     }
 
-    if (p.startsWith('/api/') && !this.originAllowed(req)) return json(res, 403, { error: '这个网址不在允许的来源里（检查 config.yaml 的 public_origin）' });
+    if (p.startsWith('/api/') && !this.originAllowed(req)) return json(res, 403, { reason: 'origin', error: '这个网址不在允许的来源里，请在电脑上核对 config.yaml 的 public_origin 后重启后台' });
+    // 同源 GET 可能不带 Origin。手机用无副作用的 POST 检查与配对和 WebSocket 相同的来源规则。
+    if (p === '/api/connection-check' && req.method === 'POST') return json(res, 200, { ok: true });
     if (p === '/api/pair' && req.method === 'POST') return this.pair(req, res);
     if (p === '/api/login' && req.method === 'GET') return json(res, 200, { password: !!this.o.passwordLogin?.enabled() });
     if (p === '/api/login' && req.method === 'POST') return this.login(req, res);
@@ -255,6 +324,14 @@ export class AppServer {
     if (p.startsWith('/api/')) {
       const dev = this.bearer(req);
       if (!dev) return json(res, 401, { error: '令牌无效，请重新配对' });
+      if (p === '/api/diagnostics' && req.method === 'GET') {
+        if (dev.id !== LOCAL_DEVICE_ID) return json(res, 403, { error: '请在电脑上运行 ccremote doctor' });
+        const connected = new Set<string>();
+        for (const c of this.clients) {
+          if (c.authed && c.deviceId && c.deviceId !== LOCAL_DEVICE_ID && c.ws.readyState === c.ws.OPEN) connected.add(c.deviceId);
+        }
+        return json(res, 200, { version: this.o.version, publicOrigin: this.mobileOrigin, connectedDevices: connected.size });
+      }
       if (p === '/api/pair/code' && req.method === 'POST') return this.pairCode(res, dev);
       if (p === '/api/devices' && req.method === 'GET') return json(res, 200, { list: this.deviceList(dev) });
       const del = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})$/.exec(p);
@@ -262,6 +339,18 @@ export class AppServer {
       if (p === '/api/push/subscribe') return this.pushSubscribe(req, res, dev);
       if (p === '/api/push/test' && req.method === 'POST') return this.pushTest(res, dev);
       if (p === '/api/fs' && req.method === 'GET') return this.browse(res, url);
+      if (p === '/api/tool-output' && req.method === 'GET') {
+        const output = this.o.manager.toolOutput(url.searchParams.get('sid') ?? '', url.searchParams.get('ref') ?? '');
+        if (output === undefined) return json(res, 404, { error: '完整输出已过期，请查看电脑上的会话记录' });
+        return json(res, 200, { output });
+      }
+      if (p === '/api/launch-check' && req.method === 'GET') {
+        const profile = this.o.manager.profiles.find((item) => item.name === url.searchParams.get('profile'));
+        const cwd = url.searchParams.get('cwd') ?? '';
+        if (!profile) return json(res, 400, { error: '启动配置不存在' });
+        if (cwd.length > 1024) return json(res, 400, { error: '项目目录过长' });
+        return json(res, 200, this.o.manager.checkLaunch(profile, cwd));
+      }
       if (p === '/api/conversations' && req.method === 'GET') return this.conversations(res, url);
     }
 
@@ -318,10 +407,10 @@ export class AppServer {
   private async pairCode(res: ServerResponse, dev: Device): Promise<void> {
     if (dev.id !== LOCAL_DEVICE_ID) return json(res, 403, { error: '只能在电脑上发起配对' });
     const { code, expiresAt } = this.devices.createCode();
-    const url = this.pairUrl(code);
+    const url = `${this.mobileOrigin ?? `http://127.0.0.1:${this.port}`}/#pair=${code}`;
     const qr = await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
     this.o.log.info('pair.code_created', { expiresAt });
-    return json(res, 200, { code, expiresAt, url, qr, publicOrigin: this.o.publicOrigin ?? null });
+    return json(res, 200, { code, expiresAt, url, qr, publicOrigin: this.mobileOrigin });
   }
 
   private deviceList(current: Device): DeviceSummary[] {
@@ -454,20 +543,32 @@ export class AppServer {
   }
 
   private onConnection(ws: WebSocket): void {
-    const c: Client = { ws, authed: false, deviceId: null, subs: new Set(), threadSubs: new Set(), stale: new Set() };
+    const c: Client = { ws, authed: false, terminal: false, input: new TerminalInput(), deviceId: null, subs: new Set(), threadSubs: new Set(), stale: new Set(), syncing: new Map() };
     this.clients.add(c);
     const authTimer = setTimeout(() => {
       if (!c.authed) ws.close(4001, 'auth timeout');
     }, 3000);
+    let alive = true;
+    const heartbeat = setInterval(() => {
+      if (!alive) return ws.terminate();
+      alive = false;
+      if (ws.readyState === ws.OPEN) ws.ping();
+    }, 15_000);
+    ws.on('pong', () => { alive = true; });
+    ws.on('error', () => ws.terminate());
     ws.on('close', () => {
+      clearInterval(heartbeat);
       clearTimeout(authTimer);
       this.clients.delete(c);
+      c.input.cancel();
+      for (const sid of this.controls.keys()) this.release(c, sid);
     });
     ws.on('message', (raw) => {
       let parsed: ClientMessage;
       try {
-        const r = ClientMessage.safeParse(JSON.parse(String(raw)));
-        if (!r.success) return this.send(c, msg('error', { code: 'bad_message', text: r.error.issues[0]?.message ?? 'invalid' }));
+        const body = JSON.parse(String(raw));
+        const r = ClientMessage.safeParse(body);
+        if (!r.success) return this.send(c, msg('error', { code: 'bad_message', text: r.error.issues[0]?.message ?? 'invalid', id: typeof body?.id === 'string' ? body.id.slice(0, 64) : undefined }));
         parsed = r.data;
       } catch {
         return this.send(c, msg('error', { code: 'bad_json', text: 'invalid json' }));
@@ -481,26 +582,30 @@ export class AppServer {
   private async onMessage(c: Client, m: ClientMessage, authTimer: NodeJS.Timeout): Promise<void> {
     const mgr = this.o.manager;
     if (m.t === 'auth') {
+      if (c.authed) return;
       const dev = this.devices.verify(m.data.token);
-      if (!dev) {
+      if (!dev || (m.data.client === 'terminal' && dev.id !== LOCAL_DEVICE_ID)) {
         this.o.log.warn('ws.auth_failed');
         c.ws.close(4003, 'bad token');
         return;
       }
       this.devices.touch(dev.id);
       c.authed = true;
+      c.terminal = m.data.client === 'terminal';
       c.deviceId = dev.id;
       clearTimeout(authTimer);
       this.send(
         c,
         msg('hello', {
           serverVersion: this.o.version,
+          capabilities: ['pendingId', 'term.ready', 'control', 'launch-check'],
           profiles: mgr.profiles.map(summarizeProfile),
           quotaGroups: mgr.quotaGroups(),
           device: { id: dev.id, name: dev.name, local: dev.id === LOCAL_DEVICE_ID, push: !!dev.push },
           push: { vapidKey: this.o.vapidKey ?? '', channels: this.o.notifier?.channelNames ?? [] },
         }),
       );
+      for (const sid of this.controls.keys()) this.sendControl(c, sid);
       this.send(c, msg('sessions', { list: mgr.list() }));
       for (const q of mgr.quotaList()) this.send(c, msg('quota', q));
       if (mgr.commands.length) this.send(c, msg('commands', { list: mgr.commands }));
@@ -518,36 +623,85 @@ export class AppServer {
     switch (m.t) {
       case 'sub': {
         const mode = m.data.mode ?? 'both';
-        if (!mgr.get(m.data.sid)) {
+        const { sid } = m.data;
+        const info = mgr.get(sid);
+        if (!info) {
           this.send(c, msg('error', { code: 'no_session', text: `会话 ${m.data.sid} 不存在` }));
           return;
+        }
+        if (c.terminal && (info.state === 'exited' || !mgr.pty(sid)?.alive || mode === 'thread')) {
+          throw new Error(`会话 ${sid} 已${info.interrupted ? '中断' : '退出'}，请从首页历史记录恢复`);
         }
         if (mode === 'thread' || mode === 'both') {
           c.threadSubs.add(m.data.sid);
           this.send(c, msg('thread.snapshot', { sid: m.data.sid, items: mgr.threadSnapshot(m.data.sid) }));
-        }
+        } else c.threadSubs.delete(m.data.sid);
         const side = mgr.sideSnapshot(m.data.sid);
         if (side) this.send(c, msg('side.state', { sid: m.data.sid, side }));
         if (mode === 'thread') {
           c.subs.delete(m.data.sid);
+          c.syncing.delete(m.data.sid);
           c.stale.delete(m.data.sid);
           return;
         }
-        c.subs.add(m.data.sid);
-        await this.catchUp(c, m.data.sid, m.data.lastSeq);
+        c.subs.add(sid);
+        if (c.terminal) {
+          c.syncing.set(sid, Symbol());
+          await mgr.inOrder(sid, async () => {
+            if (!c.subs.has(sid) || !this.clients.has(c) || !mgr.pty(sid)?.alive) return;
+            if (!this.controls.get(sid)?.lease) this.changeOwner(sid, c);
+            else this.sendControl(c, sid);
+            await this.catchUp(c, sid, undefined);
+          });
+        } else await this.catchUp(c, sid, m.data.lastSeq);
         return;
       }
       case 'unsub':
+        c.syncing.delete(m.data.sid);
         c.subs.delete(m.data.sid);
         c.threadSubs.delete(m.data.sid);
         c.stale.delete(m.data.sid);
+        this.release(c, m.data.sid);
         return;
-      case 'term.input':
-        mgr.write(m.data.sid, m.data.data);
+      case 'control.take': {
+        const { sid } = m.data;
+        await mgr.inOrder(sid, async () => {
+          const state = this.controls.get(sid);
+          if (!state?.lease || state.lease !== m.lease || !mgr.pty(sid)?.alive || mgr.get(sid)?.state === 'exited') throw new Error('控制权已变化，请核对会话状态');
+          if (c.ws.readyState !== c.ws.OPEN || (!c.subs.has(sid) && !c.threadSubs.has(sid)) || c.syncing.has(sid) || c.stale.has(sid)) throw new Error('请先打开会话并等待同步完成');
+          if (state.owner === c) return;
+          this.changeOwner(sid, c);
+          await this.refreshScreens(sid);
+        });
+        if (m.id) this.send(c, msg('ack', { id: m.id, sid }));
         return;
-      case 'term.resize':
-        mgr.pty(m.data.sid)?.resize(m.data.cols, m.data.rows);
+      }
+      case 'term.input': {
+        const { sid, data } = m.data;
+        this.checkOwner(c, sid, m.lease);
+        const input = c.input.push(sid, data);
+        if (input === null || input === '') return;
+        await this.write(c, m, async () => {
+          const complete = await input;
+          if (!complete) throw new Error('粘贴超时或过长，已丢弃未完成的输入');
+          this.checkOwner(c, sid, m.lease);
+          if (!mgr.write(sid, complete)) throw new Error('终端已关闭，未写入');
+        });
         return;
+      }
+      case 'term.resize': {
+        const { sid, cols, rows } = m.data;
+        await this.write(c, m, async () => {
+          const p = mgr.pty(sid);
+          if (!p?.alive || (p.cols === cols && p.rows === rows)) return;
+          p.resize(cols, rows);
+          if (this.controls.has(sid)) {
+            this.publishControl(sid);
+            await this.refreshScreens(sid);
+          }
+        });
+        return;
+      }
       case 'ping':
         this.send(c, msg('pong', {}));
         return;
@@ -560,35 +714,34 @@ export class AppServer {
         const slashDelay = this.o.submitDelayMs ?? (isCodex ? 160 : 80);
         // 同一会话的命令排队：上一条的文字和回车都写完，再写下一条。
         // 否则几条命令几乎同时到（手机网络卡住后一起送达）时，文字会粘在一起，比如 /usage/usage/usage。
-        await this.inOrder(d.sid, async () => {
-          if (d.kind === 'key') return mgr.write(d.sid, KEY_BYTES[d.key]);
+        await this.write(c, m, async () => {
+          const write = (data: string) => {
+            if (!mgr.write(d.sid, data)) throw new Error('终端已关闭，输入未完成，请核对终端');
+          };
+          if (d.kind === 'key') return write(KEY_BYTES[d.key]);
+          const focused = d.kind === 'paste' && d.target === 'focused';
+          if (!focused && mgr.get(d.sid)?.pending) throw new Error('电脑正在等待确认，请先核对待办');
           if (d.kind === 'slash') {
             const isSideSlash = /^\/(?:side|btw)(?:\s|$)/i.test(d.value.trim());
             if (!isSideSlash) await mgr.ensureMainFocus(d.sid);
             await mgr.runSlashCommand(d.sid, d.value, async () => {
-              mgr.write(d.sid, d.value);
+              write(d.value);
               await sleep(slashDelay);
-              mgr.write(d.sid, '\r');
+              if (mgr.get(d.sid)?.pending) throw new Error('待办已变化，命令未提交，请核对终端');
+              write('\r');
               await sleep(CMD_GAP_MS);
             });
             return;
           }
-          const toFocused = d.target === 'focused';
-          if (d.submit) {
-            if (!toFocused) {
-              await mgr.ensureMainFocus(d.sid);
-              mgr.recordSubmittedPrompt(d.sid, d.value);
-            } else if (mgr.isSideFocused(d.sid)) {
-              mgr.recordFocusedSideUser(d.sid, d.value);
-            } else {
-              mgr.recordSubmittedPrompt(d.sid, d.value);
-            }
-          }
+          if (d.submit && !focused) await mgr.ensureMainFocus(d.sid);
           // 先写文本再单独发回车，避免被当成粘贴的一部分（M0 S6 的做法）
-          mgr.write(d.sid, bracketedPaste(d.value, false));
+          write(bracketedPaste(d.value, false));
           if (!d.submit) return;
           await sleep(submitDelay(d.value, pasteDelay));
-          mgr.write(d.sid, '\r');
+          if (!focused && mgr.get(d.sid)?.pending) throw new Error('待办已变化，文字未提交，请核对终端');
+          write('\r');
+          if (focused && mgr.isSideFocused(d.sid)) mgr.recordFocusedSideUser(d.sid, d.value);
+          else mgr.recordSubmittedPrompt(d.sid, d.value);
           // 给 claude 一点时间处理回车，下一条再来
           await sleep(CMD_GAP_MS);
         });
@@ -597,19 +750,19 @@ export class AppServer {
       }
       case 'side': {
         const d = m.data;
-        await this.inOrder(d.sid, () => mgr.handleSide(d.sid, d, this.o.submitDelayMs));
+        await this.write(c, m, () => mgr.handleSide(d.sid, d, this.o.submitDelayMs));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }
       case 'approval': {
         const d = m.data;
-        await this.inOrder(d.sid, () => mgr.respondApproval(d.sid, d.action, d.reply));
+        await this.write(c, m, () => mgr.respondApproval(d.sid, d.pendingId, d.action, d.reply));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }
       case 'answer': {
         const d = m.data;
-        await this.inOrder(d.sid, () => mgr.respondAnswer(d.sid, d.answers));
+        await this.write(c, m, () => mgr.respondAnswer(d.sid, d.pendingId, d.answers));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: d.sid }));
         return;
       }
@@ -619,25 +772,27 @@ export class AppServer {
         return;
       }
       case 'stop':
-        mgr.stop(m.data.sid);
+        await this.write(c, m, () => mgr.stop(m.data.sid));
         return;
       case 'resume': {
-        const info = await mgr.resume(m.data.sid);
-        if (m.id) this.send(c, msg('ack', { id: m.id, sid: info.sid }));
+        await mgr.inOrder(m.data.sid, async () => {
+          const info = await mgr.resume(m.data.sid);
+          if (m.id) this.send(c, msg('ack', { id: m.id, sid: info.sid }));
+        });
         return;
       }
       case 'dismiss':
-        mgr.dismiss(m.data.sid);
+        await mgr.inOrder(m.data.sid, () => mgr.dismiss(m.data.sid));
         return;
       case 'mute':
-        mgr.setMuted(m.data.sid, m.data.muted);
+        await this.write(c, m, () => mgr.setMuted(m.data.sid, m.data.muted));
         return;
       case 'limit.policy':
-        this.limits().setStrategy(m.data.sid, m.data.strategy);
+        await this.write(c, m, () => this.limits().setStrategy(m.data.sid, m.data.strategy));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: m.data.sid }));
         return;
       case 'limit.cancel':
-        this.limits().cancel(m.data.sid);
+        await this.write(c, m, () => this.limits().cancel(m.data.sid));
         if (m.id) this.send(c, msg('ack', { id: m.id, sid: m.data.sid }));
         return;
     }
@@ -647,22 +802,41 @@ export class AppServer {
     const p = this.o.manager.pty(sid);
     if (!p) return this.send(c, msg('error', { code: 'no_session', text: `会话 ${sid} 不存在` }));
     c.stale.delete(sid);
-    const frames = lastSeq !== undefined ? p.since(lastSeq) : null;
-    if (frames) {
+    const ticket = Symbol();
+    c.syncing.set(sid, ticket);
+    try {
+      let frames = lastSeq !== undefined ? p.since(lastSeq) : null;
+      while (!frames) {
+        const snap = await p.snapshot();
+        if (c.syncing.get(sid) !== ticket || c.ws.readyState !== c.ws.OPEN) return;
+        frames = p.since(snap.seq);
+        if (frames) this.send(c, msg('term.snapshot', { sid, ...snap }));
+      }
       for (const f of frames) this.send(c, msg('term.data', { sid, seq: f.seq, data: f.data }));
-      return;
+      this.send(c, msg('term.ready', { sid, seq: p.seq }));
+    } finally {
+      if (c.syncing.get(sid) === ticket) c.syncing.delete(sid);
     }
-    const snap = await p.snapshot();
-    this.send(c, msg('term.snapshot', { sid, ...snap }));
-    // 快照之后、发送之前产生的帧
-    for (const f of p.since(snap.seq) ?? []) this.send(c, msg('term.data', { sid, seq: f.seq, data: f.data }));
   }
 
   private wireManager(): void {
     const mgr = this.o.manager;
     mgr.on('added', () => this.broadcast(msg('sessions', { list: mgr.list() })));
-    mgr.on('removed', (sid) => this.broadcast(msg('session.removed', { sid })));
-    mgr.on('session', (e) => this.broadcast(msg('session', e)));
+    mgr.on('removed', (sid) => {
+      this.controls.delete(sid);
+      for (const c of this.clients) {
+        c.input.cancel(sid);
+        c.subs.delete(sid);
+        c.threadSubs.delete(sid);
+        c.syncing.delete(sid);
+        c.stale.delete(sid);
+      }
+      this.broadcast(msg('session.removed', { sid }));
+    });
+    mgr.on('session', (e) => {
+      this.broadcast(msg('session', e));
+      if (e.patch.state === 'exited' && this.controls.delete(e.sid)) this.publishControl(e.sid);
+    });
     mgr.on('quota', (q) => this.broadcast(msg('quota', q)));
     mgr.on('commands', (list) => this.broadcast(msg('commands', { list })));
     mgr.on('notice', (n) => this.broadcast(msg('notice', n)));
@@ -677,7 +851,7 @@ export class AppServer {
     mgr.on('frame', (sid, f) => {
       for (const c of this.clients) {
         if (!c.authed || !c.subs.has(sid)) continue;
-        if (c.stale.has(sid)) continue;
+        if (c.stale.has(sid) || c.syncing.has(sid)) continue;
         if (c.ws.bufferedAmount > BACKPRESSURE_BYTES) {
           // 弱网：丢掉中间增量，等积压清空后补发快照
           c.stale.add(sid);

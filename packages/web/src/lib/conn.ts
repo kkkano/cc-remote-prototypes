@@ -2,8 +2,10 @@
 // 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
-import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
+import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionControl, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
+import { kvDel, kvGet, kvSet } from './store.ts';
+import { hasResult, type ReadTurns } from './tasks.ts';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -11,6 +13,12 @@ export type ConnStatus = 'connecting' | 'open' | 'closed' | 'unauthorized' | 'no
 
 export interface ConnState {
   status: ConnStatus;
+  authFailure?: 'revoked' | 'invalid';
+  capabilities: string[];
+  threadReady: Set<string>;
+  termReady: Set<string>;
+  controls: Record<string, SessionControl>;
+  readTurns: ReadTurns;
   serverVersion: string | null;
   refreshRequired: boolean;
   profiles: ProfileSummary[];
@@ -32,10 +40,11 @@ type TermSink = { snapshot(data: string, cols: number, rows: number): void; data
 export function captureToken(): string | null {
   const m = /^#token=([A-Za-z0-9_-]{16,})/.exec(location.hash);
   if (m) {
-    localStorage.setItem(TOKEN_KEY, m[1]!);
+    try { localStorage.setItem(TOKEN_KEY, m[1]!); } catch { /* 仅本次连接 */ }
     history.replaceState(null, '', location.pathname + location.search + '#/');
+    return m[1]!;
   }
-  return localStorage.getItem(TOKEN_KEY);
+  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
 }
 
 let noticeId = 0;
@@ -47,6 +56,8 @@ const PONG_WITHIN_MS = 5_000;
 const CMD_TIMEOUT_MS = 8_000;
 
 export type CmdData = Extract<ClientMessage, { t: 'cmd' }>['data'];
+
+export class Unconfirmed extends Error {}
 
 export class Conn {
   private ws: WebSocket | null = null;
@@ -61,11 +72,16 @@ export class Conn {
   private legacySideNotified = false;
   private retry = 0;
   private reqId = 0;
-  private lastRecv = 0;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private probeTimer?: ReturnType<typeof setTimeout>;
+  private probeDeadline = 0;
+  private handshake?: ReturnType<typeof setTimeout>;
+  private catchingUp = new Set<string>();
   private heartbeat: number | undefined;
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
-  state: ConnState = { status: 'connecting', serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, sides: {}, notices: [], device: null, push: null };
+  private noticeTimers = new Map<number, number>();
+  state: ConnState = { status: 'connecting', capabilities: [], threadReady: new Set(), termReady: new Set(), controls: {}, readTurns: {}, serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, sides: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -76,14 +92,12 @@ export class Conn {
   /** 配对成功后换上新令牌并重连；null 表示清除 */
   setToken(t: string | null): void {
     this._token = t;
-    if (t) localStorage.setItem(TOKEN_KEY, t);
-    else localStorage.removeItem(TOKEN_KEY);
-    const ws = this.ws;
-    this.ws = null;
-    if (ws) {
-      ws.onclose = null;
-      ws.close();
-    }
+    try {
+      if (t) localStorage.setItem(TOKEN_KEY, t);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch { /* 仅本次连接 */ }
+    this.disconnect();
+    this.clearDevice();
     this.retry = 0;
     this.start();
   }
@@ -111,36 +125,60 @@ export class Conn {
   };
 
   start(): void {
+    if (this.ws) return;
+    clearTimeout(this.retryTimer);
     if (!this._token) return this.set({ status: 'no-token' });
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
     this.ws = ws;
     this.set({ status: 'connecting' });
-    ws.onopen = () => ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token } }));
+    this.handshake = setTimeout(() => { if (this.ws === ws) this.reconnectNow(); }, 10_000);
+    ws.onopen = () => {
+      if (this.ws === ws) ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token, client: 'web' } }));
+    };
     ws.onmessage = (ev) => {
-      this.lastRecv = Date.now();
+      if (this.ws !== ws) return;
+      clearTimeout(this.probeTimer);
+      this.probeDeadline = 0;
       this.onMessage(JSON.parse(String(ev.data)) as ServerMessage);
     };
     clearInterval(this.heartbeat);
     this.heartbeat = window.setInterval(() => this.probe(PONG_WITHIN_MS), PING_EVERY_MS);
     ws.onclose = (ev) => {
-      this.ws = null;
-      clearInterval(this.heartbeat);
-      this.rejectPending();
+      if (this.ws !== ws) return;
+      this.disconnect();
       if (ev.code === 4003) {
         // 令牌失效或设备被吊销：清掉，回到配对页
         this._token = null;
-        localStorage.removeItem(TOKEN_KEY);
-        return this.set({ status: 'unauthorized', device: null });
+        try { localStorage.removeItem(TOKEN_KEY); } catch { /* 已清除内存中的令牌 */ }
+        this.clearDevice();
+        return this.set({ status: 'unauthorized', authFailure: ev.reason === 'revoked' ? 'revoked' : 'invalid' });
       }
       this.set({ status: 'closed' });
       const delay = Math.min(10000, 500 * 2 ** this.retry++);
-      setTimeout(() => this.start(), delay);
+      this.retryTimer = setTimeout(() => this.start(), delay);
     };
   }
 
-  private rejectPending(): void {
-    for (const p of this.pending.values()) p.reject(new Error('连接已断开'));
+  private clearDevice(): void {
+    this.threadSubs.clear();
+    this.sinks.clear();
+    this.lastSeq.clear();
+    this.set({ authFailure: undefined, device: null, push: null, sessions: [], threads: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, capabilities: [], serverVersion: null, refreshRequired: false });
+  }
+
+  private disconnect(): void {
+    const ws = this.ws;
+    this.ws = null;
+    clearInterval(this.heartbeat);
+    clearTimeout(this.probeTimer);
+    this.probeDeadline = 0;
+    clearTimeout(this.handshake);
+    clearTimeout(this.retryTimer);
+    ws?.close();
+    this.catchingUp.clear();
+    this.set({ status: 'closed', controls: {}, threadReady: new Set(), termReady: new Set() });
+    for (const p of this.pending.values()) p.reject(new Unconfirmed('连接已断开，结果待核实，请核对对话或终端'));
     this.pending.clear();
     this.sidePending.clear();
   }
@@ -158,30 +196,85 @@ export class Conn {
   private probe(within: number): void {
     const ws = this.ws;
     if (!ws || this.state.status !== 'open') return;
-    const sentAt = Date.now();
-    if (!this.raw('ping', {})) return;
-    setTimeout(() => {
-      if (this.ws === ws && this.lastRecv < sentAt) this.reconnectNow();
+    const deadline = Date.now() + within;
+    if (this.probeDeadline && this.probeDeadline <= deadline) return;
+    if (!this.raw('ping', {})) return this.reconnectNow();
+    this.probeDeadline = deadline;
+    clearTimeout(this.probeTimer);
+    this.probeTimer = setTimeout(() => {
+      if (this.ws === ws) this.reconnectNow();
     }, within);
   }
 
   /** 丢掉卡住的连接，马上重连（不等它自己超时，可能要好几分钟） */
-  private reconnectNow(): void {
-    const ws = this.ws;
-    if (!ws) return;
-    this.ws = null;
-    ws.onclose = null;
-    ws.onmessage = null;
-    clearInterval(this.heartbeat);
-    try {
-      ws.close();
-    } catch {
-      // 忽略
-    }
-    this.rejectPending();
-    this.set({ status: 'closed' });
+  reconnectNow(): void {
+    this.disconnect();
     this.retry = 0;
     this.start();
+  }
+
+  synced(sid: string): boolean {
+    return this.state.status === 'open' && this.state.sessions.some((s) => s.sid === sid)
+      && (!this.threadSubs.has(sid) || this.state.threadReady.has(sid))
+      && (!this.sinks.has(sid) || this.state.termReady.has(sid));
+  }
+
+  ready(sid: string): boolean {
+    return this.synced(sid) && this.state.controls[sid]?.mine !== false;
+  }
+
+  markRead(sid: string, turnId: string): void {
+    const session = this.state.sessions.find((s) => s.sid === sid);
+    const device = this.state.device;
+    if (!device || !session || !hasResult(session) || session.turn?.id !== turnId || !this.state.threadReady.has(sid)) return;
+    const task = session.taskId ?? sid;
+    if (this.state.readTurns[task] === turnId) return;
+    this.set({ readTurns: { ...this.state.readTurns, [task]: turnId } });
+    void kvSet(`read:${device.id}:${task}`, turnId);
+  }
+
+  private syncReadTurns(sessions: SessionInfo[]): void {
+    const device = this.state.device?.id;
+    if (!device) return;
+    const before = new Set(this.state.sessions.map((s) => s.taskId ?? s.sid));
+    const current = new Set(sessions.map((s) => s.taskId ?? s.sid));
+    const readTurns = { ...this.state.readTurns };
+    for (const task of before) {
+      if (current.has(task)) continue;
+      delete readTurns[task];
+      void kvDel(`read:${device}:${task}`);
+    }
+    this.set({ readTurns });
+    for (const task of current) {
+      if (before.has(task)) continue;
+      void kvGet<string>(`read:${device}:${task}`).then((turn) => {
+        if (!turn || this.state.device?.id !== device || this.state.readTurns[task]) return;
+        if (this.state.sessions.some((s) => (s.taskId ?? s.sid) === task)) this.set({ readTurns: { ...this.state.readTurns, [task]: turn } });
+      });
+    }
+  }
+
+  private replaceSessions(sessions: SessionInfo[]): void {
+    this.syncReadTurns(sessions);
+    const ids = new Set(sessions.map((s) => s.sid));
+    const threads = { ...this.state.threads };
+    const sides = { ...this.state.sides };
+    const controls = { ...this.state.controls };
+    const threadReady = new Set(this.state.threadReady);
+    const termReady = new Set(this.state.termReady);
+    for (const sid of new Set([...Object.keys(threads), ...Object.keys(sides), ...Object.keys(controls), ...this.threadSubs, ...this.sinks.keys()])) {
+      if (ids.has(sid)) continue;
+      delete threads[sid];
+      delete sides[sid];
+      delete controls[sid];
+      this.threadSubs.delete(sid);
+      this.sinks.delete(sid);
+      this.lastSeq.delete(sid);
+      this.catchingUp.delete(sid);
+      threadReady.delete(sid);
+      termReady.delete(sid);
+    }
+    this.set({ sessions, threads, sides, controls, threadReady, termReady });
   }
 
   private onMessage(m: ServerMessage): void {
@@ -190,32 +283,41 @@ export class Conn {
         this.retry = 0;
         this.legacyNoSide = false;
         this.legacySideNotified = false;
-        this.set({ status: 'open', serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push });
+        this.set({ capabilities: m.data.capabilities ?? [], serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push, quotas: {}, commands: [] });
         // 重连后恢复订阅（按当前需要选择 thread / term / both）
         const sids = new Set([...this.sinks.keys(), ...this.threadSubs]);
         for (const sid of sids) this.sendSub(sid);
         return;
       }
       case 'sessions':
-        return this.set({ sessions: m.data.list });
+        clearTimeout(this.handshake);
+        this.replaceSessions(m.data.list);
+        return this.set({ status: 'open' });
       case 'commands':
         return this.set({ commands: m.data.list });
-      case 'session':
-        return this.set({ sessions: this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s)) });
-      case 'session.removed': {
-        const nextThreads = { ...this.state.threads };
-        const nextSides = { ...this.state.sides };
-        delete nextThreads[m.data.sid];
-        delete nextSides[m.data.sid];
-        return this.set({ sessions: this.state.sessions.filter((s) => s.sid !== m.data.sid), threads: nextThreads, sides: nextSides });
+      case 'session': {
+        const sessions = this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s));
+        if (m.data.patch.taskId) this.syncReadTurns(sessions);
+        return this.set({ sessions });
+      }
+      case 'session.removed':
+        return this.replaceSessions(this.state.sessions.filter((s) => s.sid !== m.data.sid));
+      case 'control': {
+        const controls = { ...this.state.controls };
+        if (m.data.lease || m.data.draft) controls[m.data.sid] = m.data;
+        else delete controls[m.data.sid];
+        return this.set({ controls });
       }
       case 'quota':
         return this.set({ quotas: { ...this.state.quotas, [m.data.group]: m.data } });
       case 'thread.snapshot':
-        return this.set({ threads: { ...this.state.threads, [m.data.sid]: m.data.items } });
+        if (!this.threadSubs.has(m.data.sid)) return;
+        return this.set({ threadReady: new Set(this.state.threadReady).add(m.data.sid), threads: { ...this.state.threads, [m.data.sid]: m.data.items } });
       case 'side.state':
+        if (!this.threadSubs.has(m.data.sid) && !this.sinks.has(m.data.sid)) return;
         return this.set({ sides: { ...this.state.sides, [m.data.sid]: m.data.side } });
       case 'thread.upsert': {
+        if (!this.threadSubs.has(m.data.sid) || !this.state.threadReady.has(m.data.sid)) return;
         const cur = this.state.threads[m.data.sid] ?? [];
         const next = cur.slice();
         const indexById = new Map<string, number>();
@@ -231,14 +333,35 @@ export class Conn {
         return this.set({ threads: { ...this.state.threads, [m.data.sid]: next } });
       }
       case 'term.snapshot':
+        if (!this.sinks.has(m.data.sid) || m.data.seq < (this.lastSeq.get(m.data.sid) ?? 0)) return;
         this.lastSeq.set(m.data.sid, m.data.seq);
         this.sinks.get(m.data.sid)?.snapshot(m.data.data, m.data.cols, m.data.rows);
+        if (!this.state.capabilities.includes('term.ready')) this.markTerminalReady(m.data.sid);
         return;
-      case 'term.data':
-        this.lastSeq.set(m.data.sid, m.data.seq);
-        this.sinks.get(m.data.sid)?.data(m.data.data);
+      case 'term.ready':
+        if (this.sinks.has(m.data.sid) && this.lastSeq.get(m.data.sid) === m.data.seq) this.markTerminalReady(m.data.sid);
         return;
+      case 'term.data': {
+        const { sid, seq, data } = m.data;
+        const last = this.lastSeq.get(sid);
+        if (!this.sinks.has(sid) || last === undefined || seq <= last) return;
+        if (seq !== last + 1) {
+          if (!this.catchingUp.has(sid)) {
+            this.catchingUp.add(sid);
+            const termReady = new Set(this.state.termReady);
+            termReady.delete(sid);
+            this.set({ termReady });
+            this.sendSub(sid);
+          }
+          return;
+        }
+        this.lastSeq.set(sid, seq);
+        this.sinks.get(sid)?.data(data);
+        return;
+      }
       case 'notice':
+        // 旧版未重启的后台进程每次启动 Claude 都会广播这条 env 覆盖提醒，静默忽略
+        if (m.data.level === 'warn' && /settings\.json 的 env 设置了 .+，会覆盖 Profile 里的同名变量/.test(m.data.text)) return;
         return this.notify(m.data.level, m.data.text);
       case 'ack': {
         const p = this.pending.get(m.data.id);
@@ -273,25 +396,62 @@ export class Conn {
 
   notify(level: string, text: string): void {
     const id = ++noticeId;
-    this.set({ notices: [...this.state.notices, { id, level, text }].slice(-3) });
-    setTimeout(() => this.set({ notices: this.state.notices.filter((n) => n.id !== id) }), 5000);
+    // 相同文案短时间重复到达时保留最新一条，避免刷屏
+    const prev = this.state.notices.filter((n) => {
+      if (n.text !== text) return true;
+      const t = this.noticeTimers.get(n.id);
+      if (t !== undefined) clearTimeout(t);
+      this.noticeTimers.delete(n.id);
+      return false;
+    });
+    const next = [...prev, { id, level, text }];
+    while (next.length > 3) {
+      const dropped = next.shift()!;
+      const t = this.noticeTimers.get(dropped.id);
+      if (t !== undefined) clearTimeout(t);
+      this.noticeTimers.delete(dropped.id);
+    }
+    this.set({ notices: next });
+    const timer = window.setTimeout(() => this.dismissNotice(id), 5000);
+    this.noticeTimers.set(id, timer);
+  }
+
+  dismissNotice(id: number): void {
+    const t = this.noticeTimers.get(id);
+    if (t !== undefined) clearTimeout(t);
+    this.noticeTimers.delete(id);
+    if (!this.state.notices.some((n) => n.id === id)) return;
+    this.set({ notices: this.state.notices.filter((n) => n.id !== id) });
   }
 
   private raw(t: string, data: unknown, id?: string): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify({ v: 1, t, data, ...(id ? { id } : {}) }));
-    return true;
+    const sid = (data as { sid?: string }).sid;
+    if (t !== 'sub' && t !== 'unsub') {
+      if (this.state.status !== 'open' || (sid && !this.synced(sid))) return false;
+      if (sid && t !== 'control.take' && this.state.controls[sid]?.mine === false) return false;
+    }
+    try {
+      const lease = sid && this.state.controls[sid]?.lease;
+      this.ws.send(JSON.stringify({ v: 1, t, data, ...(id ? { id } : {}), ...(lease ? { lease } : {}) }));
+      return true;
+    } catch { return false; }
   }
 
   /** 需要确认结果的请求（启动会话、命令） */
   request(t: string, data: unknown, timeoutMs = 60_000): Promise<string | undefined> {
     const id = `r${++this.reqId}`;
     return new Promise((resolve, reject) => {
-      if (!this.raw(t, data, id)) return reject(new Error('未连接'));
-      this.pending.set(id, { resolve, reject });
-      setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error('请求超时'));
+      if (!this.raw(t, data, id)) return reject(new Error('电脑尚未同步，未写入'));
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new Unconfirmed('电脑回执超时，结果待核实，请核对对话或终端'));
+        this.reconnectNow();
       }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (sid) => { clearTimeout(timer); resolve(sid); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
     });
   }
 
@@ -305,28 +465,25 @@ export class Conn {
     if (existing) return existing;
     const p = this.request('cmd', data, CMD_TIMEOUT_MS)
       .then(() => undefined)
-      .catch((e: Error) => {
-        if (e.message === '请求超时') {
-          this.reconnectNow();
-          throw new Error('电脑没有回应（网络可能卡住了），命令可能没有发出，正在重新连接');
-        }
-        throw new Error(e.message === '未连接' ? '没有连上电脑，命令没有发出' : `命令没有发出：${e.message}`);
-      })
       .finally(() => this.inflight.delete(key));
     this.inflight.set(key, p);
     return p;
   }
 
   send(t: string, data: unknown): boolean {
-    return this.raw(t, data);
+    const sent = this.raw(t, data);
+    if (!sent && t !== 'term.resize') this.notify('warn', '电脑尚未同步，未写入');
+    return sent;
   }
 
-  async approve(sid: string, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
-    await this.request('approval', { sid, action, ...(reply ? { reply } : {}) }, CMD_TIMEOUT_MS);
+  async approve(sid: string, pendingId: string, action: 'allow' | 'always' | 'deny', reply?: string): Promise<void> {
+    if (!this.state.capabilities.includes('pendingId')) throw new Error('旧版后台请在终端处理审批');
+    await this.request('approval', { sid, pendingId, action, ...(reply ? { reply } : {}) }, CMD_TIMEOUT_MS);
   }
 
-  async answer(sid: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
-    await this.request('answer', { sid, answers }, 15_000);
+  async answer(sid: string, pendingId: string, answers: { indexes: number[]; custom?: string }[]): Promise<void> {
+    if (!this.state.capabilities.includes('pendingId')) throw new Error('旧版后台请在终端回答问题');
+    await this.request('answer', { sid, pendingId, answers }, 15_000);
   }
 
   private notifyLegacySideOnce(): void {
@@ -422,12 +579,17 @@ export class Conn {
     if (this.state.device) this.set({ device: { ...this.state.device, ...patch } });
   }
 
+  private markTerminalReady(sid: string): void {
+    this.catchingUp.delete(sid);
+    this.set({ termReady: new Set(this.state.termReady).add(sid) });
+  }
+
   private sendSub(sid: string): void {
     const hasTerm = this.sinks.has(sid);
     const hasThread = this.threadSubs.has(sid);
     if (!hasTerm && !hasThread) return;
     const mode = hasTerm && hasThread ? 'both' : hasTerm ? 'term' : 'thread';
-    const lastSeq = hasTerm ? this.lastSeq.get(sid) : undefined;
+    const lastSeq = hasTerm && this.state.capabilities.includes('term.ready') ? this.lastSeq.get(sid) : undefined;
     this.raw('sub', { sid, mode, ...(lastSeq !== undefined ? { lastSeq } : {}) });
   }
 
@@ -436,6 +598,9 @@ export class Conn {
     this.sendSub(sid);
     return () => {
       this.threadSubs.delete(sid);
+      const threadReady = new Set(this.state.threadReady);
+      threadReady.delete(sid);
+      this.set({ threadReady });
       if (this.sinks.has(sid)) this.sendSub(sid);
       else this.raw('unsub', { sid });
     };
@@ -446,7 +611,12 @@ export class Conn {
     this.lastSeq.delete(sid); // 新挂载的终端是空的，要全量快照
     this.sendSub(sid);
     return () => {
+      if (this.sinks.get(sid) !== sink) return;
       this.sinks.delete(sid);
+      this.catchingUp.delete(sid);
+      const termReady = new Set(this.state.termReady);
+      termReady.delete(sid);
+      this.set({ termReady });
       this.lastSeq.delete(sid);
       if (this.threadSubs.has(sid)) this.sendSub(sid);
       else this.raw('unsub', { sid });

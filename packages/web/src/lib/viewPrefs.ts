@@ -1,4 +1,4 @@
-// 会话页的显示选项（只存在这台设备的浏览器里）：快捷命令和按键行怎么显示、是否挡住 Claude 自己的输入框、字号。
+// 只保存在当前浏览器的界面与触感偏好。
 import { useSyncExternalStore } from 'react';
 
 /** row：常驻一行；panel：收进输入框旁的 / 按钮 */
@@ -10,6 +10,7 @@ export type KeysMode = 'always' | 'auto' | 'never';
 export type SessionViewMode = 'thread' | 'term';
 
 export interface ViewPrefs {
+  haptics: boolean;
   dock: DockMode;
   keys: KeysMode;
   /** 挡住终端底部 Claude 自己的输入框和状态栏 */
@@ -19,7 +20,7 @@ export interface ViewPrefs {
 }
 
 const KEY = 'ccremote.view';
-const DEFAULTS: ViewPrefs = { dock: 'panel', keys: 'auto', hideClaudeInput: true, fontSize: 12, defaultView: 'thread' };
+const DEFAULTS: ViewPrefs = { haptics: true, dock: 'panel', keys: 'auto', hideClaudeInput: true, fontSize: 12, defaultView: 'thread' };
 const listeners = new Set<() => void>();
 
 function read(): ViewPrefs {
@@ -35,9 +36,15 @@ function read(): ViewPrefs {
 
 let current = read();
 
+export function getViewPrefs(): ViewPrefs {
+  return current;
+}
+
 export function setViewPrefs(patch: Partial<ViewPrefs>): void {
   current = { ...current, ...patch };
-  localStorage.setItem(KEY, JSON.stringify(current));
+  try {
+    localStorage.setItem(KEY, JSON.stringify(current));
+  } catch { /* 禁用存储时，偏好在本页内生效。 */ }
   for (const l of listeners) l();
 }
 
@@ -47,6 +54,6 @@ export function useViewPrefs(): ViewPrefs {
       listeners.add(l);
       return () => listeners.delete(l);
     },
-    () => current,
+    getViewPrefs,
   );
 }

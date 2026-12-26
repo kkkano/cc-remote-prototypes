@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { ConversationSummary, DirListing } from '@ccremote/protocol';
 import type { Profile } from '../config/schema.ts';
 import { ConfigError } from '../config/load.ts';
-import { redact } from '../config/secrets.ts';
+import { cleanUserText, extractCodexUserText, shortTitle } from './thread.ts';
 import { codexHomeOf } from '../launch/codex.ts';
 import { EnvBuilder } from '../launch/env.ts';
 import { expandHome } from '../paths.ts';
@@ -139,10 +139,6 @@ function linesOf(file: string, size: number, tail = false): Line[] {
   return bytes.subarray(from, to).toString('utf8').split('\n').map(parse).filter((j): j is Line => !!j);
 }
 
-function shortTitle(text: string): string {
-  return redact(text).replace(/\s+/g, ' ').trim().slice(0, 120);
-}
-
 type Candidate = { id: string; file: string; size: number; updatedAt: number };
 
 /** 不跟随记录目录中的链接；文件删除、无权限或损坏只影响这一条。 */
@@ -198,10 +194,14 @@ async function summaries(home: string, agent: 'claude' | 'codex', cwd?: string):
       let dir = cwd ?? '';
       let prompt = '';
       if (agent === 'claude') {
-        const first = head.find((j) => j.type === 'user' && !j.isMeta && !j.isSidechain && j.message?.role === 'user' && textOf(j.message.content).trim() && !textOf(j.message.content).trim().startsWith('<'));
-        if (!first) continue;
-        prompt = textOf(first.message?.content);
-        dir = first.cwd ?? head.find((j) => !j.isSidechain && j.cwd)?.cwd ?? dir;
+        for (const j of head) {
+          if (j.type !== 'user' || j.isMeta || j.isSidechain || j.message?.role !== 'user') continue;
+          const text = cleanUserText(textOf(j.message.content));
+          if (!text || text.startsWith('/') || text.startsWith('<')) continue;
+          prompt = text;
+          dir = j.cwd ?? head.find((row) => !row.isSidechain && row.cwd)?.cwd ?? dir;
+          break;
+        }
       } else {
         const meta = head.find((j) => j.type === 'session_meta')?.payload;
         if (!meta || typeof meta.id !== 'string' || !ID_RE.test(meta.id) || typeof meta.cwd !== 'string') continue;
@@ -211,12 +211,15 @@ async function summaries(home: string, agent: 'claude' | 'codex', cwd?: string):
         if (!f.file.endsWith(`-${id}.jsonl`)) continue;
         dir = meta.cwd;
         if (cwd && recordDirKey(dir) !== recordDirKey(cwd)) continue;
-        const first = head.find((j) => j.type === 'response_item' && j.payload?.type === 'message' && j.payload.role === 'user' && textOf(j.payload.content).trim() && !textOf(j.payload.content).trim().startsWith('<'));
-        // Codex 的 input_text 与 Claude 的 text 结构略有不同。
-        prompt = first ? textOf(first.payload?.content) : '';
-        if (!prompt) continue;
+        for (const j of head) {
+          if (j.type !== 'response_item' || j.payload?.type !== 'message' || j.payload.role !== 'user') continue;
+          const text = extractCodexUserText(j.payload);
+          if (!text || text.startsWith('/')) continue;
+          prompt = text;
+          break;
+        }
       }
-      if (!dir || seen.has(id)) continue;
+      if (!prompt || !dir || seen.has(id)) continue;
       const tail = linesOf(f.file, f.size, true).reverse();
       const custom = tail.find((j) => !j.isSidechain && j.type === 'custom-title' && typeof j.customTitle === 'string')?.customTitle;
       const ai = tail.find((j) => !j.isSidechain && (j.type === 'ai-title' || j.type === 'summary'));

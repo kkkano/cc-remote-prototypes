@@ -2,6 +2,7 @@
 import type { AgentKind, DiffBlock, PendingPrompt, QuestionItem, ThreadItem, TodoItem, ToolCategory, WebSource } from '@ccremote/protocol';
 import type { RolloutLine } from './rollout.ts';
 import type { HookPayload } from '../state/machine.ts';
+import { redact } from '../config/secrets.ts';
 import { buildTextDiff, buildWriteDiff, parseApplyPatch, shortPath } from './diff.ts';
 
 type Obj = Record<string, unknown>;
@@ -11,7 +12,13 @@ const num = (v: unknown): number | undefined => (typeof v === 'number' && Number
 
 const MAX_ITEMS = 400;
 const MAX_OUTPUT_CHARS = 8000;
+const MAX_FULL_OUTPUT_CHARS = 2 * 1024 * 1024;
 const MAX_THINKING_CHARS = 12000;
+
+/** 历史列表和本轮预览均先处理完整文本中的凭据，再限制展示长度。 */
+export function shortTitle(text: string, max = 120): string {
+  return redact(text).replace(/\s+/g, ' ').trim().slice(0, max);
+}
 
 function clip(s: string, max: number): string {
   return s.length > max ? s.slice(0, max) + '\n…（已截断）' : s;
@@ -509,7 +516,7 @@ export function extractQuestions(input: Obj | null): QuestionItem[] {
 }
 
 export function formatToolOutput(raw: unknown): string {
-  if (typeof raw === 'string') return clip(raw.trim(), MAX_OUTPUT_CHARS);
+  if (typeof raw === 'string') return raw.trim();
   if (Array.isArray(raw)) {
     const texts = raw
       .map((p) => {
@@ -517,18 +524,18 @@ export function formatToolOutput(raw: unknown): string {
         return typeof p === 'string' ? p : o && typeof o.text === 'string' ? o.text : '';
       })
       .filter(Boolean);
-    return clip(texts.join('\n').trim(), MAX_OUTPUT_CHARS);
+    return texts.join('\n').trim();
   }
   const o = obj(raw);
   if (!o) return '';
   if (typeof o.stdout === 'string' || typeof o.stderr === 'string') {
     const combined = [str(o.stdout), str(o.stderr)].filter(Boolean).join('\n').trim();
-    return clip(combined, MAX_OUTPUT_CHARS);
+    return combined;
   }
-  if (typeof o.content === 'string') return clip(o.content.trim(), MAX_OUTPUT_CHARS);
-  if (typeof o.text === 'string') return clip(o.text.trim(), MAX_OUTPUT_CHARS);
+  if (typeof o.content === 'string') return o.content.trim();
+  if (typeof o.text === 'string') return o.text.trim();
   try {
-    return clip(JSON.stringify(o, null, 2), MAX_OUTPUT_CHARS);
+    return JSON.stringify(o, null, 2);
   } catch {
     return '';
   }
@@ -560,7 +567,8 @@ export function buildApprovalPrompt(
     title: `${actor} ${verb}`,
     detail: info.detail || fallbackMessage || info.summary || '请确认是否允许继续执行',
     ...(info.diff ? { diff: info.diff } : {}),
-    allowAlways: true,
+    allowAlways: false,
+    terminalOnly: tool === 'Permission',
     createdAt: now,
   };
 }
@@ -572,7 +580,7 @@ export function extractScreenApproval(agent: AgentKind, screen: string, now: num
     .map((l) => l.trim())
     .filter(Boolean);
   const actor = agent === 'codex' ? 'Codex' : 'Claude Code';
-  if (/Trust this folder\?/i.test(screen)) {
+  if (lines.slice(-6).some((line) => /^Trust this folder\?$/i.test(line))) {
     const dirLine = lines.find((l) => /^[A-Za-z]:\\|^\//.test(l));
     return {
       kind: 'approval',
@@ -580,13 +588,18 @@ export function extractScreenApproval(agent: AgentKind, screen: string, now: num
       tool: 'Permission',
       title: `${actor} 请求信任此文件夹`,
       detail: dirLine
-        ? `是否信任目录 ${dirLine}？允许后即可正常开始对话。`
-        : '首次进入该目录需要确认信任，点击允许即可继续。',
+        ? `请在终端确认是否信任目录 ${dirLine}`
+        : '请在终端确认是否信任此目录',
       allowAlways: false,
+      terminalOnly: true,
       createdAt: now,
     };
   }
-  const cmdLine = lines.find((l) => /^\$\s+\S/.test(l));
+  const commandIndex = lines.findLastIndex((l) => /^\$\s+\S/.test(l));
+  const cmdLine = lines[commandIndex];
+  const firstOption = lines[commandIndex + 1] ?? '';
+  const confirm = /^Press enter to confirm or esc to cancel$/i.test(lines.at(-1) ?? '');
+  const selected = /^[›❯>]\s*1\.\s+Yes, proceed(?: \(y\))?$/i.test(firstOption);
   const detail = cmdLine
     ? cmdLine.replace(/^\$\s+/, '')
     : lines
@@ -600,7 +613,8 @@ export function extractScreenApproval(agent: AgentKind, screen: string, now: num
     tool: cmdLine ? 'Bash' : 'Permission',
     title: cmdLine ? `${actor} 想运行命令` : `${actor} 等待确认`,
     detail: detail || '请确认是否允许执行当前操作',
-    allowAlways: agent === 'claude',
+    allowAlways: false,
+    terminalOnly: !cmdLine || !confirm || !selected,
     createdAt: now,
   };
 }
@@ -709,8 +723,7 @@ export function extractSlashScreenOutput(before: string, after: string, command:
   while (diff.length && (!diff[diff.length - 1]!.trim() || SLASH_CHROME_LINE.test(diff[diff.length - 1]!.trim()))) {
     diff.pop();
   }
-  const text = diff.join('\n').trim();
-  return text ? clip(text, MAX_OUTPUT_CHARS) : '';
+  return diff.join('\n').trim();
 }
 
 export interface IngestResult {
@@ -726,6 +739,8 @@ export class ThreadStore {
   private readonly items: ThreadItem[] = [];
   private readonly byId = new Map<string, number>();
   private readonly byCallId = new Map<string, string>();
+  private readonly fullOutputs = new Map<string, string>();
+  private outputChars = 0;
   private seq = 0;
   /** 最近一条待执行或运行中的工具信息，用来在 permission_prompt 到达时填充审批卡片 */
   private lastTool: { name: string; input: unknown; callId?: string } | null = null;
@@ -740,8 +755,38 @@ export class ThreadStore {
     return this.items.slice();
   }
 
-  getLastTool(): { name: string; input: unknown; callId?: string } | null {
-    return this.lastTool;
+  toolOutput(ref: string): string | undefined {
+    return this.fullOutputs.get(ref);
+  }
+
+  private forgetOutput(ref: string) {
+    this.outputChars -= this.fullOutputs.get(ref)?.length ?? 0;
+    this.fullOutputs.delete(ref);
+  }
+
+  /** 仅保留近期长输出供按需读取，避免每次手机重连都重传完整日志。 */
+  private storeOutput(output: string) {
+    if (output.length <= MAX_OUTPUT_CHARS) return { output };
+    // 复制节选，避免 V8 的字符串切片在缓存淘汰后仍引用整份日志。
+    const excerpt = Buffer.from(output.slice(0, MAX_OUTPUT_CHARS)).toString();
+    if (output.length > MAX_FULL_OUTPUT_CHARS) {
+      return { output: `${excerpt}\n…（输出超过缓存上限，完整内容请查看电脑上的会话记录）` };
+    }
+    for (const ref of this.fullOutputs.keys()) {
+      if (this.outputChars + output.length <= MAX_FULL_OUTPUT_CHARS) break;
+      this.forgetOutput(ref);
+    }
+    const outputRef = this.nextId('out');
+    this.fullOutputs.set(outputRef, output);
+    this.outputChars += output.length;
+    return { output: `${excerpt}\n…（已截断）`, outputRef };
+  }
+
+  /** 只有唯一、完整的在执行命令能把读屏审批和 rollout 工具输出关联起来。 */
+  commandCallId(command: string): string | undefined {
+    const matches = this.items.filter((item) => item.kind === 'tool' && item.status === 'running' && item.category === 'execute' && item.detail === command);
+    const match = matches[0];
+    return matches.length === 1 && match?.kind === 'tool' ? match.callId : undefined;
   }
 
   private nextId(prefix: string): string {
@@ -762,6 +807,7 @@ export class ThreadStore {
       this.byId.clear();
       this.items.forEach((it, i) => this.byId.set(it.id, i));
       for (const d of dropped) {
+        if (d.kind === 'tool' && d.outputRef) this.forgetOutput(d.outputRef);
         if (d.kind === 'tool' && d.callId && this.byCallId.get(d.callId) === d.id) {
           this.byCallId.delete(d.callId);
         }
@@ -869,7 +915,7 @@ export class ThreadStore {
       summary: cmd,
       status: 'done',
       detail: cmd,
-      output: clip(clean, MAX_OUTPUT_CHARS),
+      ...this.storeOutput(clean),
     });
   }
 
@@ -889,7 +935,7 @@ export class ThreadStore {
       // 如果刚通过 PreToolUse 创建了同名工具，合并到同一条，避免重复行
       const prevIdx = this.byId.get(this.lastHookToolId);
       const prev = prevIdx !== undefined ? this.items[prevIdx] : undefined;
-      if (prev && prev.kind === 'tool' && prev.name === params.name && prev.summary === info.summary && Math.abs(params.ts - prev.ts) < 10_000) {
+      if (prev && prev.kind === 'tool' && (!prev.callId || prev.callId === params.callId) && prev.name === params.name && prev.summary === info.summary && Math.abs(params.ts - prev.ts) < 10_000) {
         id = prev.id;
         this.lastHookToolId = null;
       }
@@ -921,6 +967,7 @@ export class ThreadStore {
       ...(info.skill ? { skill: info.skill } : {}),
       ...(info.mcp ? { mcp: info.mcp } : {}),
       ...(prevTool?.output ? { output: prevTool.output } : {}),
+      ...(prevTool?.outputRef ? { outputRef: prevTool.outputRef } : {}),
       ...(prevTool?.durationMs !== undefined ? { durationMs: prevTool.durationMs } : {}),
       ...(prevTool?.exitCode !== undefined ? { exitCode: prevTool.exitCode } : {}),
     };
@@ -968,10 +1015,12 @@ export class ThreadStore {
       finalStatus = 'empty';
     }
 
+    const { outputRef, ...previous } = prev;
+    if (params.output && outputRef) this.forgetOutput(outputRef);
     const updated: ThreadItem = {
-      ...prev,
+      ...previous,
       status: finalStatus,
-      ...(params.output ? { output: params.output } : {}),
+      ...(params.output ? this.storeOutput(params.output) : outputRef ? { outputRef } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
       ...(web ? { web } : {}),
@@ -1042,7 +1091,7 @@ export class ThreadStore {
             ...(structuredPhase ? { phase: structuredPhase } : {}),
           }),
         );
-        if (structuredPhase !== 'commentary') out.lastPreview = content.replace(/\s+/g, ' ').trim().slice(0, 100);
+        if (structuredPhase !== 'commentary') out.lastPreview = shortTitle(content, 100);
       } else if (Array.isArray(content)) {
         content.forEach((rawPart, i) => {
           const part = obj(rawPart);
@@ -1072,7 +1121,7 @@ export class ThreadStore {
                 ...(structuredPhase ? { phase: structuredPhase } : {}),
               }),
             );
-            if (structuredPhase !== 'commentary') out.lastPreview = part.text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            if (structuredPhase !== 'commentary') out.lastPreview = shortTitle(part.text, 100);
           } else if (pt === 'tool_use') {
             const name = str(part.name) || 'Tool';
             const callId = str(part.id) || undefined;
@@ -1100,6 +1149,7 @@ export class ThreadStore {
     switch (h.hook_event_name) {
       case 'UserPromptSubmit': {
         out.pending = null;
+        this.lastTool = null;
         out.changed.push(...this.finishStreaming({ now }));
         if (typeof h.prompt === 'string' && h.prompt.trim()) {
           out.changed.push(...this.addUser(h.prompt, now));
@@ -1109,7 +1159,7 @@ export class ThreadStore {
       case 'PreToolUse': {
         out.changed.push(...this.finishStreaming({ now }));
         if (h.tool_name) {
-          const r = this.upsertTool({ name: h.tool_name, input: h.tool_input, ts: now, status: 'running' });
+          const r = this.upsertTool({ callId: h.tool_use_id, name: h.tool_name, input: h.tool_input, ts: now, status: 'running' });
           out.changed.push(...r.changed);
           if (r.changed[0]) this.lastHookToolId = r.changed[0].id;
           if (r.questions?.length) {
@@ -1149,10 +1199,13 @@ export class ThreadStore {
       }
       case 'PostToolUse': {
         out.pending = null;
+        out.resolvedCallId = h.tool_use_id;
+        if (h.tool_use_id ? h.tool_use_id === this.lastTool?.callId : h.tool_name === this.lastTool?.name) this.lastTool = null;
         this.lastHookToolId = null;
         const output = formatToolOutput(h.tool_response);
         out.changed.push(
           ...this.completeTool({
+            callId: h.tool_use_id,
             ...(h.tool_name ? { name: h.tool_name } : {}),
             rawOutput: h.tool_response,
             ...(output ? { output } : {}),
@@ -1169,7 +1222,7 @@ export class ThreadStore {
         out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'done', now }));
         if (typeof h.last_assistant_message === 'string' && h.last_assistant_message.trim()) {
           out.changed.push(...this.addAssistant(h.last_assistant_message, now));
-          out.lastPreview = h.last_assistant_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+          out.lastPreview = shortTitle(h.last_assistant_message, 100);
         }
         break;
       }
@@ -1179,9 +1232,13 @@ export class ThreadStore {
         out.changed.push(...this.finishStreaming({ finalizeToolsAs: 'error', now }));
         const text = h.last_assistant_message || h.error || '任务执行出错';
         out.changed.push(...this.addNotice(h.error === 'rate_limit' ? 'warn' : 'error', text, now));
-        out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+        out.lastPreview = shortTitle(text, 100);
         break;
       }
+    }
+    if (out.pending) {
+      const callId = h.tool_use_id ?? (h.tool_name && h.tool_name !== this.lastTool?.name ? undefined : this.lastTool?.callId);
+      if (callId) out.pending.callId = callId;
     }
     return out;
   }
@@ -1214,7 +1271,7 @@ export class ThreadStore {
           const id = str(p.id) ? `xm-${str(p.id)}` : undefined;
           if (text) {
             out.changed.push(...this.addAssistant(text, ts, { ...(id ? { id } : {}), ...(phase ? { phase } : {}) }));
-            if (phase !== 'commentary') out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            if (phase !== 'commentary') out.lastPreview = shortTitle(text, 100);
           }
         }
       } else if (sub === 'reasoning') {
@@ -1276,7 +1333,7 @@ export class ThreadStore {
             rawPhase === 'commentary' || rawPhase === 'final_answer' ? rawPhase : undefined;
           if (text) {
             out.changed.push(...this.addAssistant(text, ts, { ...(phase ? { phase } : {}) }));
-            if (phase !== 'commentary') out.lastPreview = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+            if (phase !== 'commentary') out.lastPreview = shortTitle(text, 100);
           }
         }
         return out;
@@ -1291,10 +1348,10 @@ export class ThreadStore {
             const msg = str(err.message) || str(err.codex_error_info) || '执行出错';
             const isLimit = /usage_limit/.test(str(err.codex_error_info));
             out.changed.push(...this.addNotice(isLimit ? 'warn' : 'error', msg, ts));
-            out.lastPreview = msg.slice(0, 100);
+            out.lastPreview = shortTitle(msg, 100);
           } else if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
             out.changed.push(...this.addAssistant(p.last_agent_message, ts, { phase: 'final_answer' }));
-            out.lastPreview = p.last_agent_message.replace(/\s+/g, ' ').trim().slice(0, 100);
+            out.lastPreview = shortTitle(p.last_agent_message, 100);
           }
         } else if (sub === 'turn_aborted') {
           out.pending = null;
@@ -1324,7 +1381,7 @@ function extractCodexContentText(content: unknown): string {
 }
 
 /** 仅提取 Codex 真正由用户输入的内容，逐段剔除 AGENTS.md、<environment_context> 等系统注入块 */
-function extractCodexUserText(payload: Obj): string {
+export function extractCodexUserText(payload: Obj): string {
   const content = payload.content;
   if (typeof content === 'string') return cleanUserText(content);
   if (!Array.isArray(content)) return '';

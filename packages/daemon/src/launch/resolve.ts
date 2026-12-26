@@ -1,7 +1,9 @@
 // 查找可执行文件，并处理 Windows 下 .cmd/.bat 包装脚本与 shell 兜底的命令行拼接。
-import { existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { delimiter, extname, isAbsolute, join } from 'node:path';
+import type { Profile } from '../config/schema.ts';
 import { expandHome } from '../paths.ts';
+import { EnvBuilder } from './env.ts';
 
 const isWin = process.platform === 'win32';
 
@@ -11,7 +13,9 @@ export function which(cmd: string, env: Record<string, string | undefined>): str
   const exts = isWin ? ['', ...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';').filter(Boolean)] : [''];
   const isFile = (p: string) => {
     try {
-      return statSync(p).isFile();
+      if (!statSync(p).isFile()) return false;
+      if (!isWin) accessSync(p, constants.X_OK);
+      return true;
     } catch {
       return false;
     }
@@ -28,6 +32,18 @@ export function which(cmd: string, env: Record<string, string | undefined>): str
     if (hit) return hit.replace(/\\/g, '/');
   }
   return null;
+}
+
+/** 启动前只检查静态路径。undefined 表示需要启动时解析的密钥，null 表示找不到。 */
+export function profileExecutable(profile: Profile, baseEnv: NodeJS.ProcessEnv): string | null | undefined {
+  const env = new EnvBuilder(baseEnv).applyBuiltinClear();
+  for (const name of profile.env_clear) env.delete(name);
+  for (const [name, value] of Object.entries(profile.env)) {
+    if (!['PATH', 'PATHEXT'].includes(name.toUpperCase())) continue;
+    if (typeof value !== 'string') return undefined;
+    env.set(name, value);
+  }
+  return which(profile.shell?.type ?? profile.exec ?? profile.agent, env.toObject());
 }
 
 /** cmd.exe 的参数转义：含空格或特殊字符时加双引号，内部双引号写成 ""。 */

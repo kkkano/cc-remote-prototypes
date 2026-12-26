@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { stringify } from 'yaml';
 import { importCodexConfigs, copyLabel } from '../src/config/importer-codex.ts';
 import type { OnLimit, Profile } from '../src/config/schema.ts';
@@ -246,6 +246,8 @@ describe('画面 → 状态', () => {
     expect(codexScreenState(screen('› Ask Codex to do anything', '  ? for shortcuts'), { state: 'needs_confirm', turnActive: false })).toBe('idle');
     const body = screen('• Would you like to run the following command? Press enter to confirm or esc to cancel', '', 'a', 'b', 'c', 'd', 'e', 'f', 'g', '› Ask Codex to do anything', '  ? for shortcuts');
     expect(codexScreenState(body, { state: 'idle', turnActive: false })).toBeNull();
+    expect(codexScreenState('• 例句 Press enter to confirm or esc to cancel', { state: 'running', turnActive: true })).toBeNull();
+    expect(codexScreenState('• 提到了 esc to interrupt', { state: 'needs_confirm', turnActive: true })).toBeNull();
     expect(codexScreenState(screen('Press enter to continue'), { state: 'limited', turnActive: false })).toBeNull();
     // 选择框（沙盒设置）只在启动阶段算；会话中打开 /model 不算
     expect(codexScreenState(screen('› 1. Set up default sandbox', 'enter select · esc back'), { state: 'starting', turnActive: false })).toBe('needs_confirm');
@@ -318,6 +320,67 @@ describe('rollout 文件定位', () => {
     expect(live[1]).toBe(false);
     t.stop();
   });
+
+  it('启动时间重叠时等待第一条可核实的输入，同文案有歧义时保持未关联', () => {
+    const home = tmp();
+    const since = Date.now();
+    const registry = new RolloutRegistry();
+    const opts = { home, since, cwd: '/work', registry };
+    const a = new RolloutTail(opts);
+    const b = new RolloutTail({ ...opts });
+    const ambiguous = vi.fn();
+    a.on('ambiguous', ambiguous);
+    a.start();
+    b.start();
+    try {
+      const user = { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '同一个任务' }] } };
+      write(home, 'one', '/work', since + 10, [user]);
+      a.expectPrompt('同一个任务');
+      b.expectPrompt('同一个任务');
+      a.pollNow();
+      b.pollNow();
+      expect(ambiguous).toHaveBeenCalled();
+      expect(registry.claimed.size).toBe(0);
+      expect(a.path).toBeNull();
+      expect(b.path).toBeNull();
+      b.stop();
+      a.pollNow();
+      expect(a.path).toBeNull();
+    } finally {
+      a.stop();
+      b.stop();
+    }
+  });
+
+  it('首条输入优先于时间窗，另一会话无法接收正文冲突的记录', () => {
+    const home = tmp();
+    const opts = { home, since: Date.now() - 100, cwd: '/work', registry: new RolloutRegistry() };
+    const a = new RolloutTail(opts);
+    const b = new RolloutTail({ ...opts });
+    a.start();
+    b.start();
+    try {
+      a.markReady();
+      a.expectPrompt('导出表格');
+      b.expectPrompt('校验输入');
+      const created = Date.now() + 10;
+      const message = (content: string) => ({ type: 'response_item', payload: { type: 'message', role: 'user', content } });
+      const file = write(home, 'a', '/work', created, [message('导出表格')]);
+      b.pollNow();
+      expect(b.path).toBeNull();
+      a.pollNow();
+      expect(a.path).toBe(file);
+      write(home, 'other', '/work', created, [message('其他进程')]);
+      b.pollNow();
+      expect(b.path).toBeNull();
+      const mine = write(home, 'z', '/work', created, [message('校验输入')]);
+      b.pollNow();
+      expect(b.path).toBe(mine);
+    } finally {
+      a.stop();
+      b.stop();
+    }
+  });
 });
 
 // ---------------- fake-codex 实跑 ----------------
@@ -378,7 +441,7 @@ describe('fake-codex 会话', () => {
     expect(manager.quotaList().find((q) => q.group === i.quotaGroup)).toMatchObject({ fiveHour: null, sevenDay: null });
   });
 
-  it('审批：画面出现确认提示 → 需要确认；按 y → 运行中 → 等你回复', async () => {
+  it('审批：画面与工具精确关联，选项变动时拒绝写入，确认后继续运行', async () => {
     const sid = await start();
     prompt(sid, 'please ASK');
     await until(() => state(sid) === 'needs_confirm', 10000, 'needs_confirm');
@@ -388,10 +451,58 @@ describe('fake-codex 会话', () => {
     // 同一次 rollout 轮询可能连续发出 running / idle，用事件观察，避免采样错过运行中。
     const approved: string[] = [];
     manager.on('session', ({ sid: s, patch }) => s === sid && patch.state && approved.push(patch.state));
-    manager.write(sid, 'y');
+    const card = manager.get(sid)!.pending!;
+    expect(card).toMatchObject({ callId: 'c1', terminalOnly: false });
+    const pty = manager.pty(sid)!;
+    const vp = await pty.viewportState();
+    const original = readFileSync(inputLog, 'utf8');
+    const spy = vi.spyOn(pty, 'viewportState').mockResolvedValueOnce({ ...vp, lines: vp.lines.map((line) => line.replace('› 1.', '  1.')) });
+    try {
+      await expect(manager.respondApproval(sid, card.id, 'allow')).rejects.toThrow('选项已变化');
+      expect(readFileSync(inputLog, 'utf8')).toBe(original);
+    } finally { spy.mockRestore(); }
+    await manager.respondApproval(sid, card.id, 'allow');
     await until(() => state(sid) === 'idle', 10000, 'idle after approve');
     expect(approved).toContain('running');
     expect(approved.at(-1)).toBe('idle');
+  });
+
+  it('历史回放、旧轮迟到、重复结束均不会覆盖当前结果；重复的重试仍处于重试中', async () => {
+    const sid = await start();
+    const send = (type: string, id: string, extra = {}, replay = false) => manager.onRollout(sid, ev(type, { turn_id: id, ...extra }), replay);
+    send('task_started', 'history', {}, true);
+    send('task_complete', 'history', { last_agent_message: '历史' }, true);
+    expect(manager.get(sid)?.turn).toBeNull();
+    send('task_started', 'a');
+    send('task_complete', 'a', { last_agent_message: '第一轮' });
+    send('task_started', 'b');
+    send('task_started', 'a');
+    send('task_complete', 'a', { last_agent_message: '迟到' });
+    send('task_complete', 'history', { last_agent_message: '回放' }, true);
+    for (const message of ['retry1', 'retry2']) send('error', 'b', { message });
+    expect(manager.get(sid)).toMatchObject({ state: 'running', transient: 'retrying', activity: 'retry2', lastPreview: null, turn: { id: 'b', outcome: 'active' } });
+    send('task_complete', 'b', { last_agent_message: '第二轮' });
+    send('task_complete', 'b', { last_agent_message: '重复' });
+    expect(manager.get(sid)).toMatchObject({ transient: null, lastPreview: '第二轮', turn: { id: 'b', outcome: 'completed' } });
+    manager.stop(sid);
+  });
+
+  it('读屏回调晚于退出时不会再次写入待办', async () => {
+    const sid = await start();
+    const pty = manager.pty(sid)!;
+    const vp = await pty.viewportState();
+    let finish!: (value: typeof vp) => void;
+    const pending = new Promise<typeof vp>((resolve) => { finish = resolve; });
+    const spy = vi.spyOn(pty, 'viewportState').mockReturnValue(pending);
+    try {
+      pty.emit('frame', { seq: pty.seq, data: '' });
+      await until(() => spy.mock.calls.length > 0);
+      manager.stop(sid);
+      await until(() => state(sid) === 'exited');
+      finish({ ...vp, lines: ['Press enter to confirm or esc to cancel'] });
+      await pending;
+      expect(manager.get(sid)).toMatchObject({ state: 'exited', pending: null });
+    } finally { spy.mockRestore(); }
   });
 
   it('Esc 打断：turn_aborted → 等你回复，并发出 interrupted', async () => {
@@ -408,11 +519,13 @@ describe('fake-codex 会话', () => {
     prompt(sid, 'LIMIT now');
     await until(() => state(sid) === 'limited', 10000, 'limited');
     const l = await until(() => (manager.get(sid)?.limit?.resumeAt ? manager.get(sid)!.limit : null), 5000, 'plan');
+    const turnId = manager.get(sid)?.turn?.id;
     expect(l.type).toBe('five_hour');
     expect(l.resumeAt).toBe(l.resetsAt);
     await until(() => notes.some((t) => t.startsWith('已自动续跑')), 15000, 'resumed');
     await until(() => readFileSync(inputLog, 'utf8').includes('\x1b[200~继续\x1b[201~'), 3000, 'resume prompt');
     await until(() => state(sid) === 'idle', 10000, 'idle after resume');
+    expect(manager.get(sid)?.turn).toMatchObject({ id: turnId, outcome: 'completed' });
   });
 
   it('/model … --reasoning=…：状态行变了就更新模型和 effort（不等下一轮）', async () => {
@@ -446,22 +559,40 @@ describe('fake-codex 会话', () => {
     await until(() => manager.get(next.sid)?.state === 'idle', 15000, 'resumed idle');
     expect(JSON.parse(readFileSync(argvLog, 'utf8')).slice(0, 2)).toEqual(['resume', asid]);
     expect(manager.get(next.sid)!.ctx).toBe(5); // 回放补上的
+    expect(next).toMatchObject({ taskId: sid, taskTitle: 'one', lastPreview: 'echo: one', turn: { outcome: 'completed' } });
     const seen: string[] = [];
     manager.on('session', ({ sid: s, patch }) => s === next.sid && patch.state && seen.push(patch.state));
     prompt(next.sid, 'two');
     await until(() => seen.includes('idle'), 10000, 'idle again');
     expect(seen).toEqual(['running', 'idle']);
     expect(readFileSync(file, 'utf8')).toContain('echo: two');
+    expect(next).toMatchObject({ taskTitle: 'one', lastPreview: 'echo: two' });
   });
 
-  it('同一目录同时开两个 codex：各自认领自己的 rollout', async () => {
-    const a = await start();
-    const b = await start();
+  it('/new 沿用进程，下一条任务关联新的记录和标题', async () => {
+    const sid = await start();
+    prompt(sid, 'original');
+    await until(() => manager.get(sid)?.turn?.outcome === 'completed');
+    const old = manager.get(sid)!.agentSessionId;
+    await manager.runSlashCommand(sid, '/new', async () => { manager.write(sid, '/new\r'); });
+    expect(manager.get(sid)).toMatchObject({ taskTitle: null, turn: null, lastPreview: null, agentSessionId: null });
+    expect(manager.get(sid)?.taskId).not.toBe(sid);
+    prompt(sid, 'second task');
+    await until(() => manager.get(sid)?.lastPreview === 'echo: second task');
+    expect(manager.get(sid)?.agentSessionId).not.toBe(old);
+    expect(manager.get(sid)?.taskTitle).toBe('second task');
+  });
+
+  it.each([false, true])('同一目录同时开两个 codex 各自认领 rollout，反序提交 %s', async (reverse) => {
+    const first = await start();
+    const second = await start();
+    const [a, b] = reverse ? [second, first] as const : [first, second] as const;
     prompt(a, 'from a');
     await until(() => manager.get(a)?.agentSessionId, 10000, 'a id');
     prompt(b, 'from b');
     await until(() => manager.get(b)?.agentSessionId, 10000, 'b id');
     expect(manager.get(a)!.agentSessionId).not.toBe(manager.get(b)!.agentSessionId);
+    expect(readFileSync(findRolloutById(codexHome, manager.get(a)!.agentSessionId!)!, 'utf8')).toContain('from a');
     expect(readFileSync(findRolloutById(codexHome, manager.get(b)!.agentSessionId!)!, 'utf8')).toContain('from b');
   });
 });

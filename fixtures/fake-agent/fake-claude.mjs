@@ -8,6 +8,8 @@
 //   /exit            触发 SessionEnd 后退出
 //   其他 /命令        回显 [slash] <命令>，不触发 hook
 //   含 TOOL          触发 PreToolUse(Bash) → PostToolUse
+//   含 MOBILE_LONG   长工具输出、长答复；与 EDIT_ASK 一起使用时审批长 Diff
+//   含 MULTI_QUESTION 第二题可多选，第一题可输入自定义答案
 //   含 ASK           触发 Notification(permission_prompt)，等待 y/n
 //   含 LIMIT         触发 StopFailure(error=rate_limit)，5 秒后额度恢复（statusLine 的 resets_at）
 //   含 LIMIT 和 AUTO  额度恢复时像官方一样自动继续（UserPromptSubmit → 回复 → Stop）；期间按 Esc 取消
@@ -15,7 +17,7 @@
 //   其他             UserPromptSubmit → 回复 "● echo: <文本>" → Stop
 // 设置 FAKE_CLAUDE_INPUT_LOG=<文件> 时，把收到的原始输入追加到文件（E2E 用来断言写入的字节）。
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const opt = (name) => {
@@ -102,6 +104,8 @@ function refreshStatus() {
 let input = '';
 let pasting = false;
 let waitingConfirm = null;
+let editCount = 0;
+let questionStep = 0;
 let busy = false;
 let overlay = false;
 let cancelSlow = null;
@@ -147,6 +151,9 @@ async function submit(text) {
   }
   busy = true;
   await fire('UserPromptSubmit', { prompt: text });
+  if (text.includes('HOLD_RESULT') && process.env.FAKE_RELEASE_FILE) {
+    while (!existsSync(process.env.FAKE_RELEASE_FILE)) await new Promise((r) => setTimeout(r, 30));
+  }
   if (text.includes('SLOW')) {
     await fire('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'sleep 20', description: 'slow' } }, 'Bash');
     out('● Bash(sleep 20)\r\n');
@@ -210,6 +217,13 @@ async function submit(text) {
       await fire('PreToolUse', { tool_name: 'Agent', tool_input: { subagent_type: 'Explore', description: '检查对话流组件' } }, 'Agent');
       await fire('PostToolUse', { tool_name: 'Agent', tool_input: {}, tool_response: 'Found 3 components', duration_ms: 310 }, 'Agent');
     }
+    const long = text.includes('MOBILE_LONG');
+    if (long) {
+      const task = { tool_name: 'Bash', tool_input: { command: 'pnpm test --reporter=verbose' } };
+      await fire('PreToolUse', task, 'Bash');
+      const lines = Array.from({ length: 210 }, (_, i) => `检查 ${i + 1} · packages/web/src/session/ThreadView.tsx · 通过`);
+      await fire('PostToolUse', { ...task, tool_response: { stdout: lines.join('\n') } }, 'Bash');
+    }
     if (text.includes('TOOL')) {
       await fire('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'echo fake-tool', description: 'fake' } }, 'Bash');
       out('● Bash(echo fake-tool)\r\n  ⎿  fake-tool\r\n');
@@ -221,13 +235,23 @@ async function submit(text) {
         old_string: 'export function dayKey(ts: number) {\n  return new Date(ts).toISOString().slice(0, 10);\n}',
         new_string: 'export function dayKey(ts: number) {\n  const d = new Date(ts);\n  return format(d, "yyyy-MM-dd");\n}',
       };
-      await fire('PreToolUse', { tool_name: 'Edit', tool_input: editInput }, 'Edit');
-      await fire('PermissionRequest', { tool_name: 'Edit', tool_input: editInput }, 'Edit');
+      if (long) {
+        editInput.new_string = Array.from({ length: 65 }, (_, i) =>
+          `export const date${i + 1} = format(new Date(${i} * 86400000), "yyyy-MM-dd HH:mm:ss");`).join('\n');
+      }
+      const edit = { tool_name: 'Edit', tool_input: editInput, tool_use_id: `edit-${++editCount}` };
+      const confirmed = new Promise((r) => (waitingConfirm = r));
+      await fire('PreToolUse', edit, 'Edit');
+      await fire('PermissionRequest', edit, 'Edit');
       await fire('Notification', { notification_type: 'permission_prompt', message: 'Claude needs your permission to edit src/usage/usage-store.ts' });
       out('  Allow Edit? (y/n) ');
-      const ok = await new Promise((r) => (waitingConfirm = r));
+      const ok = await confirmed;
       out(ok ? 'allowed\r\n' : 'denied\r\n');
-      await fire('PostToolUse', { tool_name: 'Edit', tool_input: editInput, tool_response: ok ? 'Updated src/usage/usage-store.ts' : 'Denied' }, 'Edit');
+      if (text.includes('EXIT_ON_DENY') && !ok) process.exit(1);
+      if (text.includes('HOLD_FEEDBACK') && process.env.FAKE_RELEASE_FILE) {
+        while (!existsSync(process.env.FAKE_RELEASE_FILE)) await new Promise((r) => setTimeout(r, 30));
+      }
+      await fire('PostToolUse', { ...edit, tool_response: ok ? 'Updated src/usage/usage-store.ts' : 'Denied' }, 'Edit');
     } else if (text.includes('QUESTION')) {
       const qInput = {
         questions: [
@@ -242,6 +266,7 @@ async function submit(text) {
           },
           {
             header: 'Storage',
+            multiSelect: text.includes('MULTI_QUESTION'),
             question: 'Where should notes be persisted?',
             options: [
               { label: 'SQLite file', description: 'Zero setup local database.' },
@@ -250,9 +275,11 @@ async function submit(text) {
           },
         ],
       };
+      questionStep = 1;
+      const answered = new Promise((r) => (waitingConfirm = r));
       await fire('PreToolUse', { tool_name: 'AskUserQuestion', tool_input: qInput }, 'AskUserQuestion');
       out('  Waiting for answer...\r\n');
-      await new Promise((r) => (waitingConfirm = r));
+      await answered;
       await fire('PostToolUse', { tool_name: 'AskUserQuestion', tool_input: qInput, tool_response: 'Answered' }, 'AskUserQuestion');
     } else if (text.includes('ASK')) {
       await fire('Notification', { notification_type: 'permission_prompt', message: 'Claude needs your permission to use Bash' });
@@ -262,8 +289,15 @@ async function submit(text) {
       await fire('PostToolUse', { tool_name: 'Bash', tool_input: { command: 'rm -rf nothing' } }, 'Bash');
     }
     ctx = Math.min(99, ctx + 7);
-    out(`● echo: ${text.replace(/\n/g, '\r\n  ')}\r\n`);
-    await fire('Stop', { stop_hook_active: false, last_assistant_message: `echo: ${text}` });
+    const reply = long ? [
+      '## 日期统计检查结果',
+      '按项目时区划分日期后，跨午夜的两笔记录分别计入各自的统计日。',
+      ...Array.from({ length: 12 }, (_, i) => `**${i + 1} 月**　已核对月初、月末与跨日的统计结果。当天新增的记录与导出明细一致。`),
+      '```ts\nconst keys = events.map(event => format(new Date(event.timestamp), "yyyy-MM-dd HH:mm:ss"));\n```',
+      '全部 210 项检查通过。',
+    ].join('\n\n') : `echo: ${text}`;
+    out(`● ${reply.replace(/\n/g, '\r\n  ')}\r\n`);
+    await fire('Stop', { stop_hook_active: false, last_assistant_message: reply });
   }
   busy = false;
   out('❯ ');
@@ -275,6 +309,15 @@ function onKey(s) {
   if (inputLog) appendFileSync(inputLog, s);
   if (waitingConfirm) {
     const r = waitingConfirm;
+    if (questionStep) {
+      if (s.startsWith('\x1b[200~')) questionStep--;
+      if (s === '\r' && ++questionStep === 4) {
+        questionStep = 0;
+        waitingConfirm = null;
+        r(true);
+      }
+      return;
+    }
     if (s === 'y' || s === '\r') { waitingConfirm = null; r(true); }
     else if (s === 'n' || s === '\x1b') { waitingConfirm = null; r(false); }
     return;
@@ -296,6 +339,7 @@ function onKey(s) {
       continue;
     }
     if (ch === '\x03') { if (input) { input = ''; out('\r\n❯ '); } else { void fire('SessionEnd', { reason: 'ctrl_c' }).then(() => process.exit(0)); } continue; }
+    if (ch === '\x15') { input = ''; out('\r\x1b[2K❯ '); continue; }
     if (ch === '\x7f' || ch === '\b') { if (input) { input = input.slice(0, -1); out('\b \b'); } continue; }
     if (ch === '\t') { out('[tab]'); continue; }
     if (ch === '\r') { const t = input; input = ''; if (t.trim()) void submit(t); else out('\r\n❯ '); continue; }
@@ -308,7 +352,12 @@ if (process.stdin.isTTY) process.stdin.setRawMode(true);
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', onKey);
 
-out(`FAKE CLAUDE ${model} · effort ${effort}\r\n❯ `);
+const banner = process.env.FAKE_COLOR ? '\x1b[36mFAKE CLAUDE\x1b[0m' : 'FAKE CLAUDE';
+out(`${banner} ${model} · effort ${effort}\r\n❯ `);
+if (process.env.FAKE_START_MENU) {
+  out('\r\nTrust this folder?\r\n❯ 1. Yes, I trust this folder\r\n  2. No, exit\r\n');
+  if (!await new Promise((r) => (waitingConfirm = r))) process.exit(0);
+}
 await fire('SessionStart', { source: resumed ? 'resume' : 'startup' });
 refreshStatus();
 setInterval(refreshStatus, (settings.statusLine?.refreshInterval ?? 5) * 200);

@@ -1,4 +1,4 @@
-// codex 会话的状态：rollout 事件 + 终端画面（纯函数，便于单测）。见 docs/plan.md M6、docs/spikes.md M6。
+// Codex 会话的状态：rollout 事件与终端画面。见 docs/architecture.md。
 // rollout 里没有"等你确认"的事件（审批只出现在终端里），所以审批、启动完成要从画面认。
 import type { QuotaSnapshot, QuotaWindow, SessionInfo } from '@ccremote/protocol';
 import type { RolloutLine } from '../ingest/rollout.ts';
@@ -164,11 +164,12 @@ export function applyRollout(
  * 登录和信任目录（Press enter to continue）、首次启动的沙盒设置（enter select · esc back）。
  * 只看底部几行：回复正文里出现 "Would you like to…" 这类话不算。
  */
-const PROMPT = /Press enter to confirm or esc to cancel|Press enter to continue|Trust this folder\?|enter continue\s*·\s*esc back/i;
+const PROMPT = /^(?:Press enter to confirm or esc to cancel|Press enter to continue|Trust this folder\?|enter continue\s*·\s*esc back)$/i;
 /** 只在启动阶段算"需要确认"的选择（沙盒设置、有新版本）；会话中打开 /model 这类选择框不算 */
-const START_PROMPT = /enter select\s*·\s*esc back|enter continue\s*·\s*esc skip/i;
+const START_PROMPT = /^(?:enter select\s*·\s*esc back|enter continue\s*·\s*esc skip)$/i;
 /** 输入框已经就绪 */
-const READY = /Ask Codex to do anything|\? for shortcuts|esc to interrupt/;
+const READY = /^(?:[›>]\s*Ask Codex to do anything|\? for shortcuts(?:\s+⚠.*)?)$/i;
+const BUSY = /^(?:[•✻]\s*[^()]*\([^()]*\besc to interrupt\)|esc to interrupt)$/i;
 
 /** 画面最后几行非空内容 */
 export function screenBottom(screen: string, n = 8): string {
@@ -205,10 +206,16 @@ export function codexFooter(screen: string): { model: string; effort: string | n
 /** 按终端画面决定状态变化；没有变化返回 null。 */
 export function codexScreenState(screen: string, s: CodexScreenState): SessionInfo['state'] | null {
   if (s.state === 'exited' || s.state === 'limited' || s.state === 'error') return null;
-  const bottom = screenBottom(screen);
+  const bottom = screenBottom(screen, 1).trim();
   if (PROMPT.test(bottom) || (s.state === 'starting' && START_PROMPT.test(bottom))) return s.state === 'needs_confirm' ? null : 'needs_confirm';
-  const ready = READY.test(bottom);
+  const ready = READY.test(bottom) || BUSY.test(bottom) || (codexFooter(screen) && screenBottom(screen, 4).split('\n').some((l) => READY.test(l.trim())));
   if (s.state === 'needs_confirm' && ready) return s.turnActive ? 'running' : 'idle';
   if (s.state === 'starting' && ready) return 'idle';
   return null;
+}
+
+/** 只有完整的空闲输入框和快捷键栏同时出现时，才检查本轮是否漏了结束事件。 */
+export function codexIdle(screen: string): boolean {
+  const lines = screenBottom(screen, 4).split('\n').map((line) => line.trim());
+  return lines.at(-1) === '? for shortcuts' && lines.includes('› Ask Codex to do anything') && !lines.some((line) => BUSY.test(line));
 }

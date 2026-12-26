@@ -1,7 +1,8 @@
 // 配对页：没有令牌、令牌失效，或从 ccremote pair 的二维码打开（#pair=配对码）时显示。
 // 电脑上开了密码登录（ccremote password set）时，多一个“用密码登录”。
-import { useEffect, useState } from 'react';
-import { conn } from '../lib/conn.ts';
+import { useEffect, useRef, useState } from 'react';
+import { originProblem, unreachable } from '../app/ConnectionCheck.tsx';
+import { conn, useConn } from '../lib/conn.ts';
 import { isIOS, isStandalone } from '../lib/pwa.ts';
 
 function guessName(): string {
@@ -23,7 +24,9 @@ export function codeFromHash(hash: string): string | null {
 
 type Mode = 'code' | 'password';
 
-export function PairView({ revoked }: { revoked: boolean }) {
+export function PairView({ onCheck, checking }: { onCheck: () => void; checking: boolean }) {
+  const { authFailure } = useConn();
+  const codeField = useRef<HTMLInputElement>(null);
   const [code, setCode] = useState(() => codeFromHash(location.hash) ?? '');
   const [password, setPassword] = useState('');
   const [mode, setMode] = useState<Mode>('code');
@@ -31,25 +34,32 @@ export function PairView({ revoked }: { revoked: boolean }) {
   const [name, setName] = useState(guessName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState('');
   const iosInSafari = isIOS() && !isStandalone();
   const plainHttp = !window.isSecureContext;
   const byPassword = passwordOn && mode === 'password';
 
   useEffect(() => {
+    if (checking) setConnectionError('');
+    if (checking || passwordOn) return;
     let alive = true;
-    fetch('/api/login')
-      .then((r) => (r.ok ? (r.json() as Promise<{ password?: boolean }>) : null))
-      .then((b) => {
-        if (!alive || !b?.password) return;
+    fetch('/api/login', { signal: AbortSignal.timeout(5000) })
+      .then(async (r) => {
+        const body = await r.json();
+        if (!alive) return;
+        if (r.status === 403 && body?.reason === 'origin') return setConnectionError(originProblem);
+        if (!r.ok || typeof body?.password !== 'boolean') return setConnectionError(unreachable);
+        setConnectionError('');
+        if (!body.password) return;
         setPasswordOn(true);
         // 从二维码打开的用配对码，否则默认密码
-        if (!codeFromHash(location.hash)) setMode('password');
+        if (!codeFromHash(location.hash) && !codeField.current?.value) setMode('password');
       })
-      .catch(() => undefined);
+      .catch(() => { if (alive) setConnectionError(unreachable); });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [checking, passwordOn]);
 
   const switchMode = (m: Mode) => {
     setMode(m);
@@ -60,17 +70,28 @@ export function PairView({ revoked }: { revoked: boolean }) {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    setConnectionError('');
     try {
       const [url, payload] = byPassword ? ['/api/login', { password, name }] : ['/api/pair', { code, name }];
-      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
-      const body = (await r.json().catch(() => ({}))) as { token?: string; error?: string };
-      if (!r.ok || !body.token) throw new Error(body.error ?? `${byPassword ? '登录' : '配对'}失败（${r.status}）`);
+      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(15_000) });
+      const body = (await r.json().catch(() => ({}))) as { token?: string; error?: string; reason?: string };
+      if (!r.ok || !body?.token) {
+        if (r.status === 403 && body?.reason === 'origin') return setConnectionError(originProblem);
+        if (!byPassword && ['expired', 'locked', 'none'].includes(body?.reason ?? '')) {
+          setCode('');
+          if (codeFromHash(location.hash)) history.replaceState(null, '', location.pathname + location.search);
+          codeField.current?.focus();
+          if (body.reason === 'expired') return setError('配对码已过期，请在电脑上重新运行 ccremote pair，输入新码。');
+        }
+        if (body?.error) return setError(body.error);
+        return setConnectionError(`入口返回 HTTP ${r.status}，请打开连接检查并在电脑上运行 ccremote doctor。`);
+      }
       setPassword('');
       history.replaceState(null, '', location.pathname + location.search + '#/');
       window.dispatchEvent(new HashChangeEvent('hashchange'));
       conn.setToken(body.token);
-    } catch (err) {
-      setError(err instanceof TypeError ? '连不上电脑，检查网络或远程访问是否开着' : (err as Error).message);
+    } catch {
+      setConnectionError(unreachable);
     } finally {
       setBusy(false);
     }
@@ -79,7 +100,7 @@ export function PairView({ revoked }: { revoked: boolean }) {
   return (
     <div className="pair">
       <h1>连接到你的电脑</h1>
-      {revoked && <p className="pair-alert">这台设备的授权已经失效（被吊销，或太久没用），需要重新{passwordOn ? '登录' : '配对'}。</p>}
+      {authFailure && <p className="pair-alert">这台设备的授权已经失效。{authFailure === 'revoked' ? '电脑已吊销这台设备。' : '保存的令牌已失效或过期。'}请重新{passwordOn ? '登录' : '配对'}。</p>}
       {passwordOn && (
         <div className="pair-modes" role="tablist" aria-label="登录方式">
           <button type="button" role="tab" aria-selected={mode === 'password'} onClick={() => switchMode('password')}>
@@ -129,9 +150,10 @@ export function PairView({ revoked }: { revoked: boolean }) {
           <label>
             配对码
             <input
+              ref={codeField}
               className="mono code"
               value={code}
-              onChange={(e) => setCode(e.target.value.toUpperCase())}
+              onChange={(e) => { setCode(e.target.value.toUpperCase()); setError(null); }}
               placeholder="XXXX-XXXX"
               autoComplete="one-time-code"
               autoCapitalize="characters"
@@ -147,9 +169,9 @@ export function PairView({ revoked }: { revoked: boolean }) {
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40} placeholder="比如：我的 iPhone" />
           <span className="field-note">显示在电脑的设备列表里，用来认出和吊销这台设备。</span>
         </label>
-        {error && (
+        {(error || connectionError) && (
           <p className="pair-error" role="alert">
-            {error}
+            {error || connectionError}
           </p>
         )}
         {byPassword ? (
@@ -162,6 +184,7 @@ export function PairView({ revoked }: { revoked: boolean }) {
           </button>
         )}
       </form>
+      <button className="cmd pair-check" type="button" onClick={onCheck}>连接检查</button>
       <p className="pair-foot">就在那台电脑上？运行 <code>ccremote token</code>，用它输出的本机地址打开，不用配对。</p>
     </div>
   );

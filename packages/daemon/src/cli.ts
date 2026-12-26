@@ -13,10 +13,10 @@ import { stringify } from 'yaml';
 import { webRoot } from './assets.ts';
 import { DeviceStore } from './auth/devices.ts';
 import { PASSWORD_MIN_LENGTH, PasswordLogin, passwordProblem, readPassword, removePassword, setPassword } from './auth/password.ts';
-import { checkProfiles } from './config/check.ts';
+import { checkProfiles, NO_ENGINES } from './config/check.ts';
 import { importLaunchScript, type ImportResult } from './config/importer.ts';
 import { importCodexConfigs } from './config/importer-codex.ts';
-import { ConfigError, loadAppConfig, loadProfiles } from './config/load.ts';
+import { ConfigError, loadAppConfig, loadProfiles, phoneOrigin } from './config/load.ts';
 import type { AppConfig, EnvValue } from './config/schema.ts';
 import { resolveSecret, storeKeychainSecret } from './config/secrets.ts';
 import { createLogger } from './log.ts';
@@ -27,6 +27,7 @@ import { KeepAwake } from './sched/awake.ts';
 import { LimitScheduler } from './sched/limits.ts';
 import { AppServer } from './server/server.ts';
 import { SessionManager } from './session/manager.ts';
+import { parseTerminalArgs, runTerminal } from './terminal.ts';
 import { VERSION } from './version.ts';
 import { executeService, servicePlan, type ServiceAction } from './service.ts';
 
@@ -34,11 +35,16 @@ const HELP = `ccremote ${VERSION}
 
 用法：
   ccremote start [--port <端口>] [--host <地址>]   启动后台程序
+  ccremote run claude [--profile <名称>]           在当前目录启动托管的 Claude Code
+  ccremote run codex [--profile <名称>]            在当前目录启动托管的 Codex
+  ccremote attach <sid>                            回到运行中的终端
+                                                   Ctrl+] 分离并保留进程，Ctrl+G 接回操作
+                                                   Ctrl+C 和 Esc 传给当前引擎
   ccremote token                                   显示本机访问地址（含本机令牌）
   ccremote pair                                    配对一台手机（显示二维码和配对码）
   ccremote devices [revoke <设备 id>]              列出已配对的设备 / 吊销一台
   ccremote password set|off|status                 手机上的密码登录：设置 / 关闭 / 查看（可选，默认只能配对）
-  ccremote doctor                                  检查运行环境
+  ccremote doctor                                  检查引擎、后台、HTTPS 地址和手机连接
   ccremote service install|uninstall|status [--dry-run]
                                                    当前用户登录自启；install 不立即启动
   ccremote profiles list                           列出启动配置
@@ -105,8 +111,14 @@ function pushChannels(cfg: AppConfig, devices: DeviceStore): { channels: Channel
   const vapid = loadVapid(paths.vapid());
   const channels: Channel[] = [new WebPushChannel({ devices, vapid, contact: cfg.notify.contact, proxy: cfg.notify.proxy })];
   const f = cfg.notify.feishu;
-  if (f) channels.push(new FeishuChannel({ webhook: envValue(f.webhook), secret: f.secret ? envValue(f.secret) : undefined, origin: cfg.public_origin }));
+  if (f) channels.push(new FeishuChannel({ webhook: envValue(f.webhook), secret: f.secret ? envValue(f.secret) : undefined, origin: phoneOrigin(cfg.public_origin) }));
   return { channels, vapidKey: vapid.publicKey };
+}
+
+function originHint(cfg: AppConfig): string {
+  return cfg.public_origin
+    ? '远程地址不可用于手机配对，请将 public_origin 改为手机可访问的 HTTPS 源地址，仅含协议、域名和端口'
+    : `远程地址未配置，请在 ${paths.config()} 写入 public_origin: https://你的域名`;
 }
 
 async function cmdStart(argv: string[]): Promise<void> {
@@ -115,9 +127,10 @@ async function cmdStart(argv: string[]): Promise<void> {
   const port = values.port ? Number(values.port) : cfg.port;
   const host = values.host ?? cfg.host;
   const log = createLogger({ level: cfg.log_level });
+  const profiles = loadProfiles();
   const release = acquireLock();
   const token = ensureToken();
-  const manager = new SessionManager({ port, profiles: loadProfiles(), log, stateFile: paths.state() });
+  const manager = new SessionManager({ port, profiles, log, stateFile: paths.state() });
   const orphans = manager.restore();
   const devices = new DeviceStore({ file: paths.devices(), localToken: token, idleDays: cfg.device_idle_days });
   const { channels, vapidKey } = pushChannels(cfg, devices);
@@ -153,12 +166,12 @@ async function cmdStart(argv: string[]): Promise<void> {
     process.stderr.write(`\n警告：正在监听 ${host}，局域网内的其他设备可以访问。建议只监听 127.0.0.1，外网入口交给 HTTPS 反向代理。\n`);
   }
   process.stdout.write(`\nccremote ${VERSION} 已启动\n本机打开：${localUrl(port, token)}\n`);
-  process.stdout.write(
-    cfg.public_origin
-      ? `手机访问：${cfg.public_origin}（没配对过的手机先运行 ccremote pair）\n\n`
-      : `手机访问：还没有配置 public_origin，见 docs/remote-access.md\n\n`,
-  );
-  if (cfg.public_origin) process.stdout.write('提醒：远程访问公司电脑前，请先确认所在单位的远程访问政策。\n\n');
+  process.stdout.write(profiles.length ? `启动配置：${profiles.map((p) => `${p.name}（${p.agent}）`).join('、')}\n` : `${NO_ENGINES}，然后重启后台\n`);
+  const origin = phoneOrigin(cfg.public_origin);
+  if (origin) {
+    process.stdout.write(`手机访问：${origin}，打开「连接检查」确认入口，首次配对请在另一个终端运行 ccremote pair。\n`);
+    process.stdout.write('提醒：远程访问公司电脑前，请先确认所在单位的远程访问政策。\n\n');
+  } else process.stdout.write(`${originHint(cfg)}，保存任务后重启后台。详见 docs/remote-access.md\n\n`);
   void manager.cleanupOrphans(orphans);
   void manager.refreshCommands();
   setInterval(() => void manager.refreshCommands(), 30 * 60 * 1000).unref();
@@ -192,13 +205,17 @@ function cmdToken(): void {
   process.stdout.write(localUrl(cfg.port, ensureToken()) + '\n');
 }
 
+function daemonAddress(cfg = loadAppConfig()): string {
+  const host = ['0.0.0.0', '::', ''].includes(cfg.host) ? '127.0.0.1' : cfg.host.includes(':') ? `[${cfg.host}]` : cfg.host;
+  return `${host}:${cfg.port}`;
+}
+
 /** 调用正在运行的后台程序（用本机令牌） */
 async function daemonApi<T>(method: string, path: string): Promise<T> {
-  const cfg = loadAppConfig();
-  const host = ['0.0.0.0', '::', ''].includes(cfg.host) ? '127.0.0.1' : cfg.host.includes(':') ? `[${cfg.host}]` : cfg.host;
+  const address = daemonAddress();
   let res: Response;
   try {
-    res = await fetch(`http://${host}:${cfg.port}${path}`, { method, headers: { authorization: `Bearer ${ensureToken()}` } });
+    res = await fetch(`http://${address}${path}`, { method, headers: { authorization: `Bearer ${ensureToken()}` } });
   } catch {
     throw new Error('后台程序没有运行，先运行 ccremote start');
   }
@@ -211,9 +228,13 @@ async function cmdPair(): Promise<void> {
   const r = await daemonApi<{ code: string; expiresAt: number; url: string; publicOrigin: string | null }>('POST', '/api/pair/code');
   const qr = await QRCode.toString(r.url, { type: 'terminal', small: true, errorCorrectionLevel: 'M' });
   const code = `${r.code.slice(0, 4)}-${r.code.slice(4)}`;
-  process.stdout.write(`\n${qr}\n用手机扫码，或打开 ${r.url}\n配对码：${code}（5 分钟内有效，只能用一次）\n\n`);
-  process.stdout.write('iPhone：先在 Safari 里点“分享 → 添加到主屏幕”，从主屏幕图标打开后再输入配对码（主屏幕应用和 Safari 不共享登录）。\n');
-  if (!r.publicOrigin) process.stdout.write('\n注意：没有配置 public_origin，上面的地址只能在这台电脑上打开。手机远程访问见 docs/remote-access.md\n');
+  if (r.publicOrigin) {
+    process.stdout.write(`iPhone：先在 Safari 打开 ${r.publicOrigin}，点“分享 → 添加到主屏幕”，从主屏幕图标打开后再输入配对码。\n`);
+    process.stdout.write(`安卓手机扫码配对，或打开 ${r.url}\n`);
+  } else {
+    process.stdout.write(`以下地址和二维码仅供本机试用：${r.url}\n请运行 ccremote doctor，检查 public_origin 和手机的 HTTPS 入口。\n`);
+  }
+  process.stdout.write(`\n${qr}\n配对码：${code}（5 分钟内有效，只能用一次）\n\n`);
 }
 
 async function cmdDevices(argv: string[]): Promise<number> {
@@ -301,41 +322,112 @@ function portFree(port: number, host: string): Promise<boolean> {
   });
 }
 
+interface Diagnostics {
+  version: string;
+  publicOrigin: string | null;
+  connectedDevices: number;
+}
+
+/** 只在当前运行目录有存活进程、且配置端口响应健康检查时读取本机诊断。自检不生成令牌。 */
+async function diagnostics(cfg: AppConfig): Promise<Diagnostics | null> {
+  const base = `http://${daemonAddress(cfg)}`;
+  const options = { signal: AbortSignal.timeout(3000), redirect: 'error' } as const;
+  try {
+    const health = await fetch(`${base}/api/health`, options);
+    if (!health.ok || (await health.json()).ok !== true) return null;
+    const token = readFileSync(tokenFile(), 'utf8').trim();
+    const res = await fetch(`${base}/api/diagnostics`, { ...options, headers: { authorization: `Bearer ${token}` } });
+    if (!res.ok) return null;
+    const data = await res.json() as Diagnostics;
+    if (typeof data.version !== 'string' || !Number.isInteger(data.connectedDevices)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 async function cmdDoctor(): Promise<number> {
-  let bad = 0;
+  let failed = false;
   const line = (ok: boolean | 'warn', text: string) => {
-    if (ok === false) bad++;
+    if (ok === false) failed = true;
     process.stdout.write(`${ok === true ? '✓' : ok === 'warn' ? '!' : '✗'} ${text}\n`);
   };
   const major = Number(process.versions.node.split('.')[0]);
-  line(major >= 22, `Node ${process.versions.node}（需要 22 及以上）`);
+  line(major >= 22, `Node ${process.versions.node}${major < 22 ? '，请升级到 Node.js 22 或以上' : ''}`);
   try {
     await import('node-pty');
     line(true, 'node-pty 可以加载');
-  } catch (e) {
-    line(false, `node-pty 加载失败：${(e as Error).message}`);
+  } catch {
+    line(false, 'node-pty 加载失败，请在当前系统重新安装依赖并允许 node-pty 构建');
   }
+  const root = webRoot();
+  const webReady = root && ['index.html', 'sw.js', 'manifest.webmanifest'].every((file) => existsSync(join(root, file)));
+  line(!!webReady, webReady ? `网页与 PWA 资源：${root}` : '网页与 PWA 资源缺失，请在源码根目录运行 pnpm build 或重新安装完整包');
+  let cfg: AppConfig | undefined;
+  let live: Diagnostics | null = null;
   try {
-    const cfg = loadAppConfig();
-    line(true, `config.yaml 合法（端口 ${cfg.port}）`);
-    const lock = paths.lock();
-    const running = existsSync(lock) && pidAlive(Number(readFileSync(lock, 'utf8')));
-    if (running) line('warn', `ccremote 正在运行，端口检查跳过`);
-    else line(await portFree(cfg.port, cfg.host), `端口 ${cfg.host}:${cfg.port} 可用`);
+    cfg = loadAppConfig();
+    line(true, `${existsSync(paths.config()) ? 'config.yaml 合法' : '没有 config.yaml，使用默认配置'}（${daemonAddress(cfg)}）`);
   } catch (e) {
-    line(false, (e as Error).message);
+    line(false, `${(e as Error).message}。请检查 ${paths.config()} 的格式和读取权限`);
   }
+  const feishu = cfg?.notify.feishu;
+  if (feishu) {
+    try {
+      envValue(feishu.webhook);
+      if (feishu.secret) envValue(feishu.secret);
+    } catch (e) {
+      line(false, `飞书通知：${(e as Error).message}。请核对 config.yaml 的 notify.feishu 密钥引用`);
+    }
+  }
+  let free = false;
+  if (cfg) {
+    try {
+      const lock = paths.lock();
+      const pid = existsSync(lock) ? Number(readFileSync(lock, 'utf8')) : 0;
+      if (pid > 0 && pidAlive(pid)) {
+        live = await diagnostics(cfg);
+        if (!live) line(false, `进程 ${pid} 存在，无法确认 ${daemonAddress(cfg)} 的后台。请核对运行目录、启动时的 --host / --port 和后台版本`);
+      } else {
+        free = await portFree(cfg.port, cfg.host);
+        line(free, free ? `端口 ${daemonAddress(cfg)} 可用` : `无法监听 ${daemonAddress(cfg)}，请检查端口占用或修改 config.yaml 的 host 和 port`);
+      }
+    } catch {
+      line(false, `无法检查后台进程和端口，请核对 ${paths.lock()} 的读取权限和 config.yaml 的监听地址`);
+    }
+  }
+  let ready = false;
   try {
     const profiles = loadProfiles();
-    line(true, `启动配置 ${profiles.length} 个${existsSync(paths.profiles()) ? '' : '（没有 profiles.yaml，使用默认的 claude）'}`);
-    for (const c of checkProfiles(profiles)) line(c.level === 'ok' ? true : c.level === 'warn' ? 'warn' : false, `[${c.profile}] ${c.text}`);
+    if (!existsSync(paths.profiles())) line('warn', '没有 profiles.yaml，自动查找 PATH 中的 claude 和 codex');
+    const items = checkProfiles(profiles);
+    const usable = profiles.filter((p) => !items.some((c) => c.profile === p.name && c.level === 'error'));
+    ready = !failed && usable.length > 0;
+    for (const c of items) line(c.level === 'ok' ? true : c.level === 'warn' ? 'warn' : false, `[${c.profile}] ${c.text}`);
+    if (ready) line(true, `本机可启动（预检通过）：${usable.map((p) => `${p.name} / ${p.agent}`).join('、')}。请确认所选引擎已登录`);
   } catch (e) {
-    line(false, (e as Error).message);
+    line(false, `${(e as Error).message}。请修正 ${paths.profiles()} 后运行 ccremote profiles check`);
   }
-  line(webRoot() ? true : 'warn', webRoot() ? `网页资源：${webRoot()}` : '没有找到网页构建产物（开发时先运行 pnpm build）');
-  try { line('warn', await executeService(currentServicePlan('status'))); }
-  catch (e) { line('warn', `登录自启检查：${(e as Error).message}`); }
-  return bad ? 1 : 0;
+  if (!ready) line(false, '本机启动预检未通过，请按上方提示修复后重跑 ccremote doctor');
+  if (live) {
+    line(true, `后台已响应：ccremote ${live.version}（${daemonAddress(cfg)}）`);
+    if (live.version !== VERSION) line('warn', `当前 CLI 版本为 ${VERSION}，请保存任务后重启后台，手机保存草稿再手动刷新`);
+  } else if (free) line('warn', `后台尚未启动，请${ready ? '' : '修复上方问题后'}运行 ccremote start`);
+  else line('warn', '后台响应待确认，修复后请在启动后台的同一运行目录重试');
+
+  const origin = phoneOrigin(cfg?.public_origin);
+  if (!cfg) line('warn', '远程地址待确认，请先修正 config.yaml');
+  else if (!origin) line('warn', `${originHint(cfg)}，${live ? '保存任务后重启后台' : '再启动后台'}`);
+  else if (live && live.publicOrigin !== origin) {
+    line('warn', '远程地址已修改，运行中的后台尚未采用，请保存任务后重启后台');
+  } else line(true, `远程地址已配置：${origin}。请用手机打开并检查连接`);
+
+  if (live?.connectedDevices) line(true, `手机已连通：${live.connectedDevices} 台已授权设备正通过 WebSocket 连接`);
+  else if (live) line('warn', '手机尚未连通，请在手机打开页面，首次配对在电脑运行 ccremote pair');
+  else line('warn', '手机连接待确认，请在后台响应后打开手机页面并重跑 ccremote doctor');
+  try { line(true, await executeService(currentServicePlan('status'))); }
+  catch { line('warn', '无法查询登录自启，请运行 ccremote service status 查看原因'); }
+  return failed ? 1 : 0;
 }
 
 function currentServicePlan(action: ServiceAction) {
@@ -352,7 +444,9 @@ async function cmdService(argv: string[]): Promise<void> {
 function cmdProfiles(argv: string[]): number {
   const [sub, ...rest] = argv;
   if (sub === 'list') {
-    for (const p of loadProfiles()) process.stdout.write(`${p.name}\t${p.agent}\t${p.shell ? `shell:${p.shell.run}` : (p.exec ?? p.agent)}\n`);
+    const profiles = loadProfiles();
+    if (!profiles.length) throw new ConfigError(NO_ENGINES);
+    for (const p of profiles) process.stdout.write(`${p.name}\t${p.agent}\t${p.shell ? `shell:${p.shell.type}` : (p.exec ?? p.agent)}\n`);
     return 0;
   }
   if (sub === 'check') {
@@ -402,6 +496,14 @@ async function main(): Promise<void> {
     switch (cmd) {
       case 'start':
         return await cmdStart(rest);
+      case 'run':
+      case 'attach': {
+        const request = parseTerminalArgs(cmd, rest);
+        if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('请在交互式终端中运行，标准输入和输出都需要 TTY');
+        if (!existsSync(tokenFile())) throw new Error('请先运行 ccremote start');
+        process.exitCode = await runTerminal(request, `ws://${daemonAddress()}/ws`, readFileSync(tokenFile(), 'utf8').trim());
+        return;
+      }
       case 'token':
         return cmdToken();
       case 'pair':

@@ -2,7 +2,7 @@
 
 /**
  * 内置清除规则：从 Claude Code / Codex 会话里启动后台程序时会继承这些标记，
- * 带着 CLAUDE_CODE_CHILD_SESSION 启动的 claude 不保存会话记录（docs/spikes.md S5）。
+ * 带着 CLAUDE_CODE_CHILD_SESSION 启动的 claude 不保存会话记录。
  */
 export const BUILTIN_CLEAR_EXACT = [
   'CLAUDECODE',

@@ -1,4 +1,4 @@
-// Profile → claude 的启动参数、环境变量和注入的 --settings。见 docs/plan.md 4.1、6.6 节。
+// Profile → claude 的启动参数、环境变量和注入的 --settings。见 docs/profiles.md。
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';

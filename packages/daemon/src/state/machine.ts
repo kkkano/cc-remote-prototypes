@@ -1,4 +1,4 @@
-// 会话状态机与 statusLine 解析（纯函数，便于单测）。见 docs/plan.md 6.2、6.3 节。
+// 会话状态机与 statusLine 解析。见 docs/architecture.md。
 import type { QuotaSnapshot, SessionInfo, SessionState } from '@ccremote/protocol';
 import { parseResetText } from '../sched/reset.ts';
 
@@ -7,6 +7,10 @@ export interface HookPayload {
   session_id?: string;
   transcript_path?: string;
   tool_name?: string;
+  tool_use_id?: string;
+  prompt?: string;
+  tool_response?: unknown;
+  duration_ms?: number;
   tool_input?: Record<string, unknown>;
   notification_type?: string;
   message?: string;

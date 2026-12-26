@@ -4,6 +4,7 @@ const STORE = 'kv';
 const FALLBACK = 'ccremote.kv.';
 
 let dbp: Promise<IDBDatabase> | null = null;
+const memory = new Map<string, unknown>();
 
 function db(): Promise<IDBDatabase> {
   dbp ??= new Promise((resolve, reject) => {
@@ -28,8 +29,11 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
   try {
     return await tx<T | undefined>('readonly', (s) => s.get(key));
   } catch {
-    const v = localStorage.getItem(FALLBACK + key);
-    return v == null ? undefined : (JSON.parse(v) as T);
+    try {
+      const v = localStorage.getItem(FALLBACK + key);
+      if (v != null) return JSON.parse(v) as T;
+    } catch { /* 浏览器禁用本机存储 */ }
+    return memory.get(key) as T | undefined;
   }
 }
 
@@ -37,7 +41,8 @@ export async function kvSet(key: string, value: unknown): Promise<void> {
   try {
     await tx('readwrite', (s) => s.put(value, key));
   } catch {
-    localStorage.setItem(FALLBACK + key, JSON.stringify(value));
+    try { localStorage.setItem(FALLBACK + key, JSON.stringify(value)); }
+    catch { memory.set(key, value); }
   }
 }
 
@@ -45,7 +50,8 @@ export async function kvDel(key: string): Promise<void> {
   try {
     await tx('readwrite', (s) => s.delete(key));
   } catch {
-    localStorage.removeItem(FALLBACK + key);
+    memory.delete(key);
+    try { localStorage.removeItem(FALLBACK + key); } catch { /* 仅内存 */ }
   }
 }
 

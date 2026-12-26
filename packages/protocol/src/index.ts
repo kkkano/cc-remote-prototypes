@@ -1,4 +1,4 @@
-// 手机端与后台程序之间的 WebSocket 协议（v1）。见 docs/plan.md 6.4 节。
+// 网页、电脑终端与后台共用的 WebSocket 协议（v1）。见 docs/architecture.md。
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1;
@@ -71,6 +71,8 @@ export type ThreadItem =
       startedAt?: number;
       detail?: string;
       output?: string;
+      /** 过长的输出只同步预览，展开时按会话和引用拉取原文。 */
+      outputRef?: string;
       diff?: DiffBlock;
       durationMs?: number;
       exitCode?: number;
@@ -127,6 +129,7 @@ export type PendingPrompt =
       detail: string;
       diff?: DiffBlock;
       allowAlways?: boolean;
+      terminalOnly?: boolean;
       createdAt: number;
     }
   | {
@@ -137,11 +140,29 @@ export type PendingPrompt =
       createdAt: number;
     };
 
+export interface TaskTurn {
+  id: string;
+  startedAt: number;
+  outcome: 'active' | 'completed' | 'failed' | 'interrupted' | 'unknown';
+  endedAt?: number;
+}
+
 export interface SessionInfo {
   sid: string;
   agent: AgentKind;
   profile: string;
   title: string;
+  /** 仅供已认证页面展示。title 仍是可用于通知的项目名。 */
+  taskTitle?: string | null;
+  /** 恢复同一任务时继承，用于本机已读记录。 */
+  taskId?: string;
+  /** Codex 已收到输入，尚无可唯一归属的记录文件。 */
+  associating?: boolean;
+  turn?: TaskTurn | null;
+  transient?: 'retrying' | 'compacting' | null;
+  startupPrompt?: string | null;
+  interaction?: { pendingId: string; status: 'submitting' | 'awaitingFeedback' | 'uncertain' } | null;
+  unexpectedExit?: boolean;
   cwd: string;
   /** 项目当前 Git 分支（可选，未检测到时为空） */
   branch?: string | null;
@@ -179,6 +200,12 @@ export interface QuotaSnapshot {
   fiveHour: QuotaWindow | null;
   sevenDay: QuotaWindow | null;
   updatedAt: number; // Unix 毫秒
+}
+
+/** 新建面板只需要可用性，路径与引擎的具体解析留在电脑端。 */
+export interface LaunchCheck {
+  engineAvailable?: boolean;
+  directoryExists?: boolean;
 }
 
 /** 下发给手机的 Profile 摘要：不含任何 env 值、密钥引用或命令行。 */
@@ -258,9 +285,24 @@ export const NAMED_KEYS = ['Esc', 'Shift+Tab', 'Tab', 'Up', 'Down', 'Left', 'Rig
 export type NamedKey = (typeof NAMED_KEYS)[number];
 
 const sid = z.string().min(1).max(64);
+const cols = z.number().int().min(20).max(500);
+const rows = z.number().int().min(5).max(300);
+// 带回最后一次看到的控制权代次，避免延迟到达的按键越过一次接手又接回。
+const write = { v: z.literal(1), lease: z.number().int().positive().optional() };
+
+/** 仅对收到消息的连接有效。owner 为空且 mine 为 false 时，需要主动接手。 */
+export interface SessionControl {
+  sid: string;
+  lease?: number;
+  owner: 'terminal' | 'web' | null;
+  mine: boolean;
+  draft: boolean;
+  cols: number;
+  rows: number;
+}
 
 export const ClientMessage = z.discriminatedUnion('t', [
-  z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512) }) }),
+  z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512), client: z.enum(['terminal', 'web']).optional() }) }),
   z.object({
     v: z.literal(1),
     t: z.literal('sub'),
@@ -271,10 +313,11 @@ export const ClientMessage = z.discriminatedUnion('t', [
     }),
   }),
   z.object({ v: z.literal(1), t: z.literal('unsub'), data: z.object({ sid }) }),
-  z.object({ v: z.literal(1), t: z.literal('term.input'), data: z.object({ sid, data: z.string().max(65536) }) }),
-  z.object({ v: z.literal(1), t: z.literal('term.resize'), data: z.object({ sid, cols: z.number().int().min(20).max(500), rows: z.number().int().min(5).max(300) }) }),
+  z.object({ ...write, t: z.literal('control.take'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
+  z.object({ ...write, t: z.literal('term.input'), data: z.object({ sid, data: z.string().max(65536) }) }),
+  z.object({ ...write, t: z.literal('term.resize'), data: z.object({ sid, cols, rows }) }),
   z.object({
-    v: z.literal(1),
+    ...write,
     t: z.literal('cmd'),
     id: z.string().max(64).optional(),
     data: z.discriminatedUnion('kind', [
@@ -284,7 +327,7 @@ export const ClientMessage = z.discriminatedUnion('t', [
     ]),
   }),
   z.object({
-    v: z.literal(1),
+    ...write,
     t: z.literal('side'),
     id: z.string().max(64).optional(),
     data: z.discriminatedUnion('action', [
@@ -296,21 +339,23 @@ export const ClientMessage = z.discriminatedUnion('t', [
     ]),
   }),
   z.object({
-    v: z.literal(1),
+    ...write,
     t: z.literal('approval'),
     id: z.string().max(64).optional(),
     data: z.object({
       sid,
+      pendingId: z.string().min(1).max(256).optional(),
       action: z.enum(['allow', 'always', 'deny']),
       reply: z.string().max(20000).optional(),
     }),
   }),
   z.object({
-    v: z.literal(1),
+    ...write,
     t: z.literal('answer'),
     id: z.string().max(64).optional(),
     data: z.object({
       sid,
+      pendingId: z.string().min(1).max(256).optional(),
       answers: z
         .array(
           z.object({
@@ -329,6 +374,8 @@ export const ClientMessage = z.discriminatedUnion('t', [
     data: z.object({
       profile: z.string().min(1).max(128),
       cwd: z.string().min(1).max(1024),
+      cols: cols.optional(),
+      rows: rows.optional(),
       effort: z.string().max(32).optional(),
       model: z.string().max(128).optional(),
       skipPermissions: z.boolean().optional(),
@@ -337,17 +384,17 @@ export const ClientMessage = z.discriminatedUnion('t', [
       resume: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
     }),
   }),
-  z.object({ v: z.literal(1), t: z.literal('stop'), data: z.object({ sid }) }),
+  z.object({ ...write, t: z.literal('stop'), data: z.object({ sid }) }),
   /** 用 --resume 重新打开一个已退出的会话，ack 里返回新会话的 sid */
   z.object({ v: z.literal(1), t: z.literal('resume'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
   /** 从列表里移除已退出的会话 */
   z.object({ v: z.literal(1), t: z.literal('dismiss'), data: z.object({ sid }) }),
   /** 静音 / 取消静音某个会话的推送 */
-  z.object({ v: z.literal(1), t: z.literal('mute'), data: z.object({ sid, muted: z.boolean() }) }),
+  z.object({ ...write, t: z.literal('mute'), data: z.object({ sid, muted: z.boolean() }) }),
   /** 额度用尽时改续跑策略；同时撤销"取消" */
-  z.object({ v: z.literal(1), t: z.literal('limit.policy'), id: z.string().max(64).optional(), data: z.object({ sid, strategy: z.enum(['wait', 'fallback', 'notify']) }) }),
+  z.object({ ...write, t: z.literal('limit.policy'), id: z.string().max(64).optional(), data: z.object({ sid, strategy: z.enum(['wait', 'fallback', 'notify']) }) }),
   /** 取消自动续跑：后台计时器作废，并按 Esc 取消 claude 自己的自动继续 */
-  z.object({ v: z.literal(1), t: z.literal('limit.cancel'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
+  z.object({ ...write, t: z.literal('limit.cancel'), id: z.string().max(64).optional(), data: z.object({ sid }) }),
   /** 心跳：手机网络卡住时连接看起来还开着，发出去的东西却在路上堆着；收不到 pong 就重连 */
   z.object({ v: z.literal(1), t: z.literal('ping'), data: z.object({}).optional() }),
 ]);
@@ -356,14 +403,16 @@ export type ClientMessage = z.infer<typeof ClientMessage>;
 // ---------- 服务端 → 客户端 ----------
 
 export type ServerMessage =
-  | { v: 1; t: 'hello'; data: { serverVersion: string; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[]; device: DeviceHello; push: PushHello } }
+  | { v: 1; t: 'hello'; data: { serverVersion: string; capabilities?: string[]; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[]; device: DeviceHello; push: PushHello } }
   | { v: 1; t: 'commands'; data: { list: CommandCount[] } }
   | { v: 1; t: 'sessions'; data: { list: SessionInfo[] } }
+  | { v: 1; t: 'control'; data: SessionControl }
   | { v: 1; t: 'session'; data: { sid: string; patch: Partial<SessionInfo> } }
   | { v: 1; t: 'session.removed'; data: { sid: string } }
   | { v: 1; t: 'quota'; data: QuotaSnapshot }
   | { v: 1; t: 'term.snapshot'; data: { sid: string; seq: number; data: string; cols: number; rows: number } }
   | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
+  | { v: 1; t: 'term.ready'; data: { sid: string; seq: number } }
   | { v: 1; t: 'thread.snapshot'; data: { sid: string; items: ThreadItem[] } }
   | { v: 1; t: 'thread.upsert'; data: { sid: string; items: ThreadItem[] } }
   | { v: 1; t: 'side.state'; data: { sid: string; side: SideChatState } }

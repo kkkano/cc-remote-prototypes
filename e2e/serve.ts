@@ -41,6 +41,7 @@ const manager = new SessionManager({
   profiles: [
     fakeProfile('fake', { config_dir: E2E_HOME, cwd_presets: [E2E_WORK] }),
     profile({ name: 'codex-fake', agent: 'codex', exec: process.execPath, args: [FAKE_CODEX], config_dir: join(E2E_HOME, 'codex'), env: { FAKE_CODEX_INPUT_LOG: E2E_INPUT_LOG }, cwd_presets: [E2E_WORK] }),
+    profile({ name: 'missing-engine', exec: join(E2E_HOME, 'absent-engine'), config_dir: E2E_HOME }),
   ],
   log: silentLogger,
 });

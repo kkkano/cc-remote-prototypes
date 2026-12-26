@@ -1,33 +1,13 @@
-// Kettu 风格手机首页（Inbox）：顶部主机状态 + 时段问候与状态概览 + Needs you 内联审批 + Recent 会话列表 + 底部浮动胶囊导航。
 import { useState } from 'react';
-import type { SessionState } from '@ccremote/protocol';
 import { useConn } from '../lib/conn.ts';
+import { agentLabel } from '../lib/labels.ts';
+import { attentionCount, groups, orderedTasks, taskGroup, taskTitles, unread } from '../lib/tasks.ts';
 import { resolveTheme, toggleThemeQuick, useThemeMode } from '../lib/theme.ts';
 import { useNow } from '../lib/time.ts';
-import { IconComputer, IconMoon, IconSearch, IconSun, IconX } from '../ui/Icons.tsx';
+import { AgentMark, IconMoon, IconSearch, IconSun, IconX } from '../ui/Icons.tsx';
 import { BottomNav } from './BottomNav.tsx';
 import { NewSessionSheet } from './NewSessionSheet.tsx';
-import { AttentionCard, SessionCard, needsAttention } from './SessionCard.tsx';
-
-const ORDER: Record<SessionState, number> = {
-  needs_confirm: 0,
-  error: 1,
-  running: 2,
-  limited: 3,
-  idle: 4,
-  starting: 5,
-  exited: 6,
-};
-
-function greeting(now: number): string {
-  const h = new Date(now).getHours();
-  if (h < 5) return '夜深了';
-  if (h < 9) return '早上好';
-  if (h < 12) return '上午好';
-  if (h < 18) return '下午好';
-  if (h < 23) return '晚上好';
-  return '夜深了';
-}
+import { SessionCard } from './SessionCard.tsx';
 
 export function Home() {
   const st = useConn();
@@ -39,33 +19,19 @@ export function Home() {
   const [query, setQuery] = useState('');
 
   const q = query.trim().toLowerCase();
-  const filtered = q
-    ? st.sessions.filter(
-        (s) =>
-          s.title.toLowerCase().includes(q) ||
-          s.cwd.toLowerCase().includes(q) ||
-          s.profile.toLowerCase().includes(q) ||
-          (s.branch ?? '').toLowerCase().includes(q),
-      )
-    : st.sessions;
-
-  const sorted = [...filtered].sort((a, b) => ORDER[a.state] - ORDER[b.state] || b.lastEventAt - a.lastEventAt);
-  const attention = sorted.filter((s) => needsAttention(s, now));
-  const recent = sorted.filter((s) => !needsAttention(s, now));
-
-  const liveAll = st.sessions.filter((s) => s.state !== 'exited');
-  const attentionCount = st.sessions.filter((s) => needsAttention(s, now)).length;
-  const runningCount = liveAll.filter((s) => s.state === 'running').length;
-  const readyCount = liveAll.filter((s) => s.state === 'idle').length;
-  const limitedCount = liveAll.filter((s) => s.state === 'limited').length;
+  const titles = taskTitles(st.sessions);
+  const filtered = orderedTasks(st.sessions, st.readTurns).filter((s) =>
+    !q || [titles.get(s.sid), s.title, s.cwd, s.branch, s.profile, s.agent, s.model].some((v) => v?.toLowerCase().includes(q)),
+  );
+  const connected = st.status === 'open';
+  const brands = new Map(st.profiles.map((p) => [agentLabel(p), p]));
 
   return (
-    <div className="home kettu-home">
+    <div className="home kettu-home task-home">
       <header className="k-top">
-        <div className="k-host-pill">
-          <IconComputer size={14} />
-          <span>{st.device?.local ? '本机电脑' : '已连接电脑'}</span>
-          <span className={`host-dot host-${st.status}`} aria-hidden="true" />
+        <h1>我的任务</h1>
+        <div className={`task-connection host-${st.status}`} role="status">
+          {connected ? '已连接' : st.sessions.length ? '上次同步' : '连接中'}
         </div>
         <div className="k-top-actions">
           <button
@@ -74,7 +40,7 @@ export function Home() {
             aria-label={resolvedTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
             onClick={toggleThemeQuick}
           >
-            {resolvedTheme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+            {resolvedTheme === 'dark' ? <IconSun size={23} /> : <IconMoon size={23} />}
           </button>
           <button
             type="button"
@@ -86,7 +52,7 @@ export function Home() {
               if (searching) setQuery('');
             }}
           >
-            {searching ? <IconX size={16} /> : <IconSearch size={17} />}
+            {searching ? <IconX size={24} /> : <IconSearch size={24} />}
           </button>
         </div>
       </header>
@@ -110,74 +76,36 @@ export function Home() {
         </div>
       )}
 
-      <section className="k-hero">
-        <h1>{greeting(now)}</h1>
-        <div className="k-summary">
-          {attentionCount > 0 && (
-            <span className="k-sum-item k-sum-fox">
-              <span className="sum-dot sum-fox" />
-              {attentionCount} 待你处理
-            </span>
-          )}
-          {runningCount > 0 && (
-            <span className="k-sum-item">
-              <span className="sum-dot sum-run" />
-              {runningCount} 运行中
-            </span>
-          )}
-          {readyCount > 0 && <span className="k-sum-item k-sum-muted">{readyCount} 就绪</span>}
-          {limitedCount > 0 && <span className="k-sum-item k-sum-warn">{limitedCount} 等额度</span>}
-          {!liveAll.length && st.status === 'open' && <span className="k-sum-item k-sum-muted">点右下角新建一个会话</span>}
-        </div>
-      </section>
-
-      {attention.length > 0 && (
-        <section className="k-section" aria-label="待你处理">
-          <h2 className="k-sec-title">
-            待你处理 <span>{attention.length}</span>
-          </h2>
-          <ul className="k-attention-list">
-            {attention.map((s) => (
-              <AttentionCard key={s.sid} s={s} now={now} />
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {(recent.length > 0 || attention.length === 0) && (
-        <section className="k-section" aria-label="最近会话">
-          {recent.length > 0 && (
-            <h2 className="k-sec-title">
-              最近会话 <span>{recent.length}</span>
+      {groups.map((label, group) => {
+        const rows = filtered.filter((s) => taskGroup(s, st.readTurns) === group);
+        if (!rows.length) return null;
+        const unreadCount = rows.filter((s) => unread(s, st.readTurns)).length;
+        return (
+          <section key={label} className={`k-section${group === 0 ? ' needs-action' : ''}`} aria-label={label}>
+            <h2 className="k-sec-title">{label} <span className="task-count">{rows.length}</span>
+              {group === 2 && unreadCount > 0 && <span className="task-unread-count">{unreadCount} 未读</span>}
             </h2>
-          )}
-          {recent.length > 0 ? (
-            <ul className="k-recent-list">
-              {recent.map((s) => (
-                <SessionCard key={s.sid} s={s} now={now} />
+            <ul className="task-list">
+              {rows.map((s) => (
+                <SessionCard key={s.sid} s={s} now={now} title={titles.get(s.sid)!} />
               ))}
             </ul>
-          ) : (
-            <div className="k-empty-card">
-              <p className="k-empty-title">{q ? '没有匹配的会话' : '还没有进行中的会话'}</p>
-              <p className="k-empty-sub">{q ? '换个关键词试试' : '点右下角新建按钮，选一个启动配置和项目目录即可开始，也可以恢复电脑上的历史对话。'}</p>
-              {!q && (
-                <button type="button" className="btn-fox-solid" disabled={st.status !== 'open' || !st.profiles.length} onClick={() => setSheet(true)}>
-                  开始对话
-                </button>
-              )}
+          </section>
+        );
+      })}
+      {!filtered.length && (
+        <div className="k-section k-empty-card">
+          {!q && connected && brands.size > 0 && (
+            <div className="empty-agents" aria-hidden="true">
+              {Array.from(brands, ([brand, p]) => <AgentMark key={brand} agent={p.agent} model={p.model} size={32} />)}
             </div>
           )}
-        </section>
+          <p className="k-empty-title">{q ? '没有匹配的任务' : connected ? '还没有任务' : '正在同步任务…'}</p>
+          {q ? <button type="button" className="btn-mini" onClick={() => setQuery('')}>查看全部任务</button>
+            : connected && <button type="button" className="btn-fox-solid" onClick={() => setSheet(true)}>开始对话</button>}
+        </div>
       )}
-
-      <BottomNav
-        active="home"
-        attentionCount={attentionCount}
-        canLaunch={st.status === 'open' && st.profiles.length > 0}
-        onNew={() => setSheet(true)}
-      />
-
+      <BottomNav active="home" attentionCount={attentionCount(st.sessions, st.readTurns)} canLaunch={connected} onNew={() => setSheet(true)} />
       {sheet && <NewSessionSheet profiles={st.profiles} onClose={() => setSheet(false)} />}
     </div>
   );

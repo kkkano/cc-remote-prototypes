@@ -27,7 +27,7 @@ export function applyTheme(m: ThemeMode = mode): void {
   const resolved = resolveTheme(m);
   document.documentElement.dataset.theme = resolved;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) meta.content = resolved === 'dark' ? '#141416' : '#ffffff';
+  if (meta) meta.content = getComputedStyle(document.documentElement).getPropertyValue('--bg-canvas').trim();
 }
 
 export function initTheme(): void {

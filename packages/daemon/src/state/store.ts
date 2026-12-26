@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { QuotaSnapshot, SessionInfo } from '@ccremote/protocol';
+import { closeTurn } from './turn.ts';
 
 export interface PersistedSession {
   info: SessionInfo;
@@ -37,7 +38,14 @@ export function loadState(file: string): PersistedState {
 }
 
 export function saveState(file: string, state: PersistedState): void {
-  writeFileAtomic(file, JSON.stringify(state, null, 1));
+  const sessions = state.sessions.map(({ info, ...entry }) => ({ ...entry, info: durableInfo(info) }));
+  writeFileAtomic(file, JSON.stringify({ ...state, sessions }, null, 1));
+}
+
+function durableInfo(info: SessionInfo): SessionInfo {
+  const { pending, interaction, transient, startupPrompt, associating, ...rest } = info;
+  if (transient || pending || startupPrompt) rest.activity = null;
+  return rest;
 }
 
 /** 原子写入：临时文件 + 重命名。mode 只在新建文件时生效（Windows 上忽略）。 */
@@ -67,9 +75,12 @@ export function writeFileAtomic(file: string, text: string, mode?: number): void
 export function restoreSessions(list: PersistedSession[], now: number): { sessions: PersistedSession[]; orphans: PersistedSession[] } {
   const orphans: PersistedSession[] = [];
   const sessions = list.map((s) => {
-    if (s.info.state === 'exited') return s;
+    const info = durableInfo(s.info);
+    if (info.turn?.outcome === 'active' && !info.limit) info.turn = closeTurn(info.turn, now);
+    if (info.turnStartedAt != null) info.turnStartedAt = null;
+    if (info.state === 'exited') return { ...s, info };
     orphans.push(s);
-    return { ...s, info: { ...s.info, state: 'exited' as const, activity: null, interrupted: true, lastEventAt: now } };
+    return { ...s, info: { ...info, state: 'exited' as const, activity: null, interrupted: true, lastEventAt: now } };
   });
   sessions.sort((a, b) => b.info.lastEventAt - a.info.lastEventAt);
   return { sessions: sessions.slice(0, MAX_EXITED), orphans };

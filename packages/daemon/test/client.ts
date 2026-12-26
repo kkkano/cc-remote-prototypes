@@ -1,6 +1,6 @@
 // 测试用的 WebSocket 客户端：记录收到的消息，维护会话列表和屏幕文本。
 import WebSocket from 'ws';
-import type { ServerMessage, SessionInfo } from '@ccremote/protocol';
+import type { ServerMessage, SessionControl, SessionInfo } from '@ccremote/protocol';
 
 export const TOKEN = 'test-token-0123456789abcdef0123456789';
 
@@ -8,6 +8,7 @@ export class Client {
   readonly ws: WebSocket;
   readonly msgs: ServerMessage[] = [];
   readonly sessions = new Map<string, SessionInfo>();
+  readonly controls = new Map<string, SessionControl>();
   readonly screen = new Map<string, string>();
   readonly seq = new Map<string, number>();
   closed: { code: number } | null = null;
@@ -18,7 +19,17 @@ export class Client {
     this.ws.on('message', (raw) => {
       const m = JSON.parse(String(raw)) as ServerMessage;
       this.msgs.push(m);
-      if (m.t === 'sessions') for (const s of m.data.list) this.sessions.set(s.sid, { ...s });
+      if (m.t === 'control') this.controls.set(m.data.sid, m.data);
+      if (m.t === 'sessions') {
+        this.sessions.clear();
+        for (const s of m.data.list) this.sessions.set(s.sid, { ...s });
+      }
+      if (m.t === 'session.removed') {
+        this.controls.delete(m.data.sid);
+        this.sessions.delete(m.data.sid);
+        this.screen.delete(m.data.sid);
+        this.seq.delete(m.data.sid);
+      }
       if (m.t === 'session') Object.assign(this.sessions.get(m.data.sid) ?? {}, m.data.patch);
       if (m.t === 'term.snapshot') {
         this.screen.set(m.data.sid, m.data.data);
@@ -36,8 +47,8 @@ export class Client {
     return new Promise((r) => (this.ws.readyState === WebSocket.OPEN ? r() : this.ws.once('open', () => r())));
   }
 
-  send(t: string, data: unknown, id?: string): void {
-    this.ws.send(JSON.stringify({ v: 1, t, data, ...(id ? { id } : {}) }));
+  send(t: string, data: unknown, id?: string, lease?: number): void {
+    this.ws.send(JSON.stringify({ v: 1, t, data, lease, ...(id ? { id } : {}) }));
   }
 
   async auth(token = TOKEN): Promise<void> {

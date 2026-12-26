@@ -3,6 +3,7 @@
 // 第一次提交时才创建文件；`resume <id>` 接着写同一个文件。审批只出现在终端里（rollout 没有对应事件）。
 // 输入规则（回车提交）：
 //   含 TOOL    exec_command → 输出 → 回复
+//   含 TOOL_ERROR    工具返回退出码 2，随后照常回复
 //   含 ASK     终端显示审批（Press enter to confirm or esc to cancel），y/回车同意、Esc 拒绝（turn_aborted）
 //   含 LIMIT   token_count 的 primary 用满（10 秒后恢复）→ task_complete 带 usage_limit_exceeded
 //   含 FAIL    task_complete 带其他错误
@@ -25,8 +26,9 @@ const unq = (v) => (v && v.startsWith('"') ? JSON.parse(v) : v);
 let model = unq(overrides.model) ?? 'gpt-fake';
 let effort = unq(overrides.model_reasoning_effort) ?? 'medium';
 const home = process.env.CODEX_HOME ?? join(homedir(), '.codex');
-const startedAt = new Date();
-const id = resumeId ?? `0000${process.pid.toString(16)}-0000-7000-8000-${Date.now().toString(16).padStart(12, '0')}`;
+const newId = () => `0000${process.pid.toString(16)}-0000-7000-8000-${Date.now().toString(16).padStart(12, '0')}`;
+let startedAt = new Date();
+let id = resumeId ?? newId();
 const out = (s) => process.stdout.write(s.replace(/\n/g, '\r\n'));
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -132,11 +134,14 @@ async function run(text) {
     ready();
   };
   if (/SLOW/.test(text)) {
-    for (let i = 0; i < 200 && !aborted; i++) await sleep(100);
+    const release = process.env.FAKE_RELEASE_FILE;
+    for (let i = 0; !aborted && (release ? !existsSync(release) : i < 200); i++) await sleep(100);
     if (aborted) return abortTurn();
   }
   if (/TOOL|ASK/.test(text)) {
-    rec('response_item', { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: 'echo fake-tool-ran' }), call_id: 'c1' });
+    const toolError = text.includes('TOOL_ERROR');
+    const callId = toolError ? `error-${tid}` : 'c1';
+    rec('response_item', { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: toolError ? 'pnpm check' : 'echo fake-tool-ran' }), call_id: callId });
     if (/ASK/.test(text)) {
       out('\n  Would you like to run the following command?\n\n  $ echo fake-tool-ran\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n');
       const ok = await new Promise((r) => (approval = r));
@@ -145,8 +150,9 @@ async function run(text) {
       out('\n✔ You approved codex to run echo fake-tool-ran this time\n\n• Working (1s • esc to interrupt)\n');
     }
     await sleep(200);
-    rec('response_item', { type: 'function_call_output', call_id: 'c1', output: 'fake-tool-ran' });
-    out('\n• Ran echo fake-tool-ran\n  └ fake-tool-ran\n');
+    const output = toolError ? '配置文件缺少项目名称\n[exit code: 2]' : 'fake-tool-ran';
+    rec('response_item', { type: 'function_call_output', call_id: callId, output });
+    out(toolError ? `\n• Ran pnpm check\n  └ ${output}\n` : '\n• Ran echo fake-tool-ran\n  └ fake-tool-ran\n');
   }
   await sleep(150);
   if (aborted) return abortTurn();
@@ -301,6 +307,11 @@ process.stdin.on('data', (d) => {
         return;
       }
       if (text.startsWith('/')) {
+        if (text === '/new' || text === '/clear') {
+          startedAt = new Date();
+          id = newId();
+          file = null;
+        }
         const m = /^\/model\s+(\S+)(?:\s+--reasoning=(\S+))?$/.exec(text);
         if (m) {
           model = m[1];
@@ -312,7 +323,8 @@ process.stdin.on('data', (d) => {
       void run(text);
       continue;
     }
-    if (ch === '\x7f') buf = buf.slice(0, -1);
+    if (ch === '\x15') buf = '';
+    else if (ch === '\x7f') buf = buf.slice(0, -1);
     else buf += ch;
   }
 });

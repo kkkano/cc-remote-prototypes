@@ -97,11 +97,14 @@ describe('设备配对', () => {
 describe('推送', () => {
   it('触发条件', () => {
     const L = 60_000;
-    expect(decide('running', info({ state: 'needs_confirm', activity: 'Bash' }), 0, 0, L)?.kind).toBe('confirm');
-    expect(decide('running', info({ state: 'idle' }), 0, L, L)?.kind).toBe('done');
-    expect(decide('running', info({ state: 'idle' }), 0, L - 1, L)).toBeNull(); // 短任务不推
+    const completed = info({ state: 'idle', turn: { id: 'a', outcome: 'completed', startedAt: 0, endedAt: L } });
+    expect(decide('running', info({ state: 'needs_confirm', activity: 'Bash' }), null, 0, L)?.kind).toBe('confirm');
+    expect(decide('running', info({ state: 'idle' }), null, L, L)).toBeNull();
+    expect(decide('idle', completed, null, L, L)?.kind).toBe('done');
+    expect(decide('idle', completed, 'a', L, L)).toBeNull();
+    expect(decide('running', completed, null, L, L + 1)).toBeNull();
     expect(decide('idle', info({ state: 'limited', limit: { type: 'five_hour', resetsAt: 3600, strategy: 'wait', retries: 0 } }), null, 0, L)?.body).toBe('约 1 小时后恢复');
-    expect(decide('running', info({ state: 'error' }), 0, 0, L)?.kind).toBe('error');
+    expect(decide('running', info({ state: 'error' }), null, 0, L)?.kind).toBe('error');
     expect(decide('idle', info({ state: 'running' }), null, 0, L)).toBeNull();
   });
 
@@ -114,13 +117,12 @@ describe('推送', () => {
     n.onSession(info({ state: 'running' }), 20);
     n.onSession(info({ state: 'needs_confirm' }), 30); // 60 秒内同类只推一条
     n.onSession(info({ state: 'running' }), 40);
-    n.onSession(info({ state: 'idle' }), 5000); // 从第一次 running 算起，含确认
+    n.onSession(info({ state: 'idle', turn: { id: 'a', startedAt: 20, endedAt: 5000, outcome: 'completed' } }), 5000);
     expect(sent.map((m) => m.kind)).toEqual(['confirm', 'done']);
     expect(sent[0]!.path).toBe('/#/s/s1');
 
     n.onSession(info({ state: 'running' }), 6000);
-    n.interrupted('s1');
-    n.onSession(info({ state: 'idle' }), 9000);
+    n.onSession(info({ state: 'idle', turn: { id: 'b', startedAt: 6000, endedAt: 9000, outcome: 'interrupted' } }), 9000);
     n.onSession(info({ state: 'needs_confirm', muted: true }), 100_000);
     n.onExit(info({ state: 'exited', exitCode: 0 }), false, 100_000);
     n.onExit(info({ sid: 's2', state: 'exited', exitCode: 1 }), true, 100_000);
@@ -192,6 +194,37 @@ describe('配对与吊销（服务端）', () => {
       },
       ...(init.body ? { body: JSON.stringify(init.body) } : {}),
     });
+
+  it('连接检查只报告当前来源是否允许，诊断只向电脑报告去重后的在线设备', async () => {
+    const allowed = await api('/api/connection-check', { method: 'POST', origin: ORIGIN });
+    expect(await allowed.json()).toEqual({ ok: true });
+    const blocked = await api('/api/connection-check', { method: 'POST', origin: 'https://other.example' });
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ reason: 'origin' });
+    const { device, token } = server.devices.add('诊断设备');
+    const diagnostics = async () => (await api('/api/diagnostics', { token: TOKEN })).json();
+    const pc = new Client(port);
+    const phones = [new Client(port), new Client(port)];
+    try {
+      expect((await api('/api/diagnostics')).status).toBe(401);
+      expect((await api('/api/diagnostics', { token })).status).toBe(403);
+      await pc.auth();
+      await until(() => pc.find('hello'));
+      expect(await diagnostics()).toEqual({ version: 'test', publicOrigin: ORIGIN, connectedDevices: 0 });
+      for (const phone of phones) {
+        await phone.auth(token);
+        await until(() => phone.find('hello'));
+      }
+      expect(await diagnostics()).toMatchObject({ connectedDevices: 1 });
+      for (const phone of phones) phone.ws.close();
+      await until(() => phones.every((p) => p.closed));
+      await expect.poll(diagnostics).toMatchObject({ connectedDevices: 0 });
+    } finally {
+      pc.ws.close();
+      for (const phone of phones) phone.ws.close();
+      server.devices.revoke(device.id);
+    }
+  });
 
   it('未配对拒绝；配对后可用；只有电脑能发起配对；吊销立即断开', async () => {
     expect((await api('/api/health')).status).toBe(200);

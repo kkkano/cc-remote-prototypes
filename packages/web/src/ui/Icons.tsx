@@ -1,4 +1,6 @@
 // 官方 Agent 品牌 Logo（Simple Icons CC0-1.0 / lobe-icons MIT）与 Kettu 风格极简线性 SVG 图标（不含 emoji）。
+import { useId } from 'react';
+import { agentLabel } from '../lib/labels.ts';
 
 /** 官方 Claude 星芒 Logo（Simple Icons CC0-1.0） */
 const CLAUDE_PATH =
@@ -12,7 +14,6 @@ const OPENAI_PATH =
 const GEMINI_PATH =
   'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81t3.81-2.55Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 2.19.93 3.81 2.55t2.55 3.81';
 
-/** 展示官方 Agent / 模型品牌标志：按 model 识别 Gemini，其余按 agent 展示官方 Claude 星芒或官方 OpenAI 花结。 */
 export function AgentMark({
   agent,
   model,
@@ -22,17 +23,33 @@ export function AgentMark({
   model?: string | null;
   size?: number;
 }) {
-  if (model && /gemini/i.test(model)) {
+  const gradient = useId();
+  const brand = agentLabel({ agent, model });
+  if (brand === 'Gemini') {
     return (
-      <svg className="agent-mark agent-mark-gemini" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="currentColor">
-        <path d={GEMINI_PATH} />
+      <svg className="agent-mark agent-mark-gemini" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+        <defs>
+          <linearGradient id={gradient} x1="12%" y1="76%" x2="88%" y2="24%">
+            <stop stopColor="var(--brand-gemini-1)" />
+            <stop offset="34%" stopColor="var(--brand-gemini-2)" />
+            <stop offset="70%" stopColor="var(--brand-gemini-3)" />
+            <stop offset="100%" stopColor="var(--brand-gemini-4)" />
+          </linearGradient>
+        </defs>
+        <path fill={`url(#${gradient})`} d={GEMINI_PATH} />
       </svg>
     );
   }
-  if (agent === 'codex') {
+  if (brand === 'Codex') {
     return (
-      <svg className="agent-mark agent-mark-codex" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="currentColor" fillRule="evenodd">
-        <path d={OPENAI_PATH} />
+      <svg className="agent-mark agent-mark-codex" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fillRule="evenodd">
+        <defs>
+          <linearGradient id={gradient} x1="20%" y1="0" x2="80%" y2="100%">
+            <stop stopColor="var(--brand-codex-light)" />
+            <stop offset="100%" stopColor="var(--brand-codex)" />
+          </linearGradient>
+        </defs>
+        <path fill={`url(#${gradient})`} d={OPENAI_PATH} />
       </svg>
     );
   }

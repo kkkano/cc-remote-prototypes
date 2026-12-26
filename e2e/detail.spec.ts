@@ -11,7 +11,10 @@ const state = (page: Page) => page.locator('.bar-top .st');
 const dockValue = (page: Page, name: string) => page.locator('.dock .cmd', { hasText: name }).locator('.v');
 
 async function openDock(page: Page): Promise<void> {
-  if (!(await page.locator('.dock').isVisible())) await page.getByRole('button', { name: '命令', exact: true }).click();
+  if (!(await page.locator('.dock').isVisible())) {
+    await page.getByRole('button', { name: '更多输入工具' }).click();
+    await page.getByRole('menuitem', { name: '权限与快捷命令' }).click();
+  }
   await expect(page.locator('.dock')).toBeVisible();
 }
 
@@ -22,8 +25,9 @@ async function switchToTerminal(page: Page): Promise<void> {
 }
 
 /** 首页 → 新会话面板 → 启动 fake 会话 → 进入详情页（默认对话视图，不直接显示终端） */
-async function openSession(page: Page): Promise<void> {
+async function openSession(page: Page, dark = false): Promise<void> {
   await page.goto(`/#token=${E2E_TOKEN}`);
+  if (dark) await page.getByRole('button', { name: '切换到深色模式' }).click();
   await page.getByRole('button', { name: '新会话' }).click();
   await page.getByRole('radio', { name: /^fake/ }).click();
   await page.getByLabel('项目目录').fill(E2E_WORK);
@@ -34,15 +38,355 @@ async function openSession(page: Page): Promise<void> {
   await expect(screen(page)).toHaveCount(0);
 }
 
+async function expectPageFits(page: Page) {
+  for (const surface of ['html', '.app', '.thread-scroll', '.thread-inner', '.controls']) {
+    const overflow = await page.locator(surface).evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(overflow, `${surface} 横向溢出`).toBeLessThanOrEqual(1);
+  }
+}
+
+// 在布局视口不变时模拟软键盘缩小并上移可视区，触发产品实际使用的 visualViewport 监听器。
+async function keyboardHeight(page: Page, pixels: number) {
+  return page.evaluate((keyboard) => {
+    const viewport = window.visualViewport!;
+    const top = keyboard ? 28 : 0;
+    const height = window.innerHeight - keyboard;
+    Object.defineProperties(viewport, {
+      height: { configurable: true, value: height },
+      offsetTop: { configurable: true, value: top },
+    });
+    viewport.dispatchEvent(new Event('resize'));
+    viewport.dispatchEvent(new Event('scroll'));
+    return top + height;
+  }, pixels);
+}
+
+for (const [width, height] of [[360, 800], [390, 844], [430, 932]] as const) {
+  test(`P3 ${width}×${height} 长内容、待办定位与软键盘`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    const screenshots = (name: string) => page.screenshot({ path: testInfo.outputPath(`${name}-${width}.png`), scale: 'css' });
+    // 暂存计划后的真实帧，保证快速假引擎也能检查运行态，随后按原序放行。
+    let resume = () => {};
+    await page.routeWebSocket('**/ws', (ws) => {
+      const server = ws.connectToServer();
+      const queue: (string | Buffer)[] = [];
+      let holding = false;
+      resume = () => {
+        holding = false;
+        for (const raw of queue.splice(0)) ws.send(raw);
+      };
+      server.onMessage((raw) => {
+        if (holding) return void queue.push(raw);
+        ws.send(raw);
+        const m = JSON.parse(String(raw));
+        if (m.t === 'thread.upsert' && m.data.items.some((item: { todos?: unknown[] }) => item.todos?.length)) holding = true;
+      });
+    });
+    let logs = 0;
+    page.on('request', (request) => { if (new URL(request.url()).pathname === '/api/tool-output') logs++; });
+    await openSession(page, width === 390);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', width === 390 ? 'dark' : 'light');
+    const input = page.getByLabel('提示词', { exact: true });
+    const send = page.getByRole('button', { name: '发送', exact: true });
+    await input.fill('检查日期 RICH_FLOW MOBILE_LONG EDIT_ASK');
+    await send.click();
+    const run = thread(page).locator('.ks-run-head').first();
+    await expect(run).toHaveAttribute('aria-expanded', 'false');
+    const plan = page.locator('.k-plan-toggle');
+    await expect(plan).toContainText('1/3');
+    await plan.click();
+    await expect(page.getByRole('region', { name: '当前执行计划' })).toContainText('回归验证');
+    await expect(page.locator('.ks-status')).toBeVisible();
+    await screenshots('running');
+    await run.click();
+    resume();
+    const approval = page.getByRole('region', { name: '权限审批卡片' });
+    const allow = page.getByRole('button', { name: '允许一次' });
+    await expect(approval).toBeVisible();
+    await expect(plan).toHaveCount(0);
+    await expect(allow).toHaveCount(1);
+    await expect(run).toHaveAttribute('aria-expanded', 'true');
+    expect(logs).toBe(0);
+    await thread(page).locator('.cat-execute .ks-step-row').click();
+    const shell = thread(page).locator('.ks-shell-out');
+    await expect(shell).toContainText('检查 210');
+    expect(logs).toBe(1);
+    await shell.getByRole('button', { name: /展开更早/ }).click();
+    await expect(shell).toContainText('检查 1 ·');
+    await expectPageFits(page);
+    const locate = page.getByRole('button', { name: /定位审批/ });
+    await locate.click();
+    await expect(locate).toHaveCount(0);
+    await expect(allow).toBeInViewport({ ratio: 1 });
+    await screenshots('approval');
+    await approval.getByRole('button', { name: /展开完整 diff/ }).click();
+    await expect(approval.locator('.diff-code')).toContainText('date65');
+    expect(await approval.locator('.diff-code').evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    await expect(locate).toBeInViewport();
+    await expect(allow).toHaveCount(1);
+    await expect(allow).toBeInViewport({ ratio: 1 });
+    await expectPageFits(page);
+    await screenshots('diff');
+    await thread(page).evaluate((el) => { el.scrollTop = 0; });
+    await expect(run).toBeInViewport();
+    const before = (await run.boundingBox())!.y;
+    await allow.click();
+    await expect(state(page)).toHaveText('本轮已完成');
+    await expect(run).toHaveAttribute('aria-expanded', 'true');
+    await expect(shell).toContainText('检查 1 ·');
+    expect(Math.abs((await run.boundingBox())!.y - before)).toBeLessThanOrEqual(2);
+    await expect(page.locator('.scroll-unread-dot')).toBeVisible();
+    await screenshots('steps');
+    await page.getByRole('button', { name: '回到底部' }).click();
+    const answer = thread(page).locator('.th-assistant');
+    await expect(answer).toContainText('全部 210 项检查通过');
+    await expect(answer.getByRole('button', { name: '复制回复' })).toBeInViewport({ ratio: 1 });
+    const code = answer.locator('.md-code-block pre');
+    expect(await code.evaluate((el) => {
+      el.scrollLeft = el.scrollWidth;
+      return el.scrollLeft;
+    })).toBeGreaterThan(0);
+    await answer.getByRole('button', { name: '复制代码' }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('const keys = events.map');
+    await expectPageFits(page);
+    await screenshots('answer');
+    await input.fill('前两行\n  保留缩进\n' + '长段落文字'.repeat(150));
+    await expect.poll(() => input.evaluate((el) => el.clientHeight)).toBeGreaterThan(100);
+    const bottom = await keyboardHeight(page, 340);
+    await expect.poll(async () => (await send.boundingBox())!.y + (await send.boundingBox())!.height).toBeLessThanOrEqual(bottom);
+    await screenshots('keyboard');
+    await expect(answer.getByRole('button', { name: '复制回复' })).toBeInViewport({ ratio: 1 });
+    expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+    await expectPageFits(page);
+    await keyboardHeight(page, 0);
+    await input.fill('确认选项 MULTI_QUESTION');
+    await send.click();
+    const question = page.getByRole('region', { name: 'Agent 提问卡片' });
+    await question.getByRole('button', { name: /自行输入/ }).click();
+    const custom = question.getByPlaceholder('输入你的想法…');
+    await custom.fill('项目编号');
+    const questionBottom = await keyboardHeight(page, 340);
+    await expect(custom).toBeInViewport({ ratio: 1 });
+    const next = question.getByRole('button', { name: '下一题 →' });
+    await expect.poll(() => next.evaluate((el) => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(questionBottom);
+    await keyboardHeight(page, 0);
+    await thread(page).evaluate((el) => { el.scrollTop = 0; });
+    await expect(page.getByRole('button', { name: '回到提问' })).toBeInViewport();
+    await page.getByRole('button', { name: '回到提问' }).click();
+    await expect(custom).toHaveValue('项目编号');
+    await next.click();
+    await question.getByRole('checkbox', { name: /JSON lines/ }).click();
+    await expect(question.getByRole('checkbox', { checked: true })).toHaveCount(2);
+    await expectPageFits(page);
+    await screenshots('question');
+    await question.getByRole('button', { name: '提交回答' }).click();
+    await expect(state(page)).toHaveText('本轮已完成');
+    await expect(thread(page).locator('.th-user-bubble').last()).toContainText('项目编号');
+    await expect(thread(page).locator('.th-user-bubble').last()).toContainText('SQLite file、JSON lines log');
+    await expect(plan).toHaveCount(0);
+  });
+}
+
+test('P3 对话与终端在中文组合态和 229 回车时不提交，粘贴保留换行和缩进', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openSession(page);
+  const input = page.getByLabel('提示词', { exact: true });
+  for (const mode of ['对话', '终端']) {
+    if (mode === '终端') await switchToTerminal(page);
+    const before = inputLog();
+    const value = `${mode}中文输入\n  第二行\n\n    最后一行`;
+    await page.evaluate((text) => navigator.clipboard.writeText(text), value);
+    await input.focus();
+    await page.keyboard.press('Control+v');
+    await expect(input).toHaveValue(value);
+    await input.evaluate((el, ctrlKey) => {
+      const enter = { key: 'Enter', ctrlKey, bubbles: true, cancelable: true };
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', enter));
+      el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { ...enter, isComposing: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { ...enter, keyCode: 229 }));
+    }, mode === '对话');
+    await expect(input).toHaveValue(value);
+    expect(inputLog()).toBe(before);
+    await input.press(mode === '对话' ? 'Control+Enter' : 'Enter');
+    await expect.poll(inputLog).toBe(`${before}\x1b[200~${value}\x1b[201~\r`);
+    await expect(input).toHaveValue('');
+    await expect(state(page)).toHaveText('本轮已完成');
+  }
+});
+
+test('P3 部分附件失败仍保留成功项与上传中编辑的多行正文，终端可重选再发送', async ({ page }) => {
+  await openSession(page);
+  const input = page.getByLabel('提示词', { exact: true });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  const draft = '第一行\n  正文\n    末行';
+  const file = { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('attachment') };
+  let release!: () => void;
+  const uploaded = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/uploads?**', async (route) => {
+    if (route.request().headers()['x-filename'] === 'failed.txt') {
+      return route.fulfill({ status: 413, json: { error: '文件超过 15 MB' } });
+    }
+    await uploaded;
+    await route.continue();
+  });
+  const picker = page.locator('input[type="file"]');
+  await input.fill('初稿');
+  await picker.setInputFiles([file, { ...file, name: 'failed.txt' }]);
+  await expect(send).toBeDisabled();
+  await input.fill(draft);
+  await input.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(8, 8));
+  release();
+  await expect(page.locator('.composer .draft')).toContainText('1 个附件上传失败');
+  await expect(page.locator('.k-att-chip')).toHaveCount(1);
+  await expect(input).toHaveValue(/^第一行\n  正文 .*notes\.txt"? \n    末行$/);
+  await page.getByRole('button', { name: '移除附件 notes.txt' }).click();
+  await expect(input).toHaveValue(draft);
+  await switchToTerminal(page);
+  await expect(input).toHaveValue('');
+  await input.fill('终端补充');
+  await picker.setInputFiles({ ...file, name: 'failed.txt' });
+  await expect(page.locator('.k-term-dock')).toContainText('1 个附件上传失败');
+  await expect(input).toHaveValue('终端补充');
+  await picker.setInputFiles(file);
+  await expect(page.locator('.k-term-dock')).toContainText('已添加附件');
+  const value = (await input.inputValue()).trimEnd();
+  expect(value).toMatch(/^终端补充 .*notes\.txt"?$/);
+  const before = inputLog();
+  await send.click();
+  await expect.poll(inputLog).toBe(`${before}\x1b[200~${value}\x1b[201~\r`);
+  await expect(page.locator('.k-att-chip')).toHaveCount(0);
+  await page.getByRole('button', { name: '返回对话流' }).click();
+  await expect(input).toHaveValue(draft);
+});
+
+test('P3 拒绝审批后解释只发送一次', async ({ page }) => {
+  await openSession(page);
+  const input = page.getByLabel('提示词', { exact: true });
+  await input.fill('核对变更 EDIT_ASK');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(state(page)).toHaveText('需要确认');
+  const before = inputLog();
+  const reason = '保留原来的日期格式';
+  await input.fill(reason);
+  await page.getByRole('button', { name: '拒绝并发送' }).click();
+  await expect(page.getByRole('region', { name: '权限审批操作' })).toHaveCount(0);
+  await expect(thread(page).locator('.th-assistant').last()).toContainText(reason);
+  expect(inputLog()).toBe(`${before}\x1b\x1b[200~${reason}\x1b[201~\r`);
+});
+
 test('多行提示词在对话流中以气泡与回复卡片展示，且只提交一次', async ({ page }) => {
   await openSession(page);
   await page.getByLabel('提示词', { exact: true }).fill('line one\nline two');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect(thread(page).locator('.th-user-bubble')).toContainText('line one');
   await expect(thread(page).locator('.th-assistant')).toContainText('echo: line one');
-  await expect(state(page)).toHaveText('等你回复');
+  await expect(state(page)).toHaveText('本轮已完成');
   expect(inputLog()).toContain('\x1b[200~line one\nline two\x1b[201~\r');
   await expect(page.getByLabel('提示词', { exact: true })).toHaveValue('');
+});
+
+test('丢失回执后保留待核实文本和新草稿，重连与刷新均只写一次', async ({ page }) => {
+  const value = '核对回执样例';
+  const draft = '刚输入的新草稿';
+  const before = inputLog().length;
+  let dropped = false;
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    let commandId: string | undefined;
+    ws.onMessage((raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.t === 'cmd' && m.data.value === value) commandId = m.id;
+      server.send(raw);
+    });
+    server.onMessage((raw) => {
+      const m = JSON.parse(String(raw));
+      if (!dropped && commandId && m.t === 'ack' && m.data.id === commandId) {
+        dropped = true;
+        return;
+      }
+      ws.send(raw);
+    });
+  });
+  await openSession(page);
+  const input = page.getByLabel('提示词', { exact: true });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  await input.fill(value);
+  await send.click();
+  await input.fill(draft);
+  await expect(thread(page).locator('.th-assistant')).toContainText(value);
+  const review = page.locator('.input-review');
+  await expect(review).toContainText('结果待核实', { timeout: 12_000 });
+  expect(dropped).toBe(true);
+  await expect(input).toHaveValue(draft);
+  await page.reload();
+  await expect(input).toHaveValue(draft);
+  await expect(send).toBeDisabled();
+  await review.locator('summary').click();
+  await expect(review.locator('pre')).toHaveText(value);
+  await review.getByRole('button', { name: '追加到草稿' }).click();
+  await expect(input).toHaveValue(`${draft}\n${value}`);
+  await expect(send).toBeEnabled();
+  expect(inputLog().slice(before).split(value)).toHaveLength(2);
+});
+
+test('连接旧后台仍能发消息，待办引导到终端', async ({ page }) => {
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.t === 'hello') delete m.data.capabilities;
+      if (m.t !== 'term.ready') ws.send(JSON.stringify(m));
+    });
+  });
+  await openSession(page);
+  await page.getByLabel('提示词', { exact: true }).fill('兼容测试 EDIT_ASK');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(state(page)).toHaveText('需要确认');
+  await expect(page.getByRole('button', { name: '允许一次' })).toHaveCount(0);
+  await page.getByRole('button', { name: '查看终端' }).click();
+  await expect(screen(page)).toContainText('Allow Edit?');
+  const before = inputLog();
+  await page.getByRole('button', { name: '⏎', exact: true }).click();
+  await expect(screen(page)).toContainText('allowed');
+  await expect(state(page)).toHaveText('本轮已完成');
+  expect(inputLog()).toBe(before + '\r');
+});
+
+test('同名会话可区分，慢启动与已安排续跑的任务不计入待办', async ({ page }) => {
+  const startedAt = Date.now() - 20_000;
+  const common = { title: '同一项目', agent: 'claude', profile: 'fake', cwd: E2E_WORK, startedAt, lastEventAt: startedAt };
+  const limit = { type: 'five_hour', strategy: 'wait', retries: 0, resetsAt: Math.floor(Date.now() / 1000) + 600 };
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.t === 'sessions') m.data.list = [
+        { ...common, sid: 'slow1', state: 'starting' },
+        { ...common, sid: 'trust', state: 'starting', startupPrompt: '确认工作区信任' },
+        { ...common, sid: 'auto1', state: 'limited', limit: { ...limit, resumeAt: limit.resetsAt } },
+        { ...common, sid: 'limit', state: 'limited', limit: { ...limit, resumeAt: null, cancelled: true } },
+        { ...common, sid: 'idle1', state: 'idle' },
+      ];
+      ws.send(JSON.stringify(m));
+    });
+  });
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  const titles = page.locator('.task-row .title');
+  await expect(titles).toHaveCount(5);
+  expect(new Set(await titles.allTextContents()).size).toBe(5);
+  const active = page.getByRole('region', { name: '进行中' });
+  await expect(active.locator('li')).toHaveCount(2);
+  await expect(active).toContainText('启动较慢');
+  await expect(active).toContainText('自动继续');
+  await expect(active.getByRole('link', { name: '查看终端' })).toHaveAttribute('href', '#/s/slow1/term');
+  const needs = page.getByRole('region', { name: '需要我处理' });
+  await expect(needs).toContainText('确认工作区信任');
+  await expect(needs.locator('a.title')).toHaveText([/^trust ·/, /^limit ·/]);
+  await expect(page.locator('.dock-badge')).toHaveText('2');
+  await expect(page.getByLabel('未读结果')).toHaveCount(0);
 });
 
 test('Edit Diff 审批卡片 + 首页 Needs you 内联一键审批', async ({ page }) => {
@@ -51,19 +395,21 @@ test('Edit Diff 审批卡片 + 首页 Needs you 内联一键审批', async ({ pa
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect(state(page)).toHaveText('需要确认', { timeout: 20_000 });
 
-  // 详情页出现 Kettu 风格 Diff 审批卡片与底部悬浮审批面板
+  // 审批内容展开，当前待办只挂载一组审批按钮。
   const aprCard = page.getByRole('region', { name: '权限审批卡片' });
   await expect(aprCard).toContainText('src/usage/usage-store.ts');
   await expect(aprCard.locator('.diff-add-num')).toHaveText('+2');
   await expect(aprCard.locator('.diff-del-num')).toHaveText('-1');
   await expect(page.getByRole('region', { name: '权限审批操作' })).toBeVisible();
 
-  // 返回首页：在「待你处理」区直接一键「允许一次」
+  // 返回首页：在「需要我处理」区直接一键「允许一次」
   await page.getByRole('link', { name: '返回会话列表' }).click();
-  const needsYou = page.getByRole('region', { name: '待你处理' });
-  await expect(needsYou).toContainText('src/usage/usage-store.ts');
-  await needsYou.getByRole('button', { name: '允许一次' }).click();
-  await expect(needsYou).toHaveCount(0, { timeout: 15_000 });
+  const title = page.getByRole('link', { name: 'please EDIT_ASK', exact: true });
+  const target = page.getByRole('region', { name: '需要我处理' }).getByRole('listitem').filter({ has: title });
+  await expect(target).toContainText('src/usage/usage-store.ts');
+  await target.getByRole('button', { name: '允许一次' }).click();
+  await expect(target).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('region', { name: '最近结果' }).getByRole('listitem').filter({ has: title })).toContainText('echo: please EDIT_ASK');
 });
 
 test('多步提问卡片（AskUserQuestion）：选择选项逐步提交', async ({ page }) => {
@@ -82,7 +428,7 @@ test('多步提问卡片（AskUserQuestion）：选择选项逐步提交', async
   await qCard.getByRole('radio', { name: /SQLite file/ }).click();
   await qCard.getByRole('button', { name: '提交回答' }).click();
   await expect(qCard).toHaveCount(0, { timeout: 15_000 });
-  await expect(state(page)).toHaveText('等你回复', { timeout: 15_000 });
+  await expect(state(page)).toHaveText('本轮已完成', { timeout: 15_000 });
 });
 
 test('拖动 effort → fake-claude 收到 /effort high，界面以状态栏回报为准', async ({ page }) => {
@@ -137,7 +483,7 @@ test('运行中输入框为空时按钮变成停止，Esc 能打断并在对话�
   await expect(stop).toBeVisible();
   await stop.click();
   await expect(thread(page)).toContainText('已中断当前任务', { timeout: 5000 });
-  await expect(state(page)).toHaveText('等你回复', { timeout: 5000 });
+  await expect(state(page)).toHaveText('本轮已中断', { timeout: 5000 });
 });
 
 test('模型面板：切换成功以状态栏为准；没生效时回滚并提示', async ({ page }) => {
@@ -148,7 +494,9 @@ test('模型面板：切换成功以状态栏为准；没生效时回滚并提�
   await page.getByLabel('其他模型名').fill('claude-fake-2');
   await page.getByRole('button', { name: '切换', exact: true }).click();
   await expect.poll(inputLog).toContain('/model claude-fake-2\r');
-  await expect(page.locator('.model-chip')).toContainText('fake-2');
+  await page.getByRole('button', { name: '更多输入工具' }).click();
+  await expect(page.getByRole('menuitem', { name: '切换模型' })).toContainText('fake-2');
+  await page.keyboard.press('Escape');
   await openDock(page);
   await expect(dockValue(page, '模型')).toHaveText('fake-2');
 
@@ -209,13 +557,15 @@ test('兜底原始终端模式：从菜单切换后可见完整终端并支持�
   await openSession(page);
   await switchToTerminal(page);
   await expect(screen(page)).toContainText('FAKE CLAUDE');
-  // 默认仅单行输入栏，快捷键排收起；点击「临时提问」图标仅预填 /btw 且不弹出一排多余按键
+  // 默认仅单行输入栏，快捷键排收起；通过「+」工具菜单发起「临时提问」仅预填 /btw 且不弹出一排多余按键
   await expect(page.locator('.keys')).toHaveCount(0);
-  await page.getByRole('button', { name: '临时提问' }).click();
+  await page.getByRole('button', { name: '更多终端工具' }).click();
+  await page.getByRole('menuitem', { name: /临时提问/ }).click();
   await expect(page.getByLabel('提示词')).toHaveValue('/btw ');
   await expect(page.locator('.keys')).toHaveCount(0);
-  // 点击「终端快捷键」按钮才按需展开按键排
-  await page.getByRole('button', { name: '终端快捷键' }).click();
+  // 通过「+」工具菜单中的「终端快捷键」按需展开按键排
+  await page.getByRole('button', { name: '更多终端工具' }).click();
+  await page.getByRole('menuitem', { name: /终端快捷键/ }).click();
   await expect(page.locator('.keys')).toBeVisible();
 
   await page.evaluate(async () => {
@@ -245,7 +595,7 @@ test('额度用尽：续跑条显示倒计时和计划，可以改策略、取�
   await openSession(page);
   await page.getByLabel('提示词', { exact: true }).fill('go LIMIT');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(state(page)).toHaveText('额度用尽');
+  await expect(state(page)).toContainText('等待额度');
   const bar = page.locator('.limit');
   await expect(bar.locator('.cd')).toBeVisible();
   await expect(bar.locator('.limit-plan')).toContainText('由电脑发');
@@ -277,9 +627,25 @@ test('Codex 会话：对话流展示 rollout 消息与工具，effort 用 /model
   await page.getByLabel('提示词', { exact: true }).fill('hello codex TOOL');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect.poll(inputLog).toContain('\x1b[200~hello codex TOOL\x1b[201~\r');
+  const steps = thread(page).locator('.ks-run-head');
+  await expect(steps).toHaveAttribute('aria-expanded', 'false');
+  await steps.click();
   await expect(thread(page).locator('.th-tool')).toContainText('exec_command');
   await expect(thread(page).locator('.th-assistant')).toContainText('echo: hello codex TOOL');
-  await expect(state(page)).toHaveText('等你回复');
+  await expect(state(page)).toHaveText('本轮已完成');
+
+  await page.getByLabel('提示词', { exact: true }).fill('检查项目 TOOL_ERROR');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  const turns = thread(page).locator('.th-turn');
+  await expect(turns).toHaveCount(2);
+  await expect(steps.first()).toHaveAttribute('aria-expanded', 'true');
+  await expect(steps.last()).toHaveAttribute('aria-expanded', 'false');
+  await expect(turns.last().locator('.th-notice-error')).toContainText('配置文件缺少项目名称');
+  await expect(turns.last().locator('.th-notice-error')).toContainText('退出码 2');
+  await expect(turns.last().locator('.th-assistant')).toContainText('echo: 检查项目 TOOL_ERROR');
+  await steps.last().click();
+  await expect(turns.last().locator('.ks-shell-out')).toContainText('配置文件缺少项目名称');
+  await expect(state(page)).toHaveText('本轮已完成');
 
   await openDock(page);
   await expect(page.locator('.dock .cmd', { hasText: '/status' })).toBeVisible();
@@ -314,7 +680,7 @@ test('富工具对话流：Skill、WebSearch 来源卡片、执行计划、子�
   await openSession(page);
   await page.getByLabel('提示词', { exact: true }).fill('run RICH_FLOW');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+  await expect(state(page)).toHaveText('本轮已完成', { timeout: 20_000 });
 
   // 1. 连续的 Skill + WebSearch 自动折叠成 Kettu 汇总条，展开后呈现轨道时间线和专项详情
   const runHead = page.locator('.ks-run-head').first();
@@ -338,24 +704,25 @@ test('富工具对话流：Skill、WebSearch 来源卡片、执行计划、子�
   await expect(sub).toContainText('检查对话流组件');
   await expect(sub).toContainText('Explore');
 
-  // 4. 顶部浮动待办胶囊也自动展示当前任务进度
-  await expect(page.locator('.k-plan-float')).toContainText('1/3');
+  // 4. 已结束轮次的计划只留在步骤中。
+  await expect(page.locator('.ks-run-head')).toHaveCount(1);
+  await expect(page.locator('.k-plan-toggle')).toHaveCount(0);
 });
 
 test('分组加号菜单、思考深度浮层与上下文统计浮层交互', async ({ page }) => {
   await openSession(page);
 
-  // 1. 分组加号菜单展示“文件和图片”“侧边对话”“新建干净上下文”“斜杠命令”
+  await expect(page.getByRole('button', { name: '添加附件' })).toBeVisible();
+  await expect(page.getByRole('menuitem')).toHaveCount(0);
   await page.getByRole('button', { name: '更多输入工具' }).click();
   const plusMenu = page.getByRole('menu', { name: '输入工具' });
-  await expect(plusMenu).toContainText('文件和图片');
+  await expect(plusMenu.getByRole('menuitem', { name: '切换模型' })).toBeVisible();
   await expect(plusMenu).toContainText('侧边对话');
   await expect(plusMenu).toContainText('新建干净上下文');
-  await expect(plusMenu).toContainText('斜杠命令');
-  await page.keyboard.press('Escape');
+  await expect(plusMenu).toContainText('权限与快捷命令');
 
   // 2. 步进思考深度浮层：点 Medium 发送 /effort medium
-  await page.getByRole('button', { name: '思考深度' }).click();
+  await plusMenu.getByRole('menuitem', { name: '思考深度' }).click();
   const effortPop = page.getByRole('dialog', { name: '思考深度' });
   await expect(effortPop).toBeVisible();
   await effortPop.getByRole('button', { name: 'Medium' }).click();
@@ -409,14 +776,16 @@ test('Codex 侧边对话：对话流持续多轮 /side 对话 + 终端模式专�
   await mainBtn.click();
   await expect(mainBtn).toHaveAttribute('aria-pressed', 'true', { timeout: 6000 });
   await termDock.getByRole('button', { name: '关侧边' }).click();
-  await expect(termDock.getByRole('button', { name: '侧边对话' })).toBeVisible({ timeout: 6000 });
-  await expect(termDock.locator('.k-term-strip')).toHaveCount(0);
+  await expect(termDock.locator('.k-term-strip')).toHaveCount(0, { timeout: 6000 });
   await expect(termDock.locator('.k-term-keys-row')).toHaveCount(0);
-  // 点击键盘按钮才按需展开终端快捷键排，再点一次收起
-  const keysToggle = termDock.getByRole('button', { name: '终端快捷键' });
-  await keysToggle.click();
+  // 通过「+」工具菜单按需展开终端快捷键排，再选一次收起
+  const termTools = termDock.getByRole('button', { name: '更多终端工具' });
+  await termTools.click();
+  await expect(termDock.getByRole('menuitem', { name: /侧边对话/ })).toBeVisible();
+  await termDock.getByRole('menuitem', { name: /终端快捷键/ }).click();
   await expect(termDock.locator('.k-term-keys-row')).toBeVisible();
-  await keysToggle.click();
+  await termTools.click();
+  await termDock.getByRole('menuitem', { name: /终端快捷键/ }).click();
   await expect(termDock.locator('.k-term-keys-row')).toHaveCount(0);
 });
 
@@ -431,7 +800,7 @@ test('Codex 移动端流式优化：commentary 折叠进过程轨、SVG/HTML 无
 
   await page.getByLabel('提示词', { exact: true }).fill('STREAM_PREVIEW');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(state(page)).toHaveText('等你回复', { timeout: 20_000 });
+  await expect(state(page)).toHaveText('本轮已完成', { timeout: 20_000 });
 
   // 1. Codex commentary + reasoning + 两个并行工具收敛成同一个 RunGroup，且默认折叠不刷屏
   const runHead = page.locator('.ks-run-head').first();

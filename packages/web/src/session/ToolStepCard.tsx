@@ -1,7 +1,8 @@
 // 极简黑白工作过程分组与步骤行（默认单行摘要展示，展开后通过淡灰极细左竖线连接步骤列表）：
 // 支持连续步骤自然中文汇总、展开淡灰细竖线列表、按工具语义展开 Shell / Diff / WebSearch / Skill / Plan / Subagent 详情。
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { ThreadItem, TodoItem, ToolCategory } from '@ccremote/protocol';
+import { conn } from '../lib/conn.ts';
 import {
   IconBrain,
   IconChat,
@@ -198,7 +199,7 @@ function CopyMini({ text, label = '复制' }: { text: string; label?: string }) 
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // 忽略剪贴板受限场景
+      conn.notify('warn', '请长按文字手动复制');
     }
   };
   return (
@@ -216,11 +217,10 @@ function ShellDetail({ command, output, exitCode, failed }: { command?: string; 
   const TAIL = 12;
   const earlierCount = Math.max(0, lines.length - TAIL);
   const shown = showAll || earlierCount === 0 ? lines.join('\n') : lines.slice(-TAIL).join('\n');
-  const showFullCmd = !!command && (command.includes('\n') || command.length > 56);
 
   return (
     <div className="ks-shell">
-      {showFullCmd && command && (
+      {command && (
         <div className="ks-sec">
           <div className="ks-sec-head">
             <span>命令</span>
@@ -355,10 +355,25 @@ function SkillDetail({ item }: { item: ToolItem }) {
   );
 }
 
-/** 独立内联待办计划卡片 */
-export function PlanCard({ item }: { item: ToolItem }) {
+/** 展开具体步骤时才请求长日志，过期或断线仍可读预览。 */
+function useStepOutput(sid: string, item: StepItem, open: boolean) {
+  const ref = item.kind === 'tool' ? item.outputRef : undefined;
+  const [loaded, setLoaded] = useState<{ ref: string; output: string }>();
+  useEffect(() => {
+    if (!open || !ref || ref === loaded?.ref) return;
+    let live = true;
+    void conn.api<{ output: string }>(`/api/tool-output?sid=${encodeURIComponent(sid)}&ref=${encodeURIComponent(ref)}`)
+      .then(({ output }) => { if (live) setLoaded({ ref, output }); })
+      .catch((error: Error) => { if (live) conn.notify('warn', error.message); });
+    return () => { live = false; };
+  }, [sid, ref, open, loaded?.ref]);
+  return ref && loaded?.ref === ref ? loaded.output : undefined;
+}
+
+function PlanCard({ item, sid }: { item: ToolItem; sid: string }) {
   const todos: TodoItem[] = item.todos ?? [];
   const [collapsed, setCollapsed] = useState(false);
+  const output = useStepOutput(sid, item, !collapsed) ?? item.output;
   const done = todos.filter((t) => t.status === 'completed').length;
   const total = todos.length;
   const pct = total ? Math.round((done / total) * 100) : 0;
@@ -396,13 +411,16 @@ export function PlanCard({ item }: { item: ToolItem }) {
           ))}
         </ul>
       )}
+      {!collapsed && output && <pre className="ks-pre mono">{output}</pre>}
     </div>
   );
 }
 
 /** 独立子代理任务卡片 */
-export function SubagentCard({ item, paused = false }: { item: ToolItem; paused?: boolean }) {
-  const [open, setOpen] = useState(false);
+function SubagentCard({ item, paused = false, sid }: { item: ToolItem; paused?: boolean; sid: string }) {
+  const [expanded, setExpanded] = useState<boolean>();
+  const open = expanded ?? item.status === 'error';
+  const output = useStepOutput(sid, item, open) ?? item.output;
   const running = item.status === 'running';
   const failed = item.status === 'error';
   const aborted = item.status === 'aborted';
@@ -417,7 +435,7 @@ export function SubagentCard({ item, paused = false }: { item: ToolItem; paused?
         className="ks-subagent-head"
         disabled={!expandable}
         aria-expanded={expandable ? open : undefined}
-        onClick={() => expandable && setOpen((v) => !v)}
+        onClick={() => setExpanded(!open)}
       >
         <span className={`ks-subagent-ic${running && !paused ? ' running' : ''}`}>
           {running ? <TurnDots phase="agent" paused={paused} /> : failed ? <IconX size={14} /> : <IconChat size={14} />}
@@ -462,13 +480,13 @@ export function SubagentCard({ item, paused = false }: { item: ToolItem; paused?
               <pre className="ks-pre mono">{item.detail}</pre>
             </div>
           )}
-          {item.output && (
+          {output && (
             <div className="ks-sec">
               <div className="ks-sec-head">
                 <span>返回结果</span>
-                <CopyMini text={item.output} label="复制" />
+                <CopyMini text={output} label="复制" />
               </div>
-              <pre className="ks-pre mono">{item.output}</pre>
+              <pre className="ks-pre mono">{output}</pre>
             </div>
           )}
         </div>
@@ -479,19 +497,24 @@ export function SubagentCard({ item, paused = false }: { item: ToolItem; paused?
 
 /** 单个工具 / 思考 / 过程说明步骤行（极简黑白单行，点击按需原地展开详情卡片） */
 export function StepCard({
+  sid,
   item,
   onRail = false,
   defaultOpen = false,
   paused = false,
 }: {
+  sid: string;
   item: StepItem;
   onRail?: boolean;
   defaultOpen?: boolean;
   paused?: boolean;
 }) {
   const isErr = item.kind === 'tool' && item.status === 'error';
-  const [open, setOpen] = useState(defaultOpen || isErr);
+  // 工具开始时可能已经挂载，收到失败回填后自动展开，用户手动选择优先。
+  const [expanded, setExpanded] = useState<boolean>();
+  const open = expanded ?? (defaultOpen || isErr);
   const [full, setFull] = useState(false);
+  const output = useStepOutput(sid, item, open);
 
   if (item.kind === 'assistant') {
     const clean = item.text.replace(/\s+/g, ' ').trim();
@@ -504,7 +527,7 @@ export function StepCard({
               type="button"
               className="ks-step-row ks-note-btn"
               aria-expanded={open}
-              onClick={() => setOpen((v) => !v)}
+              onClick={() => setExpanded(!open)}
             >
               <span className="ks-note-text truncate">{clean}</span>
               <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>
@@ -535,7 +558,7 @@ export function StepCard({
             className="ks-step-row"
             disabled={!expandable}
             aria-expanded={expandable ? open : undefined}
-            onClick={() => expandable && setOpen((v) => !v)}
+            onClick={() => setExpanded(!open)}
           >
             {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
             <span className="ks-step-ic">
@@ -565,6 +588,7 @@ export function StepCard({
     );
   }
 
+  if (output !== undefined) item = { ...item, output };
   const category = inferCategory(item);
   const brand = inferToolBrand(item);
   const running = item.status === 'running';
@@ -625,7 +649,7 @@ export function StepCard({
           className="ks-step-row"
           disabled={!expandable}
           aria-expanded={expandable ? open : undefined}
-          onClick={() => expandable && setOpen((v) => !v)}
+          onClick={() => setExpanded(!open)}
         >
           {!onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
           <span className={`ks-step-ic cat-${category}`}>
@@ -671,23 +695,13 @@ export function StepCard({
   );
 }
 
-/** 格式化累计耗时（如 4:08 或 12s） */
-function formatGroupDuration(ms: number): string {
-  const s = Math.floor(Math.max(0, ms) / 1000);
-  if (s < 60) return formatElapsed(ms, true);
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, '0')}`;
-}
-
 /** 将一段连续工作步骤归并为自然中文摘要（如“读取 3 个文件，编辑 1 处”） */
 function summarizeRun(steps: StepItem[]): {
   label: string;
   added: number;
   removed: number;
-  failed: number;
+  failed: ToolItem[];
   running: boolean;
-  totalMs: number;
   leadCategory: ToolCategory;
   icons: ToolBrand[];
 } {
@@ -703,9 +717,8 @@ function summarizeRun(steps: StepItem[]): {
   let others = 0;
   let added = 0;
   let removed = 0;
-  let failed = 0;
+  const failed: ToolItem[] = [];
   let running = false;
-  let totalMs = 0;
   const skillNames: string[] = [];
   const icons: ToolBrand[] = [];
   const pushIcon = (b: ToolBrand) => {
@@ -722,12 +735,10 @@ function summarizeRun(steps: StepItem[]): {
     if (s.kind === 'thinking') {
       thoughts++;
       if (s.streaming) running = true;
-      if (s.durationMs) totalMs += s.durationMs;
       continue;
     }
     if (s.status === 'running') running = true;
-    if (s.status === 'error') failed++;
-    if (s.durationMs) totalMs += s.durationMs;
+    if (s.status === 'error') failed.push(s);
     if (s.diff) {
       added += s.diff.added;
       removed += s.diff.removed;
@@ -765,20 +776,15 @@ function summarizeRun(steps: StepItem[]): {
     removed,
     failed,
     running,
-    totalMs,
     leadCategory,
     icons,
   };
 }
 
-/** 连续工作过程分组：最多 3 个去重身份图标 + 中文摘要 + 折叠箭头 + 总耗时；手机默认收起，用户展开状态全程保留 */
-export function RunGroup({ steps, paused = false }: { steps: StepItem[]; paused?: boolean }) {
+/** 单条过程也使用同一分组，流式追加时保留轨道内各步骤的展开状态。 */
+export function RunGroup({ sid, steps, paused = false }: { sid: string; steps: StepItem[]; paused?: boolean }) {
   const info = summarizeRun(steps);
   const [open, setOpen] = useState(false);
-
-  if (steps.length === 1) {
-    return <StepCard item={steps[0]!} paused={paused} />;
-  }
 
   return (
     <div className={`ks-run-group${info.running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
@@ -805,18 +811,25 @@ export function RunGroup({ steps, paused = false }: { steps: StepItem[]; paused?
             <span className="ks-del">−{info.removed}</span>
           </span>
         )}
-        {info.failed > 0 && <span className="ks-run-failed">{info.failed} 项失败</span>}
+        {info.failed.length > 0 && <span className="ks-run-failed">{info.failed.length} 项失败</span>}
         <span className="ks-run-chev">
           <IconChevronDown size={12} />
         </span>
-        {info.totalMs > 0 && <span className="ks-run-time">{formatGroupDuration(info.totalMs)}</span>}
       </button>
 
+      {!open && info.failed.map((item) => (
+        <div className="th-notice th-notice-error" key={item.id}>
+          {item.summary || item.name}{item.exitCode != null && ` · 退出码 ${item.exitCode}`}
+          {item.output && <pre className="ks-pre mono">{item.output}</pre>}
+        </div>
+      ))}
       {open && (
         <div className="ks-rail">
-          {steps.map((step) => (
-            <StepCard key={step.id} item={step} onRail paused={paused} />
-          ))}
+          {steps.map((step) => {
+            if (step.kind === 'tool' && step.todos?.length) return <PlanCard key={step.id} sid={sid} item={step} />;
+            if (step.kind === 'tool' && inferCategory(step) === 'agent') return <SubagentCard key={step.id} sid={sid} item={step} paused={paused} />;
+            return <StepCard key={step.id} sid={sid} item={step} onRail paused={paused} />;
+          })}
         </div>
       )}
     </div>

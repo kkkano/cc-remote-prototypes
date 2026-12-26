@@ -1,232 +1,99 @@
-// Kettu 风格黑白极简对话流：顶部浮动计划胶囊、浅灰用户气泡、流式 Markdown 回复、
-// 极简工具行与步骤时间线、内联一体化审批白卡（Deny / Always allow / 黑底 Allow once）+ 底部计时状态行。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import type { PendingPrompt, SessionInfo, ThreadItem, TodoItem } from '@ccremote/protocol';
-import { conn, type ConnStatus } from '../lib/conn.ts';
+import { conn, useConn, type ConnStatus } from '../lib/conn.ts';
+import { canRespond, hasResult, taskStatus, unread } from '../lib/tasks.ts';
 import {
   AgentMark,
   IconArrowDown,
-  IconBranch,
   IconCheck,
   IconCheckCircle,
   IconChevronDown,
   IconCopy,
-  IconFolder,
   IconPencil,
-  IconShieldCheck,
   IconTerminal,
-  IconX,
 } from '../ui/Icons.tsx';
+import { ApprovalDock } from './ApprovalDock.tsx';
 import { DiffView } from './DiffView.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 import { QuestionCard } from './QuestionCard.tsx';
 import {
-  PlanCard,
   RunGroup,
   StepCard,
-  SubagentCard,
   ToolBrandIcon,
-  inferCategory,
   inferToolBrand,
-  phaseFromCategory,
   type StepItem,
   type ToolBrand,
 } from './ToolStepCard.tsx';
-import { GlintText, TurnClock, TurnDots, formatElapsed, type RunningPhase } from './TurnDots.tsx';
+import { GlintText, TurnClock, TurnDots, formatElapsed } from './TurnDots.tsx';
 
-export function fallbackApprovalPrompt(session: SessionInfo): Extract<PendingPrompt, { kind: 'approval' }> | null {
-  if (session.pending || session.state !== 'needs_confirm') return null;
-  return {
-    kind: 'approval',
-    id: 'fallback-apr',
-    tool: 'Permission',
-    title: `${session.agent === 'codex' ? 'Codex' : 'Claude Code'} 等待确认`,
-    detail: session.activity ?? '请点击下方按钮确认，或直接回复补充说明。',
-    allowAlways: session.agent === 'claude',
-    createdAt: session.lastEventAt,
-  };
-}
-
-const TRUST_HINT_MS = 5000;
+const SLOW_START_MS = 5000;
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-function folderName(cwd: string): string {
-  const clean = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
-  const parts = clean.split('/');
-  return parts[parts.length - 1] || cwd;
-}
-
-function latestThinkingLine(text: string): string {
-  const lines = text.trimEnd().split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const clean = lines[i]!.replaceAll('**', '').trim();
-    if (clean) return clean;
-  }
-  return '';
-}
-
 type RenderBlock =
-  | { kind: 'item'; item: Extract<ThreadItem, { kind: 'user' | 'assistant' | 'notice' }> }
-  | { kind: 'plan'; item: Extract<ThreadItem, { kind: 'tool' }> }
-  | { kind: 'subagent'; item: Extract<ThreadItem, { kind: 'tool' }> }
-  | { kind: 'slash'; item: Extract<ThreadItem, { kind: 'tool' }> }
+  | { kind: 'item'; item: Extract<ThreadItem, { kind: 'user' | 'assistant' | 'notice' | 'tool' }> }
   | { kind: 'run'; key: string; steps: StepItem[] };
 
-/** 将连续的 thinking + 过程说明（commentary）+ 常规工具调用归并成 RunGroup，Plan / Subagent / SlashCommand 保留为独立卡片 */
-function groupThread(items: ThreadItem[]): RenderBlock[] {
-  const blocks: RenderBlock[] = [];
-  let run: StepItem[] = [];
-
-  const flush = () => {
-    if (!run.length) return;
-    blocks.push({ kind: 'run', key: run[0]!.id, steps: run });
-    run = [];
-  };
-
+/** 用户消息划分轮次，过程组用首条记录作键，后续追加工具和最终回复时保留展开状态。 */
+function groupThread(items: ThreadItem[]) {
+  const turns: { key: string; blocks: RenderBlock[] }[] = [];
   for (const item of items) {
-    if (item.kind === 'thinking') {
-      run.push(item);
-      continue;
+    if (!turns.length || item.kind === 'user') turns.push({ key: item.id, blocks: [] });
+    const blocks = turns.at(-1)!.blocks;
+    // SlashCommand 是用户主动查询的结果，直接展示。
+    if (item.kind === 'thinking' || (item.kind === 'assistant' && item.phase === 'commentary') ||
+        (item.kind === 'tool' && item.name !== 'SlashCommand')) {
+      const last = blocks.at(-1);
+      if (last?.kind === 'run') last.steps.push(item);
+      else blocks.push({ kind: 'run', key: item.id, steps: [item] });
+    } else {
+      blocks.push({ kind: 'item', item });
     }
-    if (item.kind === 'assistant' && item.phase === 'commentary') {
-      run.push(item);
-      continue;
-    }
-    if (item.kind === 'tool') {
-      if (item.name === 'SlashCommand') {
-        flush();
-        blocks.push({ kind: 'slash', item });
-        continue;
-      }
-      const cat = inferCategory(item);
-      if (cat === 'todo' && item.todos?.length) {
-        flush();
-        blocks.push({ kind: 'plan', item });
-        continue;
-      }
-      if (cat === 'agent') {
-        flush();
-        blocks.push({ kind: 'subagent', item });
-        continue;
-      }
-      run.push(item);
-      continue;
-    }
-    flush();
-    blocks.push({ kind: 'item', item });
   }
-  flush();
-  return blocks;
+  return turns;
 }
 
 type LiveStatus =
   | { kind: 'writing' }
-  | { kind: 'tool'; phase: RunningPhase; brand: ToolBrand; label: string }
-  | { kind: 'reasoning'; text: string }
-  | { kind: 'waiting' };
+  | { kind: 'activity'; tone: 'warn' | 'info'; label: string }
+  | { kind: 'tool'; brand: ToolBrand; label: string }
+  | { kind: 'thinking'; label: string };
 
-/** 推导单行互斥实时状态：tool / reasoning / waiting_model（Thinking），开始吐正文后隐退 */
 function deriveTurnStatus(session: SessionInfo, items: ThreadItem[]): LiveStatus {
-  const last = items[items.length - 1];
+  if (session.transient) {
+    return { kind: 'activity', tone: session.transient === 'compacting' ? 'info' : 'warn', label: session.activity || taskStatus(session) };
+  }
+  const last = items.at(-1);
   if (last?.kind === 'assistant' && last.streaming && last.phase !== 'commentary' && last.text.trim()) {
     return { kind: 'writing' };
   }
-
-  // 收集本轮仍在运行的工具（并行时展示最新主操作与数量）
-  const runningTools: Extract<ThreadItem, { kind: 'tool' }>[] = [];
-  let streamingThinking: Extract<ThreadItem, { kind: 'thinking' }> | null = null;
-  let lastTurnItem: ThreadItem | null = null;
-
-  for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i]!;
-    if (it.kind === 'user') break;
-    if (!lastTurnItem) lastTurnItem = it;
-    if (it.kind === 'tool' && it.status === 'running') runningTools.push(it);
-    if (!streamingThinking && it.kind === 'thinking' && it.streaming && it.text.trim()) streamingThinking = it;
+  const tools = items.filter((item) => item.kind === 'tool');
+  const running = tools.filter((item) => item.status === 'running');
+  const tool = running.at(-1);
+  if (tool) {
+    const target = tool.target || tool.summary || tool.name;
+    const label = tool.verb && tool.target ? `${tool.verb} ${target}` : target;
+    return { kind: 'tool', brand: inferToolBrand(tool), label: running.length > 1 ? `${label} 等 ${running.length} 项` : label };
   }
-
-  if (runningTools.length > 0) {
-    const it = runningTools[0]!;
-    const cat = inferCategory(it);
-    const brand = inferToolBrand(it);
-    const phase = phaseFromCategory(cat);
-    const action = it.target || it.summary || it.verb || it.name;
-    const prefix =
-      cat === 'fetch'
-        ? it.web?.query
-          ? `正在搜索「${it.web.query.slice(0, 26)}」`
-          : '正在抓取网页'
-        : cat === 'skill'
-          ? `正在加载技能 ${it.skill?.name || ''}`.trim()
-          : cat === 'agent'
-            ? `正在执行子任务 ${it.subagent?.description?.slice(0, 24) || ''}`.trim()
-            : cat === 'read'
-              ? `正在读取 ${it.target || '文件'}`
-              : cat === 'search'
-                ? `正在搜索 ${it.target || '代码'}`
-                : cat === 'edit'
-                  ? `正在编辑 ${it.target || '文件'}`
-                  : cat === 'execute'
-                    ? `正在运行 ${action}`
-                    : cat === 'mcp'
-                      ? `正在调用 ${it.mcp?.server || it.name}`
-                      : `正在运行 ${it.verb || it.name}`;
-    const suffix = runningTools.length > 1 ? ` 等 ${runningTools.length} 项` : '';
-    return { kind: 'tool', phase, brand, label: `${prefix}${suffix}` };
+  if (last?.kind === 'assistant' && last.phase === 'commentary' && last.text.trim()) {
+    return { kind: 'thinking', label: last.text.trim() };
   }
-
-  if (streamingThinking) {
-    const line = latestThinkingLine(streamingThinking.text);
-    if (line) return { kind: 'reasoning', text: line };
-  }
-
-  if (lastTurnItem?.kind === 'thinking' && lastTurnItem.text.trim()) {
-    const line = latestThinkingLine(lastTurnItem.text);
-    if (line) return { kind: 'reasoning', text: line };
-  }
-
-  // 若本轮已有工具记录且全部结束，说明正在等下一轮模型响应，不再回退到陈旧的 session.activity
-  const hasAnyTurnTool = (() => {
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i]!;
-      if (it.kind === 'user') break;
-      if (it.kind === 'tool') return true;
-    }
-    return false;
-  })();
-
-  if (!hasAnyTurnTool && session.activity) {
-    const act = session.activity;
-    if (/WebSearch|WebFetch|tavily/i.test(act)) return { kind: 'tool', phase: 'fetch', brand: 'fetch', label: `正在联网检索（${act}）` };
-    if (/Skill/i.test(act)) return { kind: 'tool', phase: 'skill', brand: 'skill', label: '正在加载技能' };
-    if (/Read|view_image/i.test(act)) return { kind: 'tool', phase: 'read', brand: 'read', label: `正在读取 ${act}` };
-    if (/Grep|Glob/i.test(act)) return { kind: 'tool', phase: 'search', brand: 'search', label: `正在搜索 ${act}` };
-    if (/Edit|Write|apply_patch/i.test(act)) return { kind: 'tool', phase: 'edit', brand: 'edit', label: `正在编辑 ${act}` };
-    if (/Bash|PowerShell|exec|shell/i.test(act)) return { kind: 'tool', phase: 'execute', brand: 'execute', label: `正在运行 ${act}` };
-    return { kind: 'tool', phase: 'working', brand: 'other', label: `正在运行 ${act}` };
-  }
-
-  return { kind: 'waiting' };
+  return { kind: 'thinking', label: !tools.length && session.activity ? session.activity : '思考中' };
 }
 
-/** 从对话流中提取最新的未全部完成 Todo 列表，用于顶部浮动进度胶囊（对齐 Kettu 顶部胶囊） */
-function latestActiveTodos(items: ThreadItem[]): TodoItem[] | null {
+function latestActiveTodos(items: ThreadItem[]): TodoItem[] | undefined {
   for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i]!;
-    if (it.kind === 'tool' && it.todos?.length) {
-      const done = it.todos.filter((t) => t.status === 'completed').length;
-      if (done < it.todos.length) return it.todos;
-      return null;
+    const item = items[i]!;
+    if (item.kind === 'tool' && item.todos) {
+      return item.todos.some((t) => t.status !== 'completed') ? item.todos : undefined;
     }
   }
-  return null;
 }
 
-function FloatingPlanPill({ todos }: { todos: TodoItem[] }) {
+function CurrentPlan({ todos }: { todos: TodoItem[] }) {
   const [open, setOpen] = useState(false);
   const done = todos.filter((t) => t.status === 'completed').length;
   const total = todos.length;
@@ -237,8 +104,8 @@ function FloatingPlanPill({ todos }: { todos: TodoItem[] }) {
   const c = 2 * Math.PI * r;
 
   return (
-    <div className="k-plan-float-wrap">
-      <button type="button" className="k-plan-float" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+    <div className="k-current-plan">
+      <button type="button" className="k-plan-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <svg className="k-mini-ring" viewBox="0 0 16 16" width={15} height={15} aria-hidden="true">
           <circle cx="8" cy="8" r={r} fill="none" stroke="currentColor" strokeOpacity="0.18" strokeWidth="2" />
           <circle
@@ -253,14 +120,14 @@ function FloatingPlanPill({ todos }: { todos: TodoItem[] }) {
             transform="rotate(-90 8 8)"
           />
         </svg>
-        <span className="k-plan-float-text truncate">{label}</span>
-        <span className="k-plan-float-count">
+        <span className="truncate">{label}</span>
+        <span className="k-plan-count">
           {done}/{total}
         </span>
         <IconChevronDown size={12} />
       </button>
       {open && (
-        <div className="k-plan-float-panel" role="region" aria-label="当前执行计划">
+        <div className="k-plan-panel" role="region" aria-label="当前执行计划">
           <ul className="ks-plan-list">
             {todos.map((t, i) => (
               <li key={i} className={`ks-plan-item st-${t.status}`}>
@@ -283,7 +150,7 @@ function FloatingPlanPill({ todos }: { todos: TodoItem[] }) {
   );
 }
 
-function AssistantBlock({ item }: { item: Extract<ThreadItem, { kind: 'assistant' }> }) {
+function AssistantBlock({ item, resultRef }: { item: Extract<ThreadItem, { kind: 'assistant' }>; resultRef?: Ref<HTMLElement> }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -298,14 +165,14 @@ function AssistantBlock({ item }: { item: Extract<ThreadItem, { kind: 'assistant
     <article className={`th-assistant${item.streaming ? ' is-streaming' : ''}`}>
       <MarkdownView text={item.text} streaming={!!item.streaming} onNotify={(level, text) => conn.notify(level, text)} />
       {!item.streaming && (
-        <footer className="th-msg-foot">
+        <footer className="th-msg-foot" ref={resultRef}>
+          <button type="button" className="th-copy-btn" aria-label="复制回复" onClick={() => void copy()}>
+            {copied ? <IconCheck size={18} /> : <IconCopy size={18} />}
+          </button>
           <span>
             {formatTime(item.ts)}
             {item.durationMs != null ? ` · ${formatElapsed(item.durationMs, true)}` : ''}
           </span>
-          <button type="button" className="th-copy-btn" aria-label="复制回复" onClick={() => void copy()}>
-            {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
-          </button>
         </footer>
       )}
     </article>
@@ -319,25 +186,19 @@ function InlineApprovalCard({
   model,
   pending,
   alive,
+  anchor,
+  docked,
+  onLocate,
 }: {
   sid: string;
   agent: SessionInfo['agent'];
   model: string | null;
   pending: Extract<PendingPrompt, { kind: 'approval' }>;
   alive: boolean;
+  anchor: Ref<HTMLDivElement>;
+  docked: boolean;
+  onLocate: () => void;
 }) {
-  const [busy, setBusy] = useState<'allow' | 'always' | 'deny' | null>(null);
-
-  const act = async (action: 'allow' | 'always' | 'deny') => {
-    setBusy(action);
-    try {
-      await conn.approve(sid, action);
-    } catch (e) {
-      conn.notify('error', (e as Error).message);
-      setBusy(null);
-    }
-  };
-
   return (
     <div className="apr-card-wrap">
       <div className="apr-card" role="region" aria-label="权限审批卡片">
@@ -362,36 +223,15 @@ function InlineApprovalCard({
           <div className="apr-cmd-box mono">{pending.detail}</div>
         )}
 
-        {alive && (
-          <div className="apr-inline-actions" role="region" aria-label="权限审批操作">
-            <button type="button" className="apr-btn apr-btn-deny" disabled={busy !== null} onClick={() => void act('deny')}>
-              <span className="apr-ic-deny" aria-hidden="true">
-                <IconX size={13} />
-              </span>
-              <span>{busy === 'deny' ? '已拒绝' : '拒绝'}</span>
-            </button>
-            {pending.allowAlways && (
-              <button type="button" className="apr-btn apr-btn-always" disabled={busy !== null} onClick={() => void act('always')}>
-                <span className="apr-ic-always" aria-hidden="true">
-                  <IconShieldCheck size={14} />
-                </span>
-                <span>{busy === 'always' ? '处理中…' : '始终允许'}</span>
-              </button>
-            )}
-            <button type="button" className="apr-btn apr-btn-allow" disabled={busy !== null} onClick={() => void act('allow')}>
-              <IconCheck size={14} />
-              <span>{busy === 'allow' ? '处理中…' : '允许一次'}</span>
-            </button>
-          </div>
-        )}
+        {alive && <ApprovalDock sid={sid} pending={pending} anchor={anchor} docked={docked} onLocate={onLocate} />}
       </div>
 
-      <div className="apr-wait-line" role="status">
+      {alive && <div className="apr-wait-line" role="status">
         <span className="apr-wait-dot" aria-hidden="true" />
         <TurnClock since={pending.createdAt} />
         <span>·</span>
         <span>等待你的确认</span>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -401,156 +241,238 @@ export function ThreadView({
   items,
   now,
   connStatus = 'open',
+  covered,
   onOpenTerminal,
 }: {
   session: SessionInfo;
   items: ThreadItem[];
   now: number;
   connStatus?: ConnStatus;
+  covered: boolean;
   onOpenTerminal: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
+  const result = useRef<HTMLElement>(null);
+  const st = useConn();
   const stickRef = useRef(true);
+  const pinnedTop = useRef(0);
   const [atBottom, setAtBottom] = useState(true);
   const [hasUnread, setHasUnread] = useState(false);
+  const [, setStallTick] = useState(0);
 
-  const blocks = useMemo(() => groupThread(items), [items]);
-  const turn = useMemo(() => deriveTurnStatus(session, items), [session, items]);
-  const activeTodos = useMemo(() => latestActiveTodos(items), [items]);
+  const turns = useMemo(() => groupThread(items), [items]);
+  const current = useMemo(() => {
+    const start = items.findLastIndex((item) => item.kind === 'user');
+    const since = session.turn?.startedAt ?? session.turnStartedAt;
+    return items.slice(start + 1).filter((item) => !since || item.ts >= since);
+  }, [items, session.turn?.startedAt, session.turnStartedAt]);
+  const turn = deriveTurnStatus(session, current);
+  const activeTodos = session.state === 'running' ? latestActiveTodos(current) : undefined;
+  const pendingEnd = useRef<HTMLDivElement>(null);
+  const [docked, setDocked] = useState(false);
+  const inner = useRef<HTMLDivElement>(null);
 
-  const scrollToBottom = (smooth = false) => {
-    const el = scroller.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
-    stickRef.current = true;
-    setAtBottom(true);
-    setHasUnread(false);
-  };
-
-  const streamSig = useMemo(() => {
-    const last = items[items.length - 1];
-    const lastLen = last && 'text' in last ? last.text.length : last && 'output' in last ? (last.output?.length ?? 0) : 0;
-    const lastStatus = last && 'status' in last ? last.status : '';
-    const runningCount = items.reduce((n, it) => n + (it.kind === 'tool' && it.status === 'running' ? 1 : 0), 0);
-    return `${items.length}:${last?.id ?? ''}:${lastLen}:${lastStatus}:${runningCount}`;
-  }, [items]);
-
-  const prevSig = useRef(streamSig);
+  const lastItem = items[items.length - 1];
+  const pendingUserTs = session.state === 'idle' && !session.pending && lastItem?.kind === 'user' ? lastItem.ts : null;
   useEffect(() => {
-    const changed = prevSig.current !== streamSig;
-    prevSig.current = streamSig;
-    if (stickRef.current) {
-      scrollToBottom(false);
-    } else if (changed) {
-      setHasUnread(true);
-    }
-  }, [streamSig, session.pending?.id, session.state, session.activity]);
+    if (pendingUserTs === null) return;
+    const remain = pendingUserTs + 6000 - Date.now();
+    if (remain <= 0 || remain > 6000) return;
+    const t = window.setTimeout(() => setStallTick((n) => n + 1), remain + 50);
+    return () => clearTimeout(t);
+  }, [pendingUserTs]);
 
-  const onScroll = () => {
+  const updatePosition = () => {
     const el = scroller.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
     stickRef.current = near;
+    if (near) pinnedTop.current = el.scrollTop;
     setAtBottom(near);
     if (near) setHasUnread(false);
   };
 
-  const maybeTrust = session.state === 'starting' && now - session.startedAt > TRUST_HINT_MS;
-  const fallbackApproval = fallbackApprovalPrompt(session);
+  const scrollToBottom = () => {
+    const el = scroller.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    updatePosition();
+  };
 
-  const activeApproval = session.pending?.kind === 'approval' ? session.pending : fallbackApproval;
+  const onScroll = () => {
+    // 连续缩高时，上次自动贴底的 scroll 事件可能迟于下一次布局、早于 ResizeObserver。
+    if (stickRef.current && scroller.current?.scrollTop === pinnedTop.current) return;
+    updatePosition();
+  };
+
+  // 只在原先贴底时跟随新消息和软键盘。上滑或手动展开时保留正在阅读的位置。
+  useLayoutEffect(() => {
+    const root = scroller.current!;
+    const observer = new ResizeObserver(() => {
+      if (stickRef.current) scrollToBottom();
+      else updatePosition();
+    });
+    observer.observe(root);
+    observer.observe(inner.current!);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (stickRef.current) scrollToBottom();
+    else setHasUnread(true);
+  }, [items, session.pending?.id, session.state]);
+
+  const slowStart = session.state === 'starting' && now - session.startedAt > SLOW_START_MS;
+  const activeApproval = session.pending?.kind === 'approval' ? session.pending : null;
   const activeQuestion = session.pending?.kind === 'question' ? session.pending : null;
-  const disconnected = connStatus === 'closed' || connStatus === 'connecting';
+  const disconnected = connStatus !== 'open' || !st.threadReady.has(session.sid);
+  const supported = canRespond(session, st.capabilities);
+  const actionable = !disconnected && supported && conn.ready(session.sid) && !st.controls[session.sid]?.draft;
+  useLayoutEffect(() => {
+    const end = pendingEnd.current;
+    if (!end) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry) setDocked(entry.intersectionRatio < 0.98);
+    }, { root: scroller.current, threshold: 0.98 });
+    observer.observe(end);
+    return () => observer.disconnect();
+  }, [session.pending?.id, actionable]);
+  const terminalHelp = session.startupPrompt || slowStart || (session.state === 'needs_confirm' && (!supported || disconnected));
+  const showResult = hasResult(session) && !session.pending && session.state !== 'starting' && session.state !== 'running';
+  const needsRead = showResult && unread(session, st.readTurns);
+  const resultInReply = showResult && session.turn?.outcome === 'completed' && lastItem?.kind === 'assistant' && lastItem.phase !== 'commentary' && !lastItem.streaming;
+  const resultId = session.turn?.id;
+  useEffect(() => {
+    const marker = result.current;
+    if (!marker || !resultId || !needsRead || disconnected || covered) return;
+    let visible = false;
+    const check = () => {
+      if (visible && document.visibilityState === 'visible' && marker.isConnected) conn.markRead(session.sid, resultId);
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = !!entry?.isIntersecting && entry.intersectionRatio >= 0.75;
+      check();
+    }, { root: scroller.current, threshold: 0.75 });
+    observer.observe(marker);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [needsRead, resultId, resultInReply, lastItem?.id, session.sid, disconnected, covered]);
   const pauseMotion = disconnected || session.state !== 'running' || !!activeApproval || !!activeQuestion;
-  const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion && (disconnected || turn.kind !== 'writing');
+  const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion;
   const turnSince = session.turnStartedAt ?? session.lastEventAt;
-  const afterSent = items[items.length - 1]?.kind === 'user';
+  const afterSent = lastItem?.kind === 'user';
+  const userAge = pendingUserTs !== null ? Math.max(now, Date.now()) - pendingUserTs : -1;
+  const userStalled = pendingUserTs !== null && userAge >= 6000 && userAge < 180_000;
+  const idleOrErrorNotice =
+    !showTurnStatus && !activeApproval && !activeQuestion && session.state !== 'exited'
+      ? session.state === 'error' && !showResult
+        ? { tone: 'warn' as const, text: session.activity ? `执行出错：${session.activity}` : '执行出错，可切到终端查看详情' }
+        : session.state === 'idle' && (session.associating || session.turn?.outcome === 'unknown')
+          ? { tone: 'warn' as const, text: taskStatus(session) }
+        : session.state === 'idle' && session.activity
+          ? { tone: 'warn' as const, text: session.activity }
+          : userStalled
+            ? { tone: 'warn' as const, text: '已写入终端，等待 Agent 响应…（可能正在重连或卡在提示）' }
+            : null
+      : null;
 
   return (
     <div className="thread-shell">
-      {activeTodos && <FloatingPlanPill todos={activeTodos} />}
-
-      <div className={`thread-scroll${activeTodos ? ' has-float-plan' : ''}`} ref={scroller} onScroll={onScroll}>
-        <div className="thread-inner">
-          {maybeTrust && (
-            <div className="trust-card" role="status">
-              <div className="trust-card-title">会话启动停留中</div>
-              <p>首次进入该目录时，{session.agent === 'codex' ? 'Codex' : 'Claude Code'} 可能会弹出“是否信任此文件夹”或登录确认提示。</p>
-              <button type="button" className="btn-terminal-soft" onClick={onOpenTerminal}>
-                <IconTerminal size={15} />
-                打开终端处理
-              </button>
-            </div>
-          )}
-
-          {!items.length && !activeApproval && !activeQuestion && !maybeTrust && (
+      <div className="thread-scroll" ref={scroller} onScroll={onScroll}>
+        <div className="thread-inner" ref={inner} onClickCapture={(event) => {
+          if ((event.target as Element).closest('button[aria-expanded]:not(.k-plan-toggle), .diff-toggle, .ks-shell-earlier, .ks-show-more')) {
+            stickRef.current = false;
+            requestAnimationFrame(updatePosition);
+          }
+        }}>
+          {!items.length && !activeApproval && !activeQuestion && !terminalHelp && !showResult && (
             <div className="thread-empty">
               <div className="thread-empty-badge">
-                <AgentMark agent={session.agent} model={session.model} size={28} />
+                <AgentMark agent={session.agent} model={session.model} size={36} />
               </div>
-              <h2>{session.title}</h2>
-              <div className="thread-empty-meta">
-                <span>
-                  <IconFolder size={13} />
-                  {folderName(session.cwd)}
-                </span>
-                {session.branch && (
-                  <span>
-                    <IconBranch size={13} />
-                    {session.branch}
-                  </span>
-                )}
-              </div>
-              <p>{session.state === 'starting' ? '正在启动 Agent，请稍候…' : '在下方输入消息开始对话，回复、工具步骤与代码修改都会在这里实时呈现。'}</p>
+              <h2>{session.taskTitle || session.title}</h2>
+              <p>{session.state === 'starting' ? '正在启动…' : st.controls[session.sid]?.mine === false ? '正在等待第一条消息' : '想在这个项目里做什么？'}</p>
             </div>
           )}
 
-          {blocks.map((block) => {
-            if (block.kind === 'plan') return <PlanCard key={block.item.id} item={block.item} />;
-            if (block.kind === 'subagent') return <SubagentCard key={block.item.id} item={block.item} paused={pauseMotion} />;
-            if (block.kind === 'slash') return <StepCard key={block.item.id} item={block.item} defaultOpen paused={pauseMotion} />;
-            if (block.kind === 'run') {
-              return <RunGroup key={block.key} steps={block.steps} paused={pauseMotion} />;
-            }
-            const item = block.item;
-            if (item.kind === 'user') {
-              const hasFence = item.text.includes('```');
-              return (
-                <div key={item.id} className="th-user-row">
-                  <div className="th-user-bubble">
-                    {hasFence ? <MarkdownView text={item.text} className="md-user" /> : item.text}
-                  </div>
-                </div>
-              );
-            }
-            if (item.kind === 'assistant') {
-              return <AssistantBlock key={item.id} item={item} />;
-            }
-            return (
-              <div key={item.id} className={`th-notice th-notice-${item.level}`}>
-                {item.text}
-              </div>
-            );
-          })}
+          {turns.map(({ key, blocks }) => (
+            <section key={key} className="th-turn">
+              {blocks.map((block) => {
+                if (block.kind === 'run') return <RunGroup key={block.key} sid={session.sid} steps={block.steps} paused={pauseMotion} />;
+                const item = block.item;
+                if (item.kind === 'tool') return <StepCard key={item.id} sid={session.sid} item={item} defaultOpen paused={pauseMotion} />;
+                if (item.kind === 'user') {
+                  return (
+                    <div key={item.id} className="th-user-row">
+                      <div className="th-user-bubble">
+                        {item.text.includes('```') ? <MarkdownView text={item.text} className="md-user" /> : item.text}
+                      </div>
+                    </div>
+                  );
+                }
+                if (item.kind === 'assistant') return <AssistantBlock key={item.id} item={item} resultRef={resultInReply && item === lastItem ? result : undefined} />;
+                return <div key={item.id} className={`th-notice th-notice-${item.level}`}>{item.text}</div>;
+              })}
+            </section>
+          ))}
 
           {activeApproval && (
             <InlineApprovalCard
+              key={activeApproval.id}
               sid={session.sid}
               agent={session.agent}
               model={session.model}
               pending={activeApproval}
-              alive={session.state !== 'exited'}
+              alive={actionable}
+              anchor={pendingEnd}
+              docked={docked}
+              onLocate={scrollToBottom}
             />
           )}
 
-          {activeQuestion && <QuestionCard sid={session.sid} agent={session.agent} model={session.model} questions={activeQuestion.questions} />}
+          {activeQuestion && <QuestionCard key={activeQuestion.id} anchor={pendingEnd} sid={session.sid} pendingId={activeQuestion.id} disabled={!actionable} agent={session.agent} model={session.model} questions={activeQuestion.questions} />}
 
+          {terminalHelp && (
+            <div className="trust-card" role="status">
+              <div className="trust-card-title">{session.startupPrompt || (slowStart ? '启动较慢' : session.interaction ? taskStatus(session) : disconnected ? '等待同步电脑' : '请在终端核对当前选项')}</div>
+              <button type="button" className="btn-terminal-soft" onClick={onOpenTerminal}><IconTerminal size={15} />查看终端</button>
+              {session.interaction?.status === 'uncertain' && <button type="button" className="btn-terminal-soft" onClick={() => conn.reconnectNow()}>同步最新状态</button>}
+            </div>
+          )}
+
+          {showResult && !resultInReply && (
+            <footer ref={result} className={`th-notice th-notice-${session.turn?.outcome === 'failed' ? 'error' : 'info'}`}>
+              {session.turn?.outcome === 'failed' ? `执行失败 · ${session.lastPreview || session.activity || '请查看终端'}`
+                : session.turn?.outcome === 'interrupted' ? '本轮已中断'
+                : !session.lastPreview ? '本轮已结束，查看对话' : lastItem?.kind === 'assistant' ? '本轮已完成' : session.lastPreview}
+            </footer>
+          )}
+
+          {showTurnStatus && activeTodos && <CurrentPlan todos={activeTodos} />}
           {showTurnStatus && (
-            <div className={`ks-status th-working${disconnected ? ' is-paused' : ''}`} role="status" aria-live="polite" data-after-sent={afterSent ? '' : undefined}>
+            <div
+              className={`ks-status th-working${disconnected ? ' is-paused' : ''}${turn.kind === 'activity' && turn.tone === 'warn' ? ' ks-status-warn' : ''}`}
+              role="status"
+              aria-live="polite"
+              data-after-sent={afterSent ? '' : undefined}
+            >
               {disconnected ? (
                 <>
                   <TurnDots phase="thinking" paused />
                   <span className="ks-status-text truncate">连接已断开，正在重连 · 保留已有进度</span>
+                </>
+              ) : turn.kind === 'activity' ? (
+                <>
+                  <TurnDots phase="thinking" paused={pauseMotion} />
+                  <TurnClock since={turnSince} paused={pauseMotion} />
+                  <i aria-hidden="true">·</i>
+                  <span className="ks-status-text truncate">{turn.label}</span>
+                  <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
+                    看终端
+                  </button>
                 </>
               ) : turn.kind === 'tool' ? (
                 <>
@@ -561,21 +483,24 @@ export function ThreadView({
                   <i aria-hidden="true">·</i>
                   <GlintText text={turn.label} className="ks-status-text" />
                 </>
-              ) : turn.kind === 'reasoning' ? (
-                <>
-                  <TurnDots phase="thinking" paused={pauseMotion} />
-                  <span className="ks-status-tail" data-follow-end="">
-                    <span className="ks-status-tail-text">{turn.text}</span>
-                  </span>
-                </>
               ) : (
                 <>
                   <TurnDots phase="thinking" paused={pauseMotion} />
                   <TurnClock since={turnSince} paused={pauseMotion} />
                   <i aria-hidden="true">·</i>
-                  <GlintText text="Thinking" className="ks-status-text" />
+                  <GlintText text={turn.kind === 'writing' ? '正在回复' : turn.label} className="ks-status-text" />
                 </>
               )}
+            </div>
+          )}
+
+          {idleOrErrorNotice && (
+            <div className="ks-status th-working ks-status-warn" role="status" aria-live="polite">
+              <span className="ks-status-warn-dot" aria-hidden="true" />
+              <span className="ks-status-text truncate">{idleOrErrorNotice.text}</span>
+              <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
+                看终端
+              </button>
             </div>
           )}
 
@@ -587,12 +512,17 @@ export function ThreadView({
         </div>
       </div>
 
-      {!atBottom && (
+      {docked && activeQuestion && (
+        <button type="button" className="question-locate" onClick={scrollToBottom}>
+          <IconArrowDown size={15} />回到提问
+        </button>
+      )}
+      {!atBottom && !(docked && (activeQuestion || (activeApproval && actionable))) && (
         <button
           type="button"
           className={`scroll-bottom-btn${hasUnread ? ' has-unread' : ''}`}
           aria-label="回到底部"
-          onClick={() => scrollToBottom(true)}
+          onClick={scrollToBottom}
         >
           <IconArrowDown size={17} />
           {hasUnread && <span className="scroll-unread-dot" aria-hidden="true" />}

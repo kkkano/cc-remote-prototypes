@@ -85,6 +85,7 @@ export class LimitScheduler {
   private readonly inited = new Set<string>();
   private readonly busy = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
+  private unsubscribe?: () => void;
   private awake = false;
 
   constructor(private readonly o: LimitSchedulerOptions) {}
@@ -102,22 +103,32 @@ export class LimitScheduler {
   }
 
   start(): void {
+    if (this.timer) return;
     // 上次留下的 limit（包括后台程序重启时被中断的会话）：保留策略，重算续跑时间
-    for (const s of this.mgr.list()) {
+    const restorePlan = (s: SessionInfo) => {
       if (s.limit) {
         this.inited.add(`${s.sid}:${s.limit.since ?? 0}`);
         this.hits.set(s.sid, s.limit.retries + 1);
+        this.refresh(s.sid);
       }
-      this.refresh(s.sid);
-    }
-    this.mgr.on('session', ({ sid, patch }) => {
+    };
+    for (const s of this.mgr.list()) restorePlan(s);
+    const onSession = ({ sid, patch }: { sid: string; patch: Partial<SessionInfo> }) => {
       if (patch.state === 'idle') this.hits.delete(sid);
       if ('limit' in patch || patch.state || 'interrupted' in patch) this.refresh(sid);
-    });
-    this.mgr.on('removed', (sid) => {
+    };
+    const onRemoved = (sid: string) => {
       this.hits.delete(sid);
       this.updateAwake();
-    });
+    };
+    this.mgr.on('added', restorePlan);
+    this.mgr.on('session', onSession);
+    this.mgr.on('removed', onRemoved);
+    this.unsubscribe = () => {
+      this.mgr.off('added', restorePlan);
+      this.mgr.off('session', onSession);
+      this.mgr.off('removed', onRemoved);
+    };
     // 第一次检查放到一个周期之后：启动时要先清理上次遗留的进程，再 --resume 同一个会话
     this.timer = setInterval(() => void this.tick(), this.o.tickMs ?? 15_000);
     this.timer.unref?.();
@@ -126,6 +137,8 @@ export class LimitScheduler {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     this.setAwake(false);
   }
 
@@ -189,14 +202,19 @@ export class LimitScheduler {
   /** 到点的续跑逐个执行 */
   async tick(now = this.now()): Promise<void> {
     const due = this.mgr.list().filter((s) => s.limit?.resumeAt != null && s.limit.resumeAt * 1000 <= now && !this.busy.has(s.sid));
-    await Promise.all(due.map((s) => this.fire(s)));
+    await Promise.all(due.map(({ sid, limit }) => this.mgr.inOrder(sid, async () => {
+      const current = this.mgr.get(sid);
+      if (!current || !limit || current.limit !== limit || limit.cancelled || limit.resumeAt == null || limit.resumeAt * 1000 > now) return;
+      if (current.state === 'starting' || current.pending || this.mgr.hasInput(sid) || this.mgr.isSideFocused(sid)) return;
+      await this.fire(current);
+    })));
   }
 
   private async fire(info: SessionInfo): Promise<void> {
     const sid = info.sid;
     const l = info.limit!;
     const pol = policyOf(this.profile(info.profile));
-    const name = info.title || info.cwd;
+    const name = info.title || '会话';
     const live = info.state === 'limited' && !!this.mgr.pty(sid)?.alive;
     const restorable = info.state === 'exited' && !!info.interrupted;
     if (!live && !restorable) {
@@ -208,25 +226,25 @@ export class LimitScheduler {
     this.o.log.info('limit.fire', { sid, strategy: l.strategy, live, retries: l.retries });
     try {
       if (l.strategy === 'fallback' && l.fallback) {
-        const next = await this.mgr.resume(sid, { profile: l.fallback });
+        const next = await this.mgr.resume(sid, { profile: l.fallback, automatic: true });
         this.hits.set(next.sid, l.retries + 1);
         await this.submitWhenReady(next.sid, pol.resume_prompt);
-        this.o.notify?.(next, `已换线路继续：${name}`, `${info.profile} 额度用尽，已用 ${l.fallback} 接着跑`);
+        this.o.notify?.(next, `已换线路继续：${name}`, '已切换到备用线路，已发送续跑请求');
       } else if (live) {
         await this.submit(sid, pol.resume_prompt);
-        this.o.notify?.(info, `已自动续跑：${name}`, `额度已恢复，${info.agent === 'codex' ? '' : 'claude 没有自己继续，'}已发送“${pol.resume_prompt}”`);
+        this.o.notify?.(info, `已自动续跑：${name}`, '额度已恢复，已发送续跑请求');
       } else {
-        const next = await this.mgr.resume(sid);
+        const next = await this.mgr.resume(sid, { automatic: true });
         this.hits.set(next.sid, l.retries + 1);
         await this.submitWhenReady(next.sid, pol.resume_prompt);
-        this.o.notify?.(next, `已自动续跑：${name}`, `额度已恢复，已恢复会话并发送“${pol.resume_prompt}”`);
+        this.o.notify?.(next, `已自动续跑：${name}`, '已恢复会话并发送续跑请求');
       }
     } catch (e) {
       const text = (e as Error).message ?? String(e);
-      this.o.log.warn('limit.fire_failed', { sid, err: text });
+      this.o.log.warn('limit.fire_failed', { sid });
       const cur = this.mgr.get(sid);
       if (cur?.limit) this.mgr.setLimit(sid, { ...cur.limit, resumeAt: null, reason: `自动续跑失败：${text}` });
-      this.o.notify?.(cur ?? info, `自动续跑失败：${name}`, text);
+      this.o.notify?.(cur ?? info, `自动续跑失败：${name}`, '请打开会话查看原因');
     } finally {
       this.busy.delete(sid);
       this.updateAwake();
@@ -235,19 +253,27 @@ export class LimitScheduler {
 
   /** 和手机发提示词一样：bracketed paste 写文字，稍等再单独回车 */
   private async submit(sid: string, text: string): Promise<void> {
+    const info = this.mgr.get(sid);
+    if (!info || info.pending || this.mgr.hasInput(sid) || this.mgr.isSideFocused(sid)) throw new Error('请先核对终端输入');
+    const { state, turn } = info;
     if (!this.mgr.write(sid, bracketedPaste(text, false))) throw new Error('终端已经关闭');
     await new Promise((r) => setTimeout(r, this.o.submitDelayMs ?? 300));
-    this.mgr.write(sid, '\r');
+    if (info.state !== state || info.pending || info.turn?.id !== turn?.id || !this.mgr.write(sid, '\r', true)) throw new Error('终端状态已变化，请核对续跑输入');
   }
 
   /** 等恢复出来的会话进入"等你回复"再写 */
   private submitWhenReady(sid: string, text: string): Promise<void> {
+    const turn = this.mgr.get(sid)?.turn;
     return new Promise((resolve, reject) => {
       const done = (err?: Error) => {
         clearTimeout(timer);
         this.mgr.off('session', on);
         if (err) reject(err);
-        else this.submit(sid, text).then(resolve, reject);
+        else this.mgr.inOrder(sid, () => {
+          const current = this.mgr.get(sid);
+          if (current?.state !== 'idle' || current.turn?.id !== turn?.id) throw new Error('恢复后的任务已变化，请核对终端');
+          return this.submit(sid, text);
+        }).then(resolve, reject);
       };
       const check = () => {
         const s = this.mgr.get(sid)?.state;

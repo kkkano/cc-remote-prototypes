@@ -4,7 +4,9 @@ import { QuotaView } from '../home/QuotaView.tsx';
 import { PairView, codeFromHash } from '../pair/PairView.tsx';
 import { Settings } from '../settings/Settings.tsx';
 import { SessionView } from '../session/SessionView.tsx';
-import { useConn } from '../lib/conn.ts';
+import { conn, useConn } from '../lib/conn.ts';
+import { IconX } from '../ui/Icons.tsx';
+import { ConnectionCheck } from './ConnectionCheck.tsx';
 
 function useHashRoute(): string {
   const [hash, setHash] = useState(location.hash);
@@ -27,6 +29,8 @@ const STATUS_TEXT = {
 export function App() {
   const st = useConn();
   const hash = useHashRoute();
+  const [checking, setChecking] = useState(false);
+  const check = () => setChecking(true);
   const m = /^#\/s\/([A-Za-z0-9_-]+)/.exec(hash);
   const session = m ? st.sessions.find((s) => s.sid === m[1]) : undefined;
   // 后台程序重启时中断的会话没有终端可看，只能在首页恢复或移除
@@ -37,9 +41,9 @@ export function App() {
   const needPair = codeFromHash(hash) !== null || st.status === 'no-token' || st.status === 'unauthorized';
 
   const page = needPair ? (
-    <PairView revoked={st.status === 'unauthorized'} />
+    <PairView onCheck={check} checking={checking} />
   ) : hash.startsWith('#/settings') ? (
-    <Settings />
+    <Settings onCheck={check} />
   ) : hash.startsWith('#/quotas') ? (
     <QuotaView />
   ) : m ? (
@@ -56,15 +60,27 @@ export function App() {
 
   return (
     <div className="app">
-      {banner && <div className={`conn conn-${st.status}`}>{banner}</div>}
+      {banner && !needPair && <div className={`conn conn-${st.status}`}>{banner}
+        <button type="button" onClick={check}>连接检查</button>
+      </div>}
       {st.refreshRequired && <div className="version-warning" role="status">后台版本已变化（{st.serverVersion}），请先保存草稿再手动刷新。
         <button type="button" className="cmd" onClick={() => location.reload()}>手动刷新</button>
       </div>}
       {page}
+      {checking && <ConnectionCheck onClose={() => setChecking(false)} />}
       <div className="toasts" aria-live="polite">
         {st.notices.map((n) => (
-          <div key={n.id} className={`toast toast-${n.level}`}>
-            {n.text}
+          <div key={n.id} className={`toast toast-${n.level}`} role={n.level === 'error' ? 'alert' : 'status'}>
+            <span className="toast-dot" aria-hidden="true" />
+            <span className="toast-text">{n.text}</span>
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="关闭提示"
+              onClick={() => conn.dismissNotice(n.id)}
+            >
+              <IconX size={13} />
+            </button>
           </div>
         ))}
       </div>

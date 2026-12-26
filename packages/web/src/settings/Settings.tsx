@@ -3,11 +3,12 @@ import { useCallback, useEffect, useState } from 'react';
 import type { DeviceSummary } from '@ccremote/protocol';
 import { BottomNav } from '../home/BottomNav.tsx';
 import { NewSessionSheet } from '../home/NewSessionSheet.tsx';
-import { needsAttention } from '../home/SessionCard.tsx';
+import { attentionCount } from '../lib/tasks.ts';
 import { conn, useConn } from '../lib/conn.ts';
 import { disablePush, enablePush, pushSupport } from '../lib/pwa.ts';
 import { setThemeMode, useThemeMode, type ThemeMode } from '../lib/theme.ts';
 import { ago, useNow } from '../lib/time.ts';
+import { setViewPrefs, useViewPrefs } from '../lib/viewPrefs.ts';
 import { ButtonsEditor } from './ButtonsEditor.tsx';
 
 const CHANNEL_LABEL: Record<string, string> = { webpush: '网页推送', feishu: '飞书机器人' };
@@ -17,10 +18,11 @@ const THEME_OPTIONS: { id: ThemeMode; label: string }[] = [
   { id: 'dark', label: '深色' },
 ];
 
-export function Settings() {
+export function Settings({ onCheck }: { onCheck: () => void }) {
   const st = useConn();
   const now = useNow();
   const theme = useThemeMode();
+  const { haptics } = useViewPrefs();
   const [devices, setDevices] = useState<DeviceSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sheet, setSheet] = useState(false);
@@ -28,8 +30,8 @@ export function Settings() {
   const load = useCallback(() => {
     conn
       .api<{ list: DeviceSummary[] }>('/api/devices')
-      .then((r) => setDevices(r.list))
-      .catch((e: Error) => setError(e.message));
+      .then((r) => { setError(null); setDevices(r.list); })
+      .catch(() => setError('设备列表读取失败，请打开连接检查'));
   }, []);
   useEffect(() => {
     if (st.status === 'open') load();
@@ -45,7 +47,6 @@ export function Settings() {
     }
   };
 
-  const attentionCount = st.sessions.filter((s) => needsAttention(s, now)).length;
 
   return (
     <div className="home kettu-home settings">
@@ -53,11 +54,12 @@ export function Settings() {
         <h1>设置</h1>
         <div className="k-summary">
           <span className="k-sum-item k-sum-muted">{st.device ? `当前设备：${st.device.name}` : '设备与偏好配置'}</span>
+          {st.status === 'open' && <button type="button" className="cmd" onClick={onCheck}>连接检查</button>}
         </div>
       </section>
 
       <section className="k-section">
-        <h2 className="k-sec-title">外观主题</h2>
+        <h2 className="k-sec-title">外观与交互</h2>
         <div className="panel">
           <div className="k-seg" role="radiogroup" aria-label="外观主题">
             {THEME_OPTIONS.map((opt) => (
@@ -72,6 +74,12 @@ export function Settings() {
               </button>
             ))}
           </div>
+          {navigator.maxTouchPoints > 0 && typeof navigator.vibrate === 'function' && (
+            <label className="switch" data-haptic="preview">
+              <span>轻触震动</span>
+              <input type="checkbox" checked={haptics} onChange={(e) => setViewPrefs({ haptics: e.target.checked })} />
+            </label>
+          )}
         </div>
       </section>
 
@@ -128,8 +136,8 @@ export function Settings() {
 
       <BottomNav
         active="settings"
-        attentionCount={attentionCount}
-        canLaunch={st.status === 'open' && st.profiles.length > 0}
+        attentionCount={attentionCount(st.sessions, st.readTurns)}
+        canLaunch={st.status === 'open'}
         onNew={() => setSheet(true)}
       />
 
@@ -207,15 +215,15 @@ function PairPanel() {
     <div className="panel">
       {pair && left > 0 ? (
         <div className="pair-qr">
-          <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(pair.qr)}`} alt={`配对二维码：${pair.url}`} width={200} height={200} />
+          <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(pair.qr)}`} alt="配对二维码" width={200} height={200} />
           <div>
             <p className="pair-code mono">
               {pair.code.slice(0, 4)}-{pair.code.slice(4)}
             </p>
             <p className="panel-text">
-              用手机扫码，或在手机上打开 <span className="mono">{pair.publicOrigin ?? pair.url}</span> 输入配对码。还剩 {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}。
+              {pair.publicOrigin && <>用手机扫码，或打开 <span className="mono">{pair.publicOrigin}</span> 输入配对码。iPhone 请先添加到主屏幕，再从图标打开配对。</>}还剩 {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}。
             </p>
-            {!pair.publicOrigin && <p className="panel-text warn-text">还没有配置 public_origin，这个链接只能在这台电脑上打开。手机远程访问见 docs/remote-access.md。</p>}
+            {!pair.publicOrigin && <p className="panel-text warn-text">还没有配置 public_origin 或地址无效，二维码仅供本机试用。请在电脑运行 ccremote doctor，配置手机的 HTTPS 入口。</p>}
           </div>
         </div>
       ) : (

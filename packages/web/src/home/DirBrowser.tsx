@@ -10,6 +10,7 @@ export function DirBrowser({ start, onPick, onCancel }: { start: string; onPick:
 
   useEffect(() => {
     let live = true;
+    setList(null);
     setError(null);
     conn
       .api<DirListing>(`/api/fs?path=${encodeURIComponent(at)}`)
@@ -17,7 +18,7 @@ export function DirBrowser({ start, onPick, onCancel }: { start: string; onPick:
       .catch((e: Error) => {
         if (!live) return;
         // 起点不存在（比如最近用过的目录被删了）就退回到用户目录
-        if (at && at === start) setAt('~');
+        if (at && at !== '~' && at === start) setAt('~');
         else setError(e.message);
       });
     return () => {
@@ -40,6 +41,7 @@ export function DirBrowser({ start, onPick, onCancel }: { start: string; onPick:
         </button>
       </div>
       {error && <p className="empty err-text">{error}</p>}
+      {!list && !error && <p className="field-note" role="status">正在读取文件夹…</p>}
       <div className="dir-list" role="list" aria-label="子文件夹">
         {list?.dirs.map((d) => (
           <button key={d.path} type="button" role="listitem" className="row" onClick={() => setAt(d.path)}>
