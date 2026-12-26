@@ -1,66 +1,87 @@
 # 架构说明
 
-`ccremote` 采用三包 monorepo 架构，围绕「本机 ConPTY 进程托管 + 结构化日志实时解析 + 轻量 WebSocket 协议」设计，在不侵入 Agent 原生配置的前提下为手机提供近似原生 App 的交互体验。
+`ccremote` 的电脑后台持有每个引擎的 PTY（Windows 使用 ConPTY）。手机网页、电脑浏览器和 `run` / `attach` 终端通过同一套协议访问会话。引擎记录和屏幕快照分别支撑对话流和原始终端。
 
-## 组件拓扑
+## 从手机到本地进程
 
 ```mermaid
 flowchart TB
-  subgraph Mobile["手机端（@ccremote/web）"]
-    Home["首页驾驶舱<br/>SessionCard / QuotaView / NewSessionSheet"]
-    Detail["会话详情<br/>ThreadView / SideChatPanel / TerminalPane"]
-    Conn["Conn（WS + 心跳 + 断线补发 + 兼容降级）"]
-    Home --> Conn
-    Detail --> Conn
-  end
-
-  subgraph Shared["协议包（@ccremote/protocol）"]
-    Proto["Zod Schema & TypeScript Types<br/>ClientMessage / ServerMessage / ThreadItem / SideChatState"]
-  end
-
-  subgraph Host["电脑后台（cc-remote / daemon）"]
-    Server["HTTP / WS Server<br/>Origin 校验 · 设备认证 · 文件上传"]
-    Manager["SessionManager<br/>生命周期 · 限额续跑 · 焦点协调"]
-    PtyHost["PtyHost（node-pty + @xterm/headless）<br/>终端快照 · 屏显识别 · 按键序列化"]
-    Ingest["Ingest 管道<br/>Claude transcript/hooks · Codex rollout · SideTracker"]
-    Notify["推送 & 防休眠<br/>Web Push · 飞书 · KeepAwake"]
-
-    Server --> Manager
-    Manager --> PtyHost
-    Manager --> Ingest
-    Manager --> Notify
-    PtyHost --> Ingest
-  end
-
-  Conn <-->|"WSS / REST"| Server
-  Proto -.-> Conn
-  Proto -.-> Server
+  Web["手机网页"] <-->|"HTTPS / WSS"| Server
+  Desktop["电脑终端"] <-->|"本机 WebSocket"| Server
+  Server["认证、订阅与控制权"] <--> Manager["SessionManager"]
+  Manager <-->|"输入与快照"| Pty["PtyHost"]
+  Manager --> Store["会话和额度快照"]
+  Manager --> Jobs["额度调度与通知"]
+  Pty <--> Engine["Claude Code 或 Codex CLI"]
+  Engine --> Events["记录、回调与屏幕解析"]
+  Events -->|"轮次与待办"| Manager
 ```
 
-## 会话生命周期状态机
+[`@ccremote/protocol`](../packages/protocol/src/index.ts) 定义消息结构和校验规则。网页用 HTTP 检查入口、浏览目录、读取历史和上传附件，用 WebSocket 订阅新状态和提交操作。电脑终端用本机令牌请求终端身份。访问边界见[安全与隐私](security.md)。
+
+## 进程状态与轮次结果
+
+下图展示 `SessionInfo.state` 的常见变化。进程可以在任一阶段退出，恢复时后台重新启动引擎。
 
 ```mermaid
 stateDiagram-v2
-  [*] --> starting: 启动 Profile / 恢复历史
-  starting --> idle: 进程就绪（出现输入提示）
-  starting --> error: 启动失败
-  idle --> running: 发送提示词 / 命令
-  running --> needs_confirm: 触发工具审批或 AskUserQuestion
-  needs_confirm --> running: 手机点击允许 / 拒绝 / 提交答案
-  running --> limited: 命中 5h / 7d 额度上限
-  limited --> running: 到点自动续跑或切换备用 Profile
-  limited --> idle: 取消续跑
-  running --> idle: 本轮回复结束
-  running --> error: 运行异常
-  idle --> exited: 用户结束或进程退出
-  running --> exited: 进程意外退出
-  error --> exited: 结束会话
+  [*] --> starting: 新建或恢复
+  starting --> idle: 引擎就绪
+  idle --> running: 开始处理
+  running --> needs_confirm: 等确认
+  needs_confirm --> running
+  running --> limited: 触限
+  limited --> running
+  running --> error: 出错
+  error --> running
+  running --> idle: 等输入
+  idle --> exited: 进程结束
   exited --> [*]
 ```
 
+处理当前待办、额度恢复后续跑或出错后再次输入，都可能让引擎回到 `running`。输入命令的 `ack` 表示后台完成写入，`idle` 表示引擎可以接受输入。每轮用 `turn.id` 和 `turn.outcome` 跟踪结果。收到匹配的完成事件后才显示「本轮已完成」，并按时长决定是否通知。[轮次处理](../packages/daemon/src/state/turn.ts) · [推送条件](../packages/daemon/src/push/notifier.ts)
+
+| `turn.outcome` | 网页如何处理 |
+| --- | --- |
+| `active` | 展示当前活动、耗时和可能的审批或提问。 |
+| `completed` | 展示本轮结果，允许继续追问。 |
+| `failed` | 显示执行失败，未读失败优先进入待办。 |
+| `interrupted` | 标明本轮中断，保留已有输出供核对。 |
+| `unknown` | 缺少确定结果，提示核对对话和终端。 |
+
+首页按「需要我处理」「进行中」「最近结果」「其他会话」分组。首次连接只同步摘要。已读进度按浏览器保存，用 `taskId` 和轮次匹配，旧记录回退到 `sid`。未读仅针对完成、失败和中断的轮次。[首页分组与排序](../packages/web/src/lib/tasks.ts)
+
+## 启动、交接和恢复
+
+1. `start`、`doctor` 和 `profiles list/check` 共用配置加载器。`profiles.yaml` 缺失或列表为空时按 `PATH` 自动发现 Claude 和 Codex。显式列表优先。`doctor`、`profiles check` 和网页 `/api/launch-check` 复用可执行文件查找逻辑。只在实际启动时执行自定义 Shell 命令。
+2. `run claude` / `run codex` 在当前目录请求后台启动进程，可追加 `--profile 名称`。`attach <sid>` 订阅仍存活的进程。电脑终端附着期间，控制权属于一条 WebSocket 连接，其他连接只读。每次交接更新 `lease`。后台在排队前和执行前核对连接与代次，等待分片粘贴或多步操作结束，再交接输入和窗口尺寸。
+3. 电脑控制期间 `Ctrl+C` 和 `Esc` 交给引擎。`Ctrl+]` 分离终端，最后一个电脑终端离开时解除独占。手机退出详情再回来时，按当前控制提示重新接手。已有半行输入需要在原始终端确认。
+
+```mermaid
+sequenceDiagram
+  participant PC as 电脑终端
+  participant Host as 电脑后台
+  participant App as 手机
+  PC->>Host: run 或 attach
+  App->>Host: 打开任务并订阅详情
+  Host-->>App: 当前待办与控制端
+  App->>Host: 接手操作
+  Host-->>PC: 手机控制中
+  Host-->>App: 授予新的 lease
+  App->>Host: 审批并携带 lease 和 pendingId
+  Host-->>App: 回执与后续引擎状态
+  PC->>Host: Ctrl+G 接回
+  Host-->>App: 更新控制端
+  PC->>Host: Ctrl+] 分离，保留进程
+```
+
+`sid` 指向本次托管的 PTY，`agentSessionId` 指向引擎记录，`taskId` 在首页恢复任务时沿用。重新附着沿用原 `sid`。进程退出后，点「恢复」会用引擎记录启动新进程并分配新 `sid`。外部终端独立启动的会话需先退出，再从「恢复最近记录」选择。后台按引擎、真实记录目录和记录 ID 拦截重复恢复。
+
+后台把会话登记表和额度快照先写入临时文件，再重命名为 `state.json`。写入时排除待办卡、提交过程、启动提示和临时活动。重启时标记被中断的进程，按最后事件时间保留最近 30 条记录。损坏文件会另存供排查。[会话存储](../packages/daemon/src/state/store.ts)
+
 ## 双引擎适配与侧边对话
 
-后台针对 Claude Code 与 Codex CLI 的原生机制分别实现零侵入接入：
+两种引擎共用任务列表和输入协议，后台按引擎解释启动参数与输出。
 
 | 维度 | Claude Code | Codex CLI |
 |---|---|---|
@@ -71,11 +92,12 @@ stateDiagram-v2
 | **侧边同步机制** | 屏显解析浮层问答并回填 `side.state` | 无头终端 CJK 双宽 `│` 分栏 + 硬件光标焦点检测 |
 | **焦点防串线** | 浮层结束即自动退回主输入 | 主对话发送提示词或非侧边 `/` 命令前自动 `ensureMainFocus` |
 
-## WebSocket 通信概要
+## 订阅、断线与回执
 
-- **心跳与断线恢复**：客户端每 10s 发送 `ping`，5s 无响应即主动重建连接；终端流携带递增 `seq`，重连时传 `lastSeq` 增量补发，超出缓冲时下发 `term.snapshot`。
-- **按需订阅**：`sub` 支持 `thread`、`term`、`both` 三种模式；在对话流模式下不推送终端高频字节流，节省手机流量与电量。
-- **平滑兼容**：若新版前端连接到尚未重启的旧版后台，侧边控制请求（`t: 'side'`）会自动降级为传统斜杠命令与按键通道。
+1. **认证与首页**　手机用 `POST /api/connection-check` 检查来源。WebSocket 认证后，`hello` 返回版本、配置摘要和 `pendingId`、`term.ready`、`control`、`launch-check` 等能力。`sessions` 同步任务摘要。电脑 `doctor` 通过本机诊断接口读取已认证的在线设备数。
+2. **详情**　页面按需订阅 `thread`、`term` 或 `both`。对话流接收快照和增量项，长工具输出先发预览，展开时从 `/api/tool-output` 读取后台内存中的全文。侧边面板单独接收 `side.state`。HTML 和 SVG 预览在网页内按类型处理。[预览隔离](security.md#文件和浏览器存储)
+3. **断线重连**　网页每 10 秒发 `ping`，5 秒内收不到消息则重连。再次认证后恢复订阅，按 `lastSeq` 补发终端帧，超出缓冲则发送 `term.snapshot`。支持同步标记时，等 `term.ready` 的序号与本地一致才开放终端写入。
+4. **写入与核对**　审批和回答需匹配当前 `pendingId`。重连时重新核对待办和控制端。回执丢失时保留输入供用户核对，避免自动重发。旧后台缺少卡片审批能力时转到原始终端。版本变化时提示保存草稿、手动刷新。[网页连接](../packages/web/src/lib/conn.ts) · [后台请求处理](../packages/daemon/src/server/server.ts)
 
 ## 目录结构
 

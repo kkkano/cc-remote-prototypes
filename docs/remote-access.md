@@ -1,80 +1,158 @@
-# 远程访问、配对与通知
+# 手机连接与使用
 
-`ccremote` 默认仅监听 `127.0.0.1:18765`。手机 PWA 安装与 Web Push 必须通过 **HTTPS** 访问，请在电脑与手机之间配置任意一种加密入口。
+首次使用，从准备电脑开始。已有访问地址时，直接按手机系统配对。[iPhone](#iphone-主屏幕应用) · [Android](#android) · [电脑和手机交接](#电脑和手机交接) · [常见排查](#常见排查)
 
-```mermaid
-flowchart LR
-  Phone["手机 PWA<br/>(HTTPS / WSS)"] --> Entry["HTTPS 入口<br/>Tailscale / frp+Caddy / CF Tunnel"]
-  Entry --> Local["127.0.0.1:18765<br/>ccremote daemon"]
-  Local -->|"Origin == public_origin"| Auth["设备令牌 / 一次性配对码"]
+## 准备电脑
+
+电脑需要保持开机、联网并运行 `ccremote` 后台。先确认 `claude` 或 `codex` 至少有一个能启动并已登录。
+
+从源码运行时，安装 Node.js 22 或更高版本和 pnpm 10，在仓库根目录执行以下命令。Linux 编译 `node-pty` 时还需要 Python、Make 和 C++ 工具链。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node packages/daemon/dist/cli.js doctor
+node packages/daemon/dist/cli.js profiles list
 ```
 
-> 远程访问公司设备前请先确认单位安全政策。设备令牌等价于电脑当前用户权限。
+看到「本机可启动」后记下配置名。首次使用可省去 `profiles.yaml`，后台会自动查找已安装的引擎。找不到程序时，在配置中填写 `exec` 绝对路径并运行 `ccremote profiles check`。[启动配置](profiles.md)
+
+下文用 `ccremote` 代表命令入口。从源码运行时在仓库根目录使用 `node packages/daemon/dist/cli.js`，已安装 `.tgz` 时在安装目录使用 `pnpm exec ccremote`。[本地安装包](releasing.md#独立安装后手动验证)
 
 ## 入口方案对比
 
+手机打开的是你配置的 **HTTPS 根地址**。电脑上的 `ccremote` 默认监听 `127.0.0.1:18765`，由代理或隧道客户端连接这个端口。
+
+```mermaid
+flowchart TB
+  Phone["手机浏览器或主屏幕应用"] -->|"HTTPS / WSS"| Entry["手机可达的 HTTPS 根地址"]
+  Entry -->|"转发网页、API 与 /ws"| Host["电脑后台 127.0.0.1:18765"]
+  Host -->|"检查浏览器来源"| Check{"匹配 public_origin？"}
+  Check -->|"是"| Pair["配对或用设备令牌连接"]
+  Check -->|"否"| Fix["核对域名、端口和代理"]
+```
+
+配对后，手机可通过终端以电脑当前用户的权限操作文件和命令。只给受信任的设备授权。公司设备需符合单位访问政策。[权限和设备管理](security.md)
+
 | 方案 | 手机端要求 | 可达范围 | 适用场景 |
 |---|---|---|---|
-| **A. Tailscale Serve**（推荐） | 安装并开启 Tailscale | 仅同账号 tailnet 内设备 | 零服务器、不暴露公网 |
-| **A2. Tailscale Funnel** | 无需安装 | 公网（需配对或密码认证） | 手机常驻其他代理/VPN（iOS 仅支持单 VPN） |
-| **B. frp + Caddy（自建 VPS）** | 无需安装 | 公网（需配对或密码认证） | 已有 VPS 与独立域名 |
-| **C. Cloudflare Tunnel** | 无需安装 | 公网（可叠加 Zero Trust Access） | 域名托管在 Cloudflare |
+| **Tailscale Serve** | 安装并连接 Tailscale | tailnet 内获准访问的设备 | 只给自己的设备使用 |
+| **Tailscale Funnel** | 浏览器 | 公网 | 手机不便连接 Tailscale |
+| **frp + Caddy** | 浏览器 | 自建入口 | 已有 VPS 与独立域名 |
+| **Cloudflare Tunnel** | 浏览器 | 公开域名，可叠加 Access | 域名托管在 Cloudflare |
 
-无论选择哪种方案，都需在 `~/.ccremote/config.yaml` 中写入手机访问的源地址并**重启后台**（否则接口与 WebSocket 将因 `origin.rejected` 返回 403）：
+## 配置入口
+
+### Tailscale Serve 或 Funnel
+
+电脑和手机加入同一 tailnet，确认 MagicDNS 和 HTTPS 证书可用。在电脑运行 Serve，记下 `status` 输出的 `https://…ts.net` 根地址。
+
+```sh
+tailscale serve --bg 18765
+tailscale serve status
+```
+
+需要公网访问时可单独选用 `tailscale funnel --bg 18765`，按 Tailscale 的提示开通相应权限。先检查已有端口映射，同一端口选择一种访问范围。[Serve](https://tailscale.com/kb/1242/tailscale-serve) · [Funnel](https://tailscale.com/kb/1223/funnel)
+
+### frp 与 Caddy
+
+在 VPS 上让 `frps` 监听客户端连接，用共享凭据认证 `frpc`，将 HTTP 虚拟主机端口设为回环地址的 `8080`。电脑上的 `frpc` 用 HTTP 类型把 `127.0.0.1:18765` 映射到 `remote.example.com`。在 VPS 上让 Caddy 为这个域名终止 TLS，并保留原始主机名。
+
+```caddyfile
+remote.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+### Cloudflare Tunnel
+
+在 Cloudflare 创建隧道，按控制台提示在运行 `ccremote` 的电脑上连接 `cloudflared`。给隧道添加公开主机名，将服务设为 `http://127.0.0.1:18765`。若启用 Access，先在手机完成访问验证。[Cloudflare Tunnel 文档](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/)
+
+### 写入手机地址
+
+在 `~/.ccremote/config.yaml` 中写入手机实际打开的 HTTPS 源地址。只填协议、域名和可选端口，末尾可带 `/`。代理需转发根目录、`/api/` 和 `/ws`，保留浏览器 `Origin` 并支持 WebSocket 升级。手机应信任入口证书。
 
 ```yaml
 public_origin: https://remote.example.com
 ```
 
-## 快速配置片段
+## 第一次连接
 
-### A. Tailscale Serve / Funnel
-
-在 Tailscale 管理后台开启 **MagicDNS** 与 **HTTPS Certificates** 后执行：
-
-```sh
-# 仅 tailnet 内访问（推荐）
-tailscale serve --bg 18765
-tailscale serve status        # 将输出的 https://*.ts.net 填入 public_origin
-
-# 或改用公网 Funnel（手机无需开 Tailscale）
-tailscale serve reset
-tailscale funnel --bg 18765
-```
-
-### B. VPS（frp + Caddy）
-
-- VPS `frps.toml`：`bindPort = 7000`、`vhostHTTPPort = 8080`、`proxyBindAddr = "127.0.0.1"`、`auth.token = "<随机长串>"`
-- VPS `Caddyfile`：`remote.example.com { reverse_proxy 127.0.0.1:8080 }`（自动申请证书与透传 WebSocket）
-- 本机 `frpc.toml`：将 `127.0.0.1:18765` 以 `type = "http"` 映射至 `customDomains = ["remote.example.com"]`
-
-### C. Cloudflare Tunnel
-
-```sh
-cloudflared tunnel login
-cloudflared tunnel create ccremote
-cloudflared tunnel route dns ccremote remote.example.com
-cloudflared tunnel run --url http://127.0.0.1:18765 ccremote
-```
+1. 在电脑执行 `ccremote start`，保持终端运行。已启动的后台需先保存任务，再重启加载新配置。`start` 打印的本机链接带有本机令牌，仅供这台电脑使用。
+2. 另开终端执行 `ccremote doctor`，确认「后台已响应」和「远程地址已配置」。使用自定义端口时，将端口写入 `config.yaml`，让代理、后台和 CLI 使用相同地址。
+3. 手机打开 HTTPS 根地址，在配对页点「连接检查」。看到「后台已响应，当前网址已获允许」后，按下方对应系统的步骤配对。
 
 ## 手机配对流程
 
 ```mermaid
 sequenceDiagram
-  participant PC as 电脑端 (ccremote pair)
-  participant Daemon as ccremote Daemon
-  participant Phone as 手机浏览器 / PWA
-
-  PC->>Daemon: 请求生成一次性配对码（仅本机令牌可调用）
-  Daemon-->>PC: 返回 8 位配对码 & 二维码（5 分钟有效）
-  Phone->>Daemon: 提交配对码
-  Daemon-->>Phone: 签发独立设备令牌（服务端仅存哈希）
-  Phone<<->>Daemon: 携带设备令牌建立 WSS 长连接
+  participant PC as 电脑命令行
+  participant Host as 后台
+  participant Phone as 手机
+  Phone->>Host: 检查当前地址
+  Host-->>Phone: 来源已获允许
+  PC->>Host: ccremote pair
+  Host-->>PC: 8 位配对码与二维码
+  Phone->>Host: 提交配对码和设备名
+  Host-->>Phone: 签发设备令牌
+  Phone->>Host: 连接 /ws 并认证
+  Host-->>Phone: 版本和任务列表
+  PC->>Host: ccremote doctor
+  Host-->>PC: 返回在线设备数
 ```
 
-- **iPhone**：Safari 与主屏幕 PWA 存储隔离。先用 Safari 打开 `public_origin` →「分享 → 添加到主屏幕」→ 从主屏幕打开再输入配对码 → 在「设置」开启通知（需 iOS 16.4+）。
-- **Android**：Chrome 扫码配对 → 菜单选择「安装应用」→ 在「设置」开启通知。
-- **设备管理**：可随时在设置页或命令行吊销设备，连接立即断开；闲置超 `device_idle_days`（默认 30 天，设 `0` 不过期）自动失效。
+### iPhone 主屏幕应用
+
+1. 用 Safari 打开 `public_origin` 根地址，点「分享 → 添加到主屏幕」。
+2. 从主屏幕图标打开应用，再在电脑运行 `ccremote pair`，或在电脑本机网页的「设置 → 配对新设备」点「生成配对码」。
+3. 在主屏幕应用里输入配对码、填写设备名称，点「配对这台设备」。Safari 与主屏幕应用各自保存授权。若已经在 Safari 用掉配对码，重新生成一个给主屏幕应用。iOS 16.4 及以上可从主屏幕应用的设置页开启通知。
+
+### Android
+
+在电脑运行 `ccremote pair`，用手机扫码或用 Chrome 打开根地址并输入配对码。核对设备名，点「配对这台设备」。进入「我的任务」后，可从浏览器菜单安装应用，在设置页开启通知。
+
+### 检查连接
+
+配对后保持页面打开，点「设置 → 连接检查」确认 WebSocket 已连通。在电脑运行 `ccremote doctor`，看到「手机已连通」即可。后台按已授权的在线设备计数，同一设备打开多页只算一次。
+
+## 发送并重开任务
+
+1. 点「开始对话」或右下角「新会话」。选择启动配置，点「浏览…」选择电脑上的项目目录，再点「启动」。引擎要求确认项目时，在原始终端核对目录和选项。[选择配置和记录](profiles.md#在手机上选配置和记录)
+2. 看到「等你回复」后发送 `请只回复连接成功`。「已写入」表示电脑已接收输入。等到「本轮已完成」，核对回复正文。
+3. 关页后从同一入口重新打开，在「最近结果」找到任务并追问。若显示「结果待核实」，展开「核对上次输入」，对照回复或原始终端。已执行就点「已核对」，确认未执行才放回输入框重发。
+
+| 在手机上操作 | 入口 |
+| --- | --- |
+| 查找和切换任务 | 在首页搜索项目、分支或模型。在详情页点顶部标题切换会话。 |
+| 审批和回答 | 展开工具卡查看命令、输出和完整 Diff，选「允许一次」或「拒绝」。提问卡可逐题回答。 |
+| 临时追问 | 点「更多输入工具 → 侧边对话」。Claude Code 的 `/btw` 支持单轮问答，Codex CLI 的 `/side` 支持多轮对话。 |
+| 操作终端 | 点「会话选项 → 原始终端」，可直接向 CLI 输入按键和命令。 |
+| 查看用量 | 在「额度」页按账号查看用量。触限时可等待、切换线路或只接收通知。[额度策略](profiles.md#额度用尽后怎么办) |
+
+## 电脑和手机交接
+
+在项目目录的交互式终端运行 `ccremote run claude` 或 `ccremote run codex`。同一引擎配有多个账号时追加 `--profile 名称`。从源码运行时将 `ccremote` 换成 `node` 加上 `packages/daemon/dist/cli.js` 的绝对路径。
+
+任务由 `ccremote` 托管且仍在运行时，在手机上打开任务，按电脑终端的连接状态交接。
+
+```mermaid
+flowchart TB
+  Attached{"电脑终端仍连接？"}
+  Attached -->|"是"| Take["手机点「接手操作」"]
+  Attached -->|"否"| Direct["直接在手机操作"]
+  Take --> PC["电脑按 Ctrl+G 接回"]
+  Direct --> Attach["电脑用 attach 重连"]
+```
+
+电脑控制时，手机可以阅读任务。接手前若电脑留有半行输入，先在原始终端核对。电脑按 `Ctrl+G` 后，等到「电脑控制中」再输入。此时 `Ctrl+C` 和 `Esc` 交给引擎。
+
+按 `Ctrl+]` 分离终端，后台保留进程。随后按提示执行 `ccremote attach <sid>` 可回到同一进程。
+
+任务已经退出且有引擎记录时，在首页点「恢复」启动新进程。在外部终端独立启动的会话，先退出该会话，再到「新会话 → 恢复最近记录」选择对应记录。[交接和恢复原理](architecture.md#启动交接和恢复)
+
+## 设备管理
+
+每次生成新码都会使旧码失效。8 位字母数字码在 5 分钟内限用一次，错 5 次作废。设备可从设置页或命令行吊销，现有连接立即断开。闲置超过 `device_idle_days`（默认 30 天，`0` 表示长期保留）后重新认证需要新授权。
 
 ```sh
 ccremote devices                 # 查看已配对设备
@@ -83,7 +161,7 @@ ccremote devices revoke <id>     # 吊销指定设备
 
 ## 密码登录（可选，默认关闭）
 
-适合不便每次扫码的场景；公网入口下请使用高强度独立密码（服务端存 scrypt 哈希，连续错 5 次全局锁定 15 分钟，新登录会通知已有设备）：
+在电脑上设置独立密码后，配对页可选「用密码登录」。后台保存 scrypt 哈希，连续错 5 次会全局锁定密码登录 15 分钟。密码登录成功会通知已有设备。关闭密码登录后，已授权设备仍可使用，需要停用时单独吊销。
 
 ```sh
 ccremote password set            # 设置至少 8 位密码，立即生效
@@ -91,15 +169,21 @@ ccremote password status
 ccremote password off            # 关闭（不影响已登录设备）
 ```
 
+## 外观与轻触反馈
+
+在「设置 → 外观与交互」选择跟随系统、浅色或深色。首页右上角也能快速切换明暗。触摸按钮时立即显示按下状态，手势确认为点击后才请求短震动，滑动列表时会取消。只有触屏设备且浏览器提供 `navigator.vibrate` 时才出现「轻触震动」，开关默认打开。实际手感取决于设备、浏览器和系统设置。[设置截图](images/settings.png)
+
 ## 通知推送
 
-触发条件：**需要确认**、**运行超 `long_task_seconds`（默认 60s）完成**、**额度用尽**、**会话出错或意外退出**。同会话同类事件默认 60s 内去重，单个会话可在详情页静音。
+需要审批或回答、额度用尽、执行失败和意外退出时可发送通知。长任务完成通知要求本轮有匹配的完成事件、会话已回到空闲且耗时达到 `notify.long_task_seconds`（默认 60 秒）。同会话同类事件按 `notify.throttle_seconds` 去重，默认间隔 60 秒。单个会话可在详情页静音。
 
-- **Web Push**：手机设置页一键开启；若公司网络受限可在 `config.yaml` 配置 `notify.proxy: http://127.0.0.1:7890`。
-- **飞书机器人**（国内安卓推荐）：群内创建「自定义机器人（签名校验）」，仅发送会话名、状态与跳转链接，不发送提示词或终端内容：
+- **Web Push**　在「设置 → 通知」点「开启这台设备的通知」，允许系统权限，再点「发一条测试通知」。需要通过代理访问推送服务时，在 `config.yaml` 的 `notify` 下配置 `proxy`。
+- **飞书机器人**　在群内创建启用签名校验的自定义机器人，将下方示例合并到 `config.yaml`。任务通知包含会话名、事件摘要和链接。登录与测试通知还可能包含设备名。
 
 ```yaml
 notify:
+  long_task_seconds: 60
+  throttle_seconds: 60
   feishu:
     webhook: { secret: "file:~/.ccremote/secrets/feishu-webhook.txt" }
     secret: { secret: "env:CCREMOTE_FEISHU_SECRET" }
@@ -109,7 +193,15 @@ notify:
 
 | 现象 | 排查方向 |
 |---|---|
-| 一直显示「正在连接电脑」 | 检查隧道是否在线，以及 `config.yaml` 的 `public_origin` 是否与浏览器地址完全一致（日志含 `origin.rejected`） |
-| 打开直接进入配对页 | 设备未配对、已被吊销，或超过闲置天数 |
-| iPhone 无「开启通知」按钮 | 需先添加到主屏幕并从桌面图标打开，且系统 >= iOS 16.4 |
-| 测试通知未收到 | 查看设置页报错；国内网络安卓建议启用飞书机器人 |
+| 根地址打不开，或提示无法联系后台 | 在电脑运行 `ccremote doctor`。先确认进程、端口和本机页面，再核对隧道、域名、手机网络和 HTTPS 证书 |
+| 提示后台拒绝当前网址 | 对照「连接检查」中的地址和 `config.yaml` 的 `public_origin`，包括非默认端口。保存任务后重启后台，点「重新检查」。电脑日志可查 `origin.rejected` |
+| 入口仅返回 HTTP 403 或无法确认来源 | 先运行 `ccremote doctor` 并核对代理访问策略。只有后台明确返回 `reason: origin` 才能确定来源被拒绝 |
+| HTTP 检查通过，一直重连 | 确认代理把 `/ws` 升级请求转给同一后台，再点「重新检查」。连接提示、配对页和设置页均有检查入口 |
+| 配对码过期、已用或已作废 | 在电脑重新运行 `ccremote pair`，输入最新的码 |
+| 设备已被吊销或保存的令牌失效 | 用 `ccremote devices` 核对设备。确认要重新授权后，使用新配对码或已启用的密码登录 |
+| 后台版本已变化 | 先保存草稿，对照 `ccremote --version` 与 `ccremote doctor` 显示的运行版本。后台更新完成后点「手动刷新」 |
+| 发送后提示「结果待核实」 | 对照原始终端与对话记录。已执行时点「已核对」，确认未执行才放回输入框重发 |
+| 页面切到后台后失联 | 回到前台后点「连接检查 → 重新检查」，核对电脑仍在线、隧道和 `/ws` 可用。待同步完成后再操作。 |
+| 点击有变色但没有震动 | 查看「设置 → 外观与交互」是否提供「轻触震动」，核对浏览器支持和系统震动设置。 |
+| iPhone 无法开启通知 | 确认系统为 iOS 16.4 或更高版本，从主屏幕图标打开并完成配对。 |
+| 测试通知未收到 | 查看设置页的渠道报错、系统通知权限和后台到推送服务的网络。网页推送受限时可配置飞书机器人。 |
