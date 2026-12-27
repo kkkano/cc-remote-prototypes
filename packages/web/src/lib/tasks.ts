@@ -98,6 +98,7 @@ export function orderedTasks(sessions: SessionInfo[], read: ReadTurns): SessionI
 
 export function taskTitles(sessions: SessionInfo[]): Map<string, string> {
   const titles = new Map(sessions.map((s) => [s.sid, s.taskTitle || s.title]));
+  if (sessions.length <= 1) return titles;
   for (const suffix of [
     (s: SessionInfo) => [agentLabel(s), s.branch].filter(Boolean).join(' · '),
     (s: SessionInfo) => clock(s.startedAt / 1000),
@@ -105,7 +106,13 @@ export function taskTitles(sessions: SessionInfo[]): Map<string, string> {
     (s: SessionInfo) => s.sid,
   ]) {
     const counts = new Map<string, number>();
-    for (const title of titles.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
+    let hasDuplicate = false;
+    for (const title of titles.values()) {
+      const n = (counts.get(title) ?? 0) + 1;
+      counts.set(title, n);
+      if (n > 1) hasDuplicate = true;
+    }
+    if (!hasDuplicate) break;
     for (const s of sessions) {
       const title = titles.get(s.sid)!;
       if (counts.get(title)! > 1) titles.set(s.sid, `${suffix(s)} · ${title}`);

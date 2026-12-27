@@ -20,7 +20,7 @@ const THEME_OPTIONS: { id: ThemeMode; label: string }[] = [
 
 export function Settings({ onCheck }: { onCheck: () => void }) {
   const st = useConn();
-  const now = useNow();
+  const now = useNow(30_000);
   const theme = useThemeMode();
   const { haptics } = useViewPrefs();
   const [devices, setDevices] = useState<DeviceSummary[] | null>(null);
@@ -255,7 +255,7 @@ function PushPanel({ device }: { device?: DeviceSummary }) {
 
 function PairPanel() {
   const [pair, setPair] = useState<{ code: string; expiresAt: number; url: string; qr: string; publicOrigin: string | null } | null>(null);
-  const now = useNow();
+  const now = useNow(1000, !!pair);
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
 
   const create = () =>

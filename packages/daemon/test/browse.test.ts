@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configDirOf, listConversations, listDirs, listProfileConversations, projectKey } from '../src/ingest/browse.ts';
 import { codexHomeOf } from '../src/launch/codex.ts';
@@ -177,6 +178,49 @@ describe('listConversations', () => {
       [ids[0], '修一下登录'],
     ]);
     expect(list[0]!.updatedAt).toBe(1002000);
+
+    // 文件修改后摘要缓存自动失效并读取新标题
+    writeFileSync(join(dir, `${ids[0]}.jsonl`), [user('第一句'), line({ type: 'custom-title', customTitle: '更新后的标题' })].join('\n'));
+    utimesSync(join(dir, `${ids[0]}.jsonl`), 1010, 1010);
+    const updated = await listConversations(config, cwd);
+    expect(updated[0]).toMatchObject({ id: ids[0], title: '更新后的标题' });
+  });
+
+  it('静态资源按 Accept-Encoding 返回 gzip 压缩体并正确保留原文', async () => {
+    const webDir = tmp();
+    mkdirSync(join(webDir, 'assets'), { recursive: true });
+    const script = 'export const msg = "' + 'ccremote-perf-check-'.repeat(120) + '";\n';
+    writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>ok</title>');
+    writeFileSync(join(webDir, 'assets', 'app-abc123.js'), script);
+    const port = await freePort();
+    const manager = new SessionManager({ port, profiles: [], log: silentLogger });
+    const server = new AppServer({ host: '127.0.0.1', port, manager, token: 'synthetic-static-token', version: 'test', webRoot: webDir, log: silentLogger });
+    await server.listen();
+    try {
+      const gzRes = await fetch(`http://127.0.0.1:${port}/assets/app-abc123.js`, { headers: { 'accept-encoding': 'gzip' } });
+      expect(gzRes.status).toBe(200);
+      expect(gzRes.headers.get('content-encoding')).toBe('gzip');
+      expect(gzRes.headers.get('vary')).toBe('Accept-Encoding');
+      expect(await gzRes.text()).toBe(script);
+      const plainRes = await fetch(`http://127.0.0.1:${port}/assets/app-abc123.js`, { headers: { 'accept-encoding': 'identity' } });
+      expect(plainRes.headers.get('content-encoding')).toBeNull();
+      expect(await plainRes.text()).toBe(script);
+      const rawBuf = await new Promise<Buffer>((resolve, reject) => {
+        import('node:http').then(({ get }) => {
+          get({ hostname: '127.0.0.1', port, path: '/assets/app-abc123.js', headers: { 'accept-encoding': 'gzip' } }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => resolve(Buffer.concat(chunks)));
+            res.on('error', reject);
+          }).on('error', reject);
+        });
+      });
+      expect(rawBuf.length).toBeLessThan(Buffer.byteLength(script) / 4);
+      expect(gunzipSync(rawBuf).toString('utf8')).toBe(script);
+    } finally {
+      await server.close();
+      manager.shutdown();
+    }
   });
 
   it('没有这个项目的记录时返回空列表', async () => {

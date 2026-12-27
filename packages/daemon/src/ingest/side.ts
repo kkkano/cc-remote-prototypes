@@ -252,23 +252,28 @@ export function parseCodexSideViewport(vp: ViewportState): CodexSideScan {
   const fullText = lines.join('\n');
 
   // 1. 按终端显示列宽检测贯穿屏幕的垂直分割线列（避免左侧含中文双宽字符导致 JS 字符串下标错位）
+  // 快速路径：屏幕不含任何竖线分隔符时直接跳过逐字符列宽扫描。
+  const hasDividerChar = fullText.includes('│') || fullText.includes('┃');
   const minCol = Math.max(12, Math.floor(cols * 0.22));
   const maxCol = Math.min(cols - 10, Math.ceil(cols * 0.82));
   const colCounts = new Map<number, number>();
   let nonEmptyCount = 0;
-  for (const line of lines) {
-    if (line.trim()) nonEmptyCount++;
-    let vcol = 0;
-    let i = 0;
-    while (i < line.length) {
-      const cp = line.codePointAt(i)!;
-      const chLen = cp > 0xffff ? 2 : 1;
-      const ch = line.slice(i, i + chLen);
-      if ((ch === '│' || ch === '┃') && vcol >= minCol && vcol <= maxCol) {
-        colCounts.set(vcol, (colCounts.get(vcol) ?? 0) + 1);
+  if (hasDividerChar) {
+    for (const line of lines) {
+      if (line.trim()) nonEmptyCount++;
+      if (!line.includes('│') && !line.includes('┃')) continue;
+      let vcol = 0;
+      let i = 0;
+      while (i < line.length) {
+        const cp = line.codePointAt(i)!;
+        const chLen = cp > 0xffff ? 2 : 1;
+        const ch = line.slice(i, i + chLen);
+        if ((ch === '│' || ch === '┃') && vcol >= minCol && vcol <= maxCol) {
+          colCounts.set(vcol, (colCounts.get(vcol) ?? 0) + 1);
+        }
+        vcol += charCellWidth(cp);
+        i += chLen;
       }
-      vcol += charCellWidth(cp);
-      i += chLen;
     }
   }
 

@@ -1,6 +1,6 @@
 // 对标 Kettu turn-dots + turn-dot-patterns + turn-status：
 // 3x3 狐狸橙色九点阵分相态 Loading 动效、独立计时 TurnClock 与 GPU 流光扫光文字 GlintText。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 
 export type RunningPhase =
   | 'thinking'
@@ -139,7 +139,7 @@ const PATTERNS: Record<RunningPhase, PatternSpec> = {
 
 const CELLS = [0, 1, 2].flatMap((y) => [0, 1, 2].map((x) => [x, y] as const));
 
-export function TurnDots({
+export const TurnDots = memo(function TurnDots({
   phase,
   className = '',
   slower = 1,
@@ -198,7 +198,7 @@ export function TurnDots({
       ))}
     </span>
   );
-}
+});
 
 /** 格式化毫秒耗时：短时展示 0.4s，整秒展示 3s / 1m 4s */
 export function formatElapsed(ms: number, subSecond = false): string {
@@ -211,25 +211,40 @@ export function formatElapsed(ms: number, subSecond = false): string {
   return rem ? `${m}m ${rem}s` : `${m}m`;
 }
 
-/** 独立秒表组件：仅自身每秒 tick，不触发外层对话流重渲染；断网或等待用户确认时可暂停 */
-export function TurnClock({ since, subSecond = false, paused = false }: { since: number; subSecond?: boolean; paused?: boolean }) {
+/** 独立秒表组件：仅自身按需 tick，不触发外层对话流重渲染；页面不可见、断网或等待确认时暂停 */
+export const TurnClock = memo(function TurnClock({ since, subSecond = false, paused = false }: { since: number; subSecond?: boolean; paused?: boolean }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (paused) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      const current = Date.now();
+      const delay = subSecond && current - since < 60_000 ? 250 : 1000;
+      timer = window.setTimeout(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') setNow(Date.now());
+        schedule();
+      }, delay);
+    };
     setNow(Date.now());
-    const interval = subSecond ? 250 : 1000;
-    const t = window.setInterval(() => setNow(Date.now()), interval);
-    return () => clearInterval(t);
+    schedule();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') setNow(Date.now());
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearTimeout(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [since, subSecond, paused]);
   return <span className="ks-clock">{formatElapsed(now - since, subSecond)}</span>;
-}
+});
 
 /** 对标 Kettu ks-status__glint 的 GPU transform-only 扫光文字 */
-export function GlintText({ text, active = true, className = '' }: { text: string; active?: boolean; className?: string }) {
+export const GlintText = memo(function GlintText({ text, active = true, className = '' }: { text: string; active?: boolean; className?: string }) {
   return (
     <span className={`ks-glint-wrap ${className}`.trim()}>
       <span>{text}</span>
       {active && <span className="ks-glint-sweep" data-text={text} aria-hidden="true" />}
     </span>
   );
-}
+});

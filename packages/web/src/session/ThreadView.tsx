@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import type { PendingPrompt, SessionInfo, ThreadItem, TodoItem } from '@ccremote/protocol';
-import { conn, useConn, type ConnStatus } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector, type ConnStatus } from '../lib/conn.ts';
 import { canRespond, hasResult, taskStatus, unread } from '../lib/tasks.ts';
 import {
   AgentMark,
@@ -27,6 +27,9 @@ import {
 import { GlintText, TurnClock, TurnDots, formatElapsed } from './TurnDots.tsx';
 
 const SLOW_START_MS = 5000;
+const INITIAL_TURNS_LIMIT = 30;
+const COLLAPSE_TURNS_THRESHOLD = 36;
+const notifyConn = (level: 'info' | 'warn' | 'error', text: string) => conn.notify(level, text);
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -101,7 +104,7 @@ function latestActiveTodos(items: ThreadItem[]): TodoItem[] | undefined {
   }
 }
 
-function CurrentPlan({ todos }: { todos: TodoItem[] }) {
+const CurrentPlan = memo(function CurrentPlan({ todos }: { todos: TodoItem[] }) {
   const [open, setOpen] = useState(false);
   const done = todos.filter((t) => t.status === 'completed').length;
   const total = todos.length;
@@ -156,9 +159,19 @@ function CurrentPlan({ todos }: { todos: TodoItem[] }) {
       )}
     </div>
   );
-}
+});
 
-function AssistantBlock({ item, resultRef }: { item: Extract<ThreadItem, { kind: 'assistant' }>; resultRef?: Ref<HTMLElement> }) {
+const UserBubble = memo(function UserBubble({ text }: { text: string }) {
+  return (
+    <div className="th-user-row">
+      <div className="th-user-bubble">
+        {text.includes('```') ? <MarkdownView text={text} className="md-user" /> : text}
+      </div>
+    </div>
+  );
+});
+
+const AssistantBlock = memo(function AssistantBlock({ item, resultRef }: { item: Extract<ThreadItem, { kind: 'assistant' }>; resultRef?: Ref<HTMLElement> }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -171,7 +184,7 @@ function AssistantBlock({ item, resultRef }: { item: Extract<ThreadItem, { kind:
   };
   return (
     <article className={`th-assistant${item.streaming ? ' is-streaming' : ''}`}>
-      <MarkdownView text={item.text} streaming={!!item.streaming} onNotify={(level, text) => conn.notify(level, text)} />
+      <MarkdownView text={item.text} streaming={!!item.streaming} onNotify={notifyConn} />
       {!item.streaming && (
         <footer className="th-msg-foot" ref={resultRef}>
           <button type="button" className="th-copy-btn" aria-label="复制回复" onClick={() => void copy()}>
@@ -185,10 +198,10 @@ function AssistantBlock({ item, resultRef }: { item: Extract<ThreadItem, { kind:
       )}
     </article>
   );
-}
+});
 
 /** 复刻 Kettu 内联一体化审批卡片：官方 Logo + 语义标题 + 文件/Diff 或命令 + 横排三按钮（拒绝 / 始终允许 / 黑底允许一次） */
-function InlineApprovalCard({
+const InlineApprovalCard = memo(function InlineApprovalCard({
   sid,
   agent,
   model,
@@ -242,31 +255,36 @@ function InlineApprovalCard({
       </div>}
     </div>
   );
-}
+});
 
-export function ThreadView({
+export const ThreadView = memo(function ThreadView({
   session,
   items,
-  now,
   connStatus = 'open',
   covered,
   onOpenTerminal,
 }: {
   session: SessionInfo;
   items: ThreadItem[];
-  now: number;
   connStatus?: ConnStatus;
   covered: boolean;
   onOpenTerminal?: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const result = useRef<HTMLElement>(null);
-  const st = useConn();
+  const { threadReady, capabilities, control, readTurns } = useConnSelector((s) => ({
+    threadReady: s.threadReady.has(session.sid),
+    capabilities: s.capabilities,
+    control: s.controls[session.sid],
+    readTurns: s.readTurns,
+  }), shallowEqual);
   const stickRef = useRef(true);
   const pinnedTop = useRef(0);
   const [atBottom, setAtBottom] = useState(true);
   const [hasUnread, setHasUnread] = useState(false);
-  const [, setStallTick] = useState(0);
+  const [visibleTurnCount, setVisibleTurnCount] = useState(INITIAL_TURNS_LIMIT);
+  const [slowStart, setSlowStart] = useState(() => session.state === 'starting' && Date.now() - session.startedAt > SLOW_START_MS);
+  const [userStalled, setUserStalled] = useState(false);
 
   const turns = useMemo(() => groupThread(items), [items]);
   const current = useMemo(() => {
@@ -274,23 +292,54 @@ export function ThreadView({
     const since = session.turn?.startedAt ?? session.turnStartedAt;
     return items.slice(start + 1).filter((item) => !since || item.ts >= since);
   }, [items, session.turn?.startedAt, session.turnStartedAt]);
-  const turn = deriveTurnStatus(session, current);
-  const activeTodos = session.state === 'running' ? latestActiveTodos(current) : undefined;
+  const turn = useMemo(() => deriveTurnStatus(session, current), [session, current]);
+  const activeTodos = useMemo(() => (session.state === 'running' ? latestActiveTodos(current) : undefined), [session.state, current]);
   const pendingEnd = useRef<HTMLDivElement>(null);
   const [docked, setDocked] = useState(false);
   const inner = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (session.state !== 'starting') {
+      setSlowStart(false);
+      return;
+    }
+    const elapsed = Date.now() - session.startedAt;
+    if (elapsed > SLOW_START_MS) {
+      setSlowStart(true);
+      return;
+    }
+    setSlowStart(false);
+    const t = window.setTimeout(() => setSlowStart(true), SLOW_START_MS - elapsed + 50);
+    return () => clearTimeout(t);
+  }, [session.state, session.startedAt]);
+
   const lastItem = items[items.length - 1];
   const pendingUserTs = session.state === 'idle' && !session.pending && lastItem?.kind === 'user' ? lastItem.ts : null;
   useEffect(() => {
-    if (pendingUserTs === null) return;
-    const remain = pendingUserTs + 6000 - Date.now();
-    if (remain <= 0 || remain > 6000) return;
-    const t = window.setTimeout(() => setStallTick((n) => n + 1), remain + 50);
-    return () => clearTimeout(t);
+    if (pendingUserTs === null) {
+      setUserStalled(false);
+      return;
+    }
+    const age = Date.now() - pendingUserTs;
+    if (age >= 180_000) {
+      setUserStalled(false);
+      return;
+    }
+    if (age >= 6000) {
+      setUserStalled(true);
+      const t = window.setTimeout(() => setUserStalled(false), 180_000 - age + 50);
+      return () => clearTimeout(t);
+    }
+    setUserStalled(false);
+    const t1 = window.setTimeout(() => setUserStalled(true), 6000 - age + 50);
+    const t2 = window.setTimeout(() => setUserStalled(false), 180_000 - age + 50);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
   }, [pendingUserTs]);
 
-  const updatePosition = () => {
+  const updatePosition = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 8;
@@ -298,20 +347,20 @@ export function ThreadView({
     if (near) pinnedTop.current = el.scrollTop;
     setAtBottom(near);
     if (near) setHasUnread(false);
-  };
+  }, []);
 
-  const scrollToBottom = () => {
+  const scrollToBottom = useCallback(() => {
     const el = scroller.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     updatePosition();
-  };
+  }, [updatePosition]);
 
-  const onScroll = () => {
+  const onScroll = useCallback(() => {
     // 连续缩高时，上次自动贴底的 scroll 事件可能迟于下一次布局、早于 ResizeObserver。
     if (stickRef.current && scroller.current?.scrollTop === pinnedTop.current) return;
     updatePosition();
-  };
+  }, [updatePosition]);
 
   // 只在原先贴底时跟随新消息和软键盘。上滑或手动展开时保留正在阅读的位置。
   useLayoutEffect(() => {
@@ -323,19 +372,18 @@ export function ThreadView({
     observer.observe(root);
     observer.observe(inner.current!);
     return () => observer.disconnect();
-  }, []);
+  }, [scrollToBottom, updatePosition]);
 
   useLayoutEffect(() => {
     if (stickRef.current) scrollToBottom();
     else setHasUnread(true);
-  }, [items, session.pending?.id, session.state]);
+  }, [items, session.pending?.id, session.state, scrollToBottom]);
 
-  const slowStart = session.state === 'starting' && now - session.startedAt > SLOW_START_MS;
   const activeApproval = session.pending?.kind === 'approval' ? session.pending : null;
   const activeQuestion = session.pending?.kind === 'question' ? session.pending : null;
-  const disconnected = connStatus !== 'open' || !st.threadReady.has(session.sid);
-  const supported = canRespond(session, st.capabilities);
-  const actionable = !disconnected && supported && conn.ready(session.sid) && !st.controls[session.sid]?.draft;
+  const disconnected = connStatus !== 'open' || !threadReady;
+  const supported = canRespond(session, capabilities);
+  const actionable = !disconnected && supported && conn.ready(session.sid) && !control?.draft;
   useLayoutEffect(() => {
     const end = pendingEnd.current;
     if (!end) return;
@@ -347,7 +395,7 @@ export function ThreadView({
   }, [session.pending?.id, actionable]);
   const terminalHelp = session.startupPrompt || slowStart || (session.state === 'needs_confirm' && (!supported || disconnected));
   const showResult = hasResult(session) && !session.pending && session.state !== 'starting' && session.state !== 'running';
-  const needsRead = showResult && unread(session, st.readTurns);
+  const needsRead = showResult && unread(session, readTurns);
   const resultInReply = showResult && session.turn?.outcome === 'completed' && lastItem?.kind === 'assistant' && lastItem.phase !== 'commentary' && !lastItem.streaming;
   const resultId = session.turn?.id;
   useEffect(() => {
@@ -372,8 +420,8 @@ export function ThreadView({
   const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion;
   const turnSince = session.turnStartedAt ?? session.lastEventAt;
   const afterSent = lastItem?.kind === 'user';
-  const userAge = pendingUserTs !== null ? Math.max(now, Date.now()) - pendingUserTs : -1;
-  const userStalled = pendingUserTs !== null && userAge >= 6000 && userAge < 180_000;
+  const hiddenTurnCount = turns.length > COLLAPSE_TURNS_THRESHOLD ? Math.max(0, turns.length - visibleTurnCount) : 0;
+  const visibleTurns = hiddenTurnCount > 0 ? turns.slice(hiddenTurnCount) : turns;
   const idleOrErrorNotice =
     !showTurnStatus && !activeApproval && !activeQuestion && session.state !== 'exited'
       ? session.state === 'error' && !showResult
@@ -404,12 +452,25 @@ export function ThreadView({
               <h2>{session.taskTitle || session.title}</h2>
               <p>{session.agent === 'antigravity' && disconnected ? '正在同步桌面记录…'
                 : session.state === 'starting' ? '正在启动…'
-                : st.controls[session.sid]?.mine === false ? '正在等待第一条消息'
+                : control?.mine === false ? '正在等待第一条消息'
                 : session.cwd ? '想在这个项目里做什么？' : '想聊点什么？'}</p>
             </div>
           )}
 
-          {turns.map(({ key, blocks }) => (
+          {hiddenTurnCount > 0 && (
+            <button
+              type="button"
+              className="ks-show-more"
+              onClick={() => {
+                stickRef.current = false;
+                setVisibleTurnCount((n) => n + INITIAL_TURNS_LIMIT);
+              }}
+            >
+              显示更早的 {hiddenTurnCount} 轮对话
+            </button>
+          )}
+
+          {visibleTurns.map(({ key, blocks }) => (
             <section key={key} className="th-turn">
               {blocks.map((block) => {
                 if (block.kind === 'run') {
@@ -422,15 +483,7 @@ export function ThreadView({
                 }
                 const item = block.item;
                 if (item.kind === 'tool') return <StepCard key={item.id} sid={session.sid} item={item} defaultOpen paused={pauseMotion} />;
-                if (item.kind === 'user') {
-                  return (
-                    <div key={item.id} className="th-user-row">
-                      <div className="th-user-bubble">
-                        {item.text.includes('```') ? <MarkdownView text={item.text} className="md-user" /> : item.text}
-                      </div>
-                    </div>
-                  );
-                }
+                if (item.kind === 'user') return <UserBubble key={item.id} text={item.text} />;
                 if (item.kind === 'assistant') return <AssistantBlock key={item.id} item={item} resultRef={resultInReply && item === lastItem ? result : undefined} />;
                 return <div key={item.id} className={`th-notice th-notice-${item.level}`}>{item.text}</div>;
               })}
@@ -548,4 +601,4 @@ export function ThreadView({
       )}
     </div>
   );
-}
+});

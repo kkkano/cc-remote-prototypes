@@ -53,11 +53,34 @@ export function TermComposer({
   const autoShowKeys = view.keys === 'always' || (view.keys === 'auto' && session.state === 'needs_confirm' && choosing);
   const showKeys = !!keys.length && (keysPinned !== null ? keysPinned : autoShowKeys);
 
+  const prevText = useRef('');
+  const prevHeight = useRef(0);
   useEffect(() => {
     const el = ta.current;
     if (!el) return;
+    const prev = prevText.current;
+    prevText.current = text;
+    if (!text) {
+      if (prevHeight.current !== 0) {
+        el.style.height = '';
+        prevHeight.current = 0;
+      }
+      return;
+    }
+    const mayShrink = text.length < prev.length || !text.startsWith(prev);
+    if (!mayShrink) {
+      if (prevHeight.current >= 84) return;
+      const h = Math.min(84, el.scrollHeight);
+      if (h > el.clientHeight) {
+        el.style.height = `${h}px`;
+        prevHeight.current = h;
+      }
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(84, el.scrollHeight)}px`;
+    const h = Math.min(84, el.scrollHeight);
+    el.style.height = `${h}px`;
+    prevHeight.current = h;
   }, [text]);
 
   useEffect(() => {

@@ -1,11 +1,11 @@
 // Kettu 风格内联 Diff 代码卡片：路径头 + 绿增红删统计 + 可折叠展开完整 Diff。
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { DiffBlock } from '@ccremote/protocol';
 import { IconFileEdit } from '../ui/Icons.tsx';
 
 const PREVIEW_LINES = 8;
 
-export function DiffView({
+export const DiffView = memo(function DiffView({
   diff,
   defaultExpanded = false,
   hideHeader = false,
@@ -47,4 +47,4 @@ export function DiffView({
       )}
     </div>
   );
-}
+});

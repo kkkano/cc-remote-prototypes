@@ -5,11 +5,21 @@ export function trackViewport(): void {
   const vv = window.visualViewport;
   if (!vv) return;
   const root = document.documentElement;
+  let lastH = -1;
+  let lastT = -1;
   const apply = () => {
-    root.style.setProperty('--vvh', `${Math.round(vv.height)}px`);
-    root.style.setProperty('--vvt', `${Math.round(vv.offsetTop)}px`);
+    const h = Math.round(vv.height);
+    const t = Math.round(vv.offsetTop);
+    if (h !== lastH) {
+      lastH = h;
+      root.style.setProperty('--vvh', `${h}px`);
+    }
+    if (t !== lastT) {
+      lastT = t;
+      root.style.setProperty('--vvt', `${t}px`);
+    }
   };
-  vv.addEventListener('resize', apply);
-  vv.addEventListener('scroll', apply);
+  vv.addEventListener('resize', apply, { passive: true });
+  vv.addEventListener('scroll', apply, { passive: true });
   apply();
 }

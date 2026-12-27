@@ -52,18 +52,18 @@ export function trackTouchFeedback(): void {
       if (getViewPrefs().haptics) navigator.vibrate?.(9);
       button.click();
     }, 450);
-  }, true);
+  }, { capture: true, passive: true });
   document.addEventListener('pointermove', (event) => {
     if (pressed?.dataset.longPress && Math.hypot(event.clientX - x, event.clientY - y) > 10) cancel();
-  }, true);
-  document.addEventListener('scroll', () => { if (pressed?.dataset.longPress) cancel(); }, true);
+  }, { capture: true, passive: true });
+  document.addEventListener('scroll', () => { if (pressed?.dataset.longPress) cancel(); }, { capture: true, passive: true });
   document.addEventListener('pointerup', (event) => {
     clearTimeout(holdTimer);
     if (!pressed) return;
     // 很快的轻点也留出几帧可见反馈，不延迟业务事件。
     releaseTimer = window.setTimeout(release, Math.max(0, 80 - (event.timeStamp - started)));
-  }, true);
-  document.addEventListener('pointercancel', cancel, true);
+  }, { capture: true, passive: true });
+  document.addEventListener('pointercancel', cancel, { capture: true, passive: true });
   window.addEventListener('blur', cancel);
 
   document.addEventListener('click', (event) => {

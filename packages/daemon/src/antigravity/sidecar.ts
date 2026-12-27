@@ -1,7 +1,7 @@
 // 独立运行在 Antigravity Desktop 的 Sidecar 进程里。桌面注入的环境只在这里使用。
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,33 +33,54 @@ const cliSource = 'CORTEX_TRAJECTORY_SOURCE_CLI';
 type CreateRequest = Extract<ClientMessage, { t: 'antigravity.create' }>['data'];
 type Creation = { operationId: string; projectId: string; id?: string };
 
+function fileStamp(path: string): string {
+  try {
+    const s = statSync(path);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return '';
+  }
+}
+
+type ExclusionsData = { cli: Set<string>; busy: Set<string>; cliProjects: Set<string> };
+const exclusionsCache = new Map<string, { stamp: string; value: ExclusionsData }>();
+
 // ConversationService 的部分版本不提供 source，仅读取本地索引的来源和忙碌标记。
-function exclusions(gemini: string) {
+// 按数据库及 WAL 文件的 mtime/size 缓存，避免每 3 秒重复开关 SQLite 做全表扫描。
+function exclusions(gemini: string): ExclusionsData {
+  const path = join(gemini, 'antigravity', 'conversation_summaries.db');
+  if (!existsSync(path)) return { cli: new Set(), busy: new Set(), cliProjects: new Set() };
+  const stamp = `${fileStamp(path)}|${fileStamp(`${path}-wal`)}|${fileStamp(`${path}-shm`)}`;
+  const cached = exclusionsCache.get(path);
+  if (cached && cached.stamp === stamp) return cached.value;
+
   const cli = new Set<string>();
   const busy = new Set<string>();
   const cliProjects = new Set<string>();
-  const path = join(gemini, 'antigravity', 'conversation_summaries.db');
-  if (existsSync(path)) {
-    const sqlite = process.getBuiltinModule('node:sqlite');
-    if (!sqlite) throw new Error('Antigravity 需要 Node.js 22.13 及以上版本');
-    const db = new sqlite.DatabaseSync(path, { readOnly: true });
-    try {
-      const rows = db.prepare('SELECT conversation_id, project_id, source, not_fully_idle FROM conversation_summaries').all();
-      const desktopProjects = new Set<string>();
-      for (const row of rows) {
-        if (row.source === cliSource) {
-          cli.add(String(row.conversation_id));
-          cliProjects.add(String(row.project_id));
-        } else desktopProjects.add(String(row.project_id));
-        if (row.not_fully_idle) busy.add(String(row.conversation_id));
-      }
-      for (const id of desktopProjects) cliProjects.delete(id);
-    } finally {
-      db.close();
+  const sqlite = process.getBuiltinModule('node:sqlite');
+  if (!sqlite) throw new Error('Antigravity 需要 Node.js 22.13 及以上版本');
+  const db = new sqlite.DatabaseSync(path, { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT conversation_id, project_id, source, not_fully_idle FROM conversation_summaries').all();
+    const desktopProjects = new Set<string>();
+    for (const row of rows) {
+      if (row.source === cliSource) {
+        cli.add(String(row.conversation_id));
+        cliProjects.add(String(row.project_id));
+      } else desktopProjects.add(String(row.project_id));
+      if (row.not_fully_idle) busy.add(String(row.conversation_id));
     }
+    for (const id of desktopProjects) cliProjects.delete(id);
+  } finally {
+    db.close();
   }
-  return { cli, busy, cliProjects };
+  const value = { cli, busy, cliProjects };
+  exclusionsCache.set(path, { stamp, value });
+  return value;
 }
+
+type ParsedProject = { id: string; name: string; cwd: string; sidecar: boolean };
+const projectFileCache = new Map<string, { stamp: string; data: ParsedProject | null }>();
 
 function readProjects(gemini: string, cliProjects: Set<string>): AntigravityInfo['projects'] {
   const dir = join(gemini, 'config', 'projects');
@@ -67,15 +88,31 @@ function readProjects(gemini: string, cliProjects: Set<string>): AntigravityInfo
   const projects: AntigravityInfo['projects'] = [];
   for (const file of readdirSync(dir)) {
     if (!file.endsWith('.json')) continue;
-    try {
-      const project = JSON.parse(readFileSync(join(dir, file), 'utf8'));
-      if (!project.id || project.sidecar || cliProjects.has(project.id)) continue;
-      const resources = project.projectResources?.resources ?? [];
-      const folder = resources.find((r: { folderUri?: string; gitFolder?: { folderUri?: string } }) => r.folderUri || r.gitFolder?.folderUri);
-      const uri = folder?.folderUri ?? folder?.gitFolder?.folderUri;
-      const cwd = uri?.startsWith('file:') ? fileURLToPath(uri) : '';
-      projects.push({ id: project.id, name: project.name || cwd || 'Antigravity', cwd });
-    } catch { /* 单个项目正在保存，下次同步重读 */ }
+    const full = join(dir, file);
+    const stamp = fileStamp(full);
+    if (!stamp) continue;
+    let cached = projectFileCache.get(full);
+    if (!cached || cached.stamp !== stamp) {
+      try {
+        const project = JSON.parse(readFileSync(full, 'utf8'));
+        if (!project.id) {
+          cached = { stamp, data: null };
+        } else {
+          const resources = project.projectResources?.resources ?? [];
+          const folder = resources.find((r: { folderUri?: string; gitFolder?: { folderUri?: string } }) => r.folderUri || r.gitFolder?.folderUri);
+          const uri = folder?.folderUri ?? folder?.gitFolder?.folderUri;
+          const cwd = uri?.startsWith('file:') ? fileURLToPath(uri) : '';
+          cached = { stamp, data: { id: project.id, name: project.name || cwd || 'Antigravity', cwd, sidecar: !!project.sidecar } };
+        }
+        projectFileCache.set(full, cached);
+      } catch {
+        /* 单个项目正在保存，下次同步重读 */
+        continue;
+      }
+    }
+    const item = cached.data;
+    if (!item || item.sidecar || cliProjects.has(item.id)) continue;
+    projects.push({ id: item.id, name: item.name, cwd: item.cwd });
   }
   return projects;
 }

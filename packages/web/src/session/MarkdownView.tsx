@@ -2,7 +2,7 @@
 // 支持流式未闭合语法补全、语法高亮代码块（含自动换行/复制）、现代无竖线表格（含对齐与复制）、
 // GitHub Alerts（[!NOTE]/[!TIP]/[!IMPORTANT]/[!WARNING]/[!CAUTION]）、GFM 任务列表、嵌套列表与 <kbd> 按键胶囊。
 import { Lexer, type Token, type Tokens } from 'marked';
-import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, memo, useCallback, useMemo, useState, type ReactNode } from 'react';
 import {
   IconAlertOctagon,
   IconAlertTriangle,
@@ -109,7 +109,7 @@ function previewKindOf(lang: string, code: string): PreviewKind | null {
   return null;
 }
 
-function CodeBlock({
+const CodeBlock = memo(function CodeBlock({
   lang,
   code,
   incomplete = false,
@@ -127,7 +127,7 @@ function CodeBlock({
   const tokens = useMemo(() => highlightCode(code, lang), [code, lang]);
   const previewKind = !incomplete ? previewKindOf(normLang, code) : null;
 
-  const copy = async () => {
+  const copy = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
@@ -135,27 +135,9 @@ function CodeBlock({
     } catch {
       // 非安全上下文忽略
     }
-  };
+  }, [code]);
 
-  if (isSingleLineShell) {
-    return (
-      <div className="md-cmd-bar">
-        <span className="md-cmd-prompt" aria-hidden="true">$</span>
-        <code className="md-cmd-code mono">
-          {tokens.map((t, i) => (
-            <span key={i} className={t.kind === 'plain' ? undefined : `tok-${t.kind}`}>
-              {t.text}
-            </span>
-          ))}
-        </code>
-        <button type="button" className="md-icon-btn" onClick={() => void copy()} aria-label="复制命令" title="复制命令">
-          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
-        </button>
-      </div>
-    );
-  }
-
-  const renderSourceBlock = (errorLine?: number) => (
+  const renderSourceBlock = useCallback((errorLine?: number) => (
     <div className={`md-code-block${wrap ? ' is-wrap' : ''}`}>
       <div className="md-code-head">
         <span className="md-code-lang">{lang || 'text'}</span>
@@ -193,16 +175,34 @@ function CodeBlock({
         </code>
       </pre>
     </div>
-  );
+  ), [wrap, lang, copy, copied, code, tokens]);
+
+  if (isSingleLineShell) {
+    return (
+      <div className="md-cmd-bar">
+        <span className="md-cmd-prompt" aria-hidden="true">$</span>
+        <code className="md-cmd-code mono">
+          {tokens.map((t, i) => (
+            <span key={i} className={t.kind === 'plain' ? undefined : `tok-${t.kind}`}>
+              {t.text}
+            </span>
+          ))}
+        </code>
+        <button type="button" className="md-icon-btn" onClick={() => void copy()} aria-label="复制命令" title="复制命令">
+          {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+        </button>
+      </div>
+    );
+  }
 
   if (previewKind) {
     return <InlinePreview kind={previewKind} code={code} lang={lang} renderSource={renderSourceBlock} onNotify={onNotify} />;
   }
 
   return renderSourceBlock();
-}
+});
 
-function TableBlock({ token }: { token: Tokens.Table }) {
+const TableBlock = memo(function TableBlock({ token }: { token: Tokens.Table }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -247,7 +247,7 @@ function TableBlock({ token }: { token: Tokens.Table }) {
       </div>
     </div>
   );
-}
+});
 
 /** 安全渲染极少量无害行内 HTML 标签（<kbd> / <br> / <sub> / <sup>），其余回退纯文本 */
 function renderInlineHtml(raw: string, key: number): ReactNode {
@@ -480,7 +480,28 @@ function renderBlockTokens(
   return out;
 }
 
-export function MarkdownView({
+const MD_LEX_CACHE_MAX = 160;
+const MD_LEX_CACHE_LIMIT = 65_536;
+const mdLexCache = new Map<string, Token[]>();
+
+function lexCached(text: string): Token[] {
+  if (text.length > MD_LEX_CACHE_LIMIT) return Lexer.lex(text.replace(/\r\n/g, '\n'), { gfm: true, breaks: true });
+  const hit = mdLexCache.get(text);
+  if (hit) {
+    mdLexCache.delete(text);
+    mdLexCache.set(text, hit);
+    return hit;
+  }
+  const tokens = Lexer.lex(text.replace(/\r\n/g, '\n'), { gfm: true, breaks: true });
+  if (mdLexCache.size >= MD_LEX_CACHE_MAX) {
+    const oldest = mdLexCache.keys().next().value;
+    if (oldest !== undefined) mdLexCache.delete(oldest);
+  }
+  mdLexCache.set(text, tokens);
+  return tokens;
+}
+
+export const MarkdownView = memo(function MarkdownView({
   text,
   streaming = false,
   className,
@@ -492,14 +513,20 @@ export function MarkdownView({
   onNotify?: (level: 'info' | 'warn' | 'error', text: string) => void;
 }) {
   const { tokens, trailingUnclosed } = useMemo(() => {
-    const unclosed = streaming && hasUnclosedFence(text);
-    const prepared = streaming ? stabilizeStreamingMarkdown(text) : text.replace(/\r\n/g, '\n');
+    if (!streaming) return { tokens: lexCached(text), trailingUnclosed: false };
+    const unclosed = hasUnclosedFence(text);
+    const prepared = stabilizeStreamingMarkdown(text);
     return { tokens: Lexer.lex(prepared, { gfm: true, breaks: true }), trailingUnclosed: unclosed };
   }, [text, streaming]);
 
+  const rendered = useMemo(
+    () => renderBlockTokens(tokens, trailingUnclosed, onNotify),
+    [tokens, trailingUnclosed, onNotify],
+  );
+
   return (
     <div className={className ? `md ${className}` : 'md'} data-streaming={streaming ? '' : undefined}>
-      {renderBlockTokens(tokens, trailingUnclosed, onNotify)}
+      {rendered}
     </div>
   );
-}
+});

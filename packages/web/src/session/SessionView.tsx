@@ -1,7 +1,7 @@
 // 会话详情页：结构化对话流、内联审批和原始终端。
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import type { LimitInfo, LimitStrategy, SessionInfo } from '@ccremote/protocol';
-import { conn, useConn } from '../lib/conn.ts';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { LimitInfo, LimitStrategy, SessionInfo, ThreadItem } from '@ccremote/protocol';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { isInteractiveSlashCommand } from '../lib/commands.ts';
 import { attentionCount, canRespond, currentSessions, orderedTasks, taskGroup, taskStatus, taskTitles, unread } from '../lib/tasks.ts';
 import { limitPlanText } from '../lib/limit.ts';
@@ -20,10 +20,26 @@ import { ThreadView } from './ThreadView.tsx';
 const TerminalPane = lazy(() => import('./TerminalPane.tsx').then((m) => ({ default: m.TerminalPane })));
 
 const TYPING_RELEASE_MS = 200;
+const EMPTY_ITEMS: ThreadItem[] = [];
 
 export function SessionView({ session }: { session: SessionInfo }) {
-  const st = useConn();
-  const now = useNow();
+  const sid = session.sid;
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    capabilities: s.capabilities,
+    sessions: s.sessions,
+    hidden: s.hidden,
+    opened: s.opened,
+    profiles: s.profiles,
+    quotaGroups: s.quotaGroups,
+    quotas: s.quotas,
+    commands: s.commands,
+    control: s.controls[sid],
+    items: s.threads[sid] ?? EMPTY_ITEMS,
+    side: s.sides[sid],
+    threadReady: s.threadReady.has(sid),
+    termReady: s.termReady.has(sid),
+  }), shallowEqual);
   const view = useViewPrefs();
   const desktop = session.agent === 'antigravity';
   const [viewMode, setViewMode] = useState<SessionViewMode>(desktop ? 'thread' : location.hash === `#/s/${session.sid}/term` ? 'term' : view.defaultView);
@@ -38,15 +54,14 @@ export function SessionView({ session }: { session: SessionInfo }) {
   const [sideExpanded, setSideExpanded] = useState(true);
   const [taking, setTaking] = useState(false);
 
-  const onSlashSent = (value: string) => {
-    if (viewMode === 'thread' && isInteractiveSlashCommand(value)) {
+  const onSlashSent = useCallback((value: string) => {
+    if (isInteractiveSlashCommand(value)) {
       setTermHint(value.trim());
-      setViewMode('term');
+      setViewMode((cur) => (cur === 'thread' ? 'term' : cur));
     }
-  };
+  }, []);
 
-  const sid = session.sid;
-  const control = st.controls[sid];
+  const control = st.control;
   const observing = control?.mine === false;
   const editing = !!control?.draft && control.mine;
   useEffect(() => {
@@ -70,10 +85,16 @@ export function SessionView({ session }: { session: SessionInfo }) {
       setTaking(false);
     }
   };
-  const items = st.threads[sid] ?? [];
-  const side = st.sides[sid];
-  const profile = desktop ? undefined : st.profiles.find((p) => p.name === session.profile);
-  const activeQuotaGroups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id));
+  const items = st.items;
+  const side = st.side;
+  const profile = useMemo(
+    () => (desktop ? undefined : st.profiles.find((p) => p.name === session.profile)),
+    [desktop, st.profiles, session.profile],
+  );
+  const activeQuotaGroups = useMemo(
+    () => (desktop ? [] : st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id))),
+    [desktop, st.quotaGroups, st.profiles],
+  );
 
   // 当后台推送侧边打开或新增侧边消息时，自动展示侧边面板（支持切换会话重置）
   const prevSideCount = useRef(0);
@@ -98,20 +119,31 @@ export function SessionView({ session }: { session: SessionInfo }) {
     prevSideOpen.current = isOpen;
   }, [side?.open, side?.messages.length]);
 
-  const count = attentionCount(st.sessions);
-  const recent = currentSessions(st, now, sid);
-  const titles = taskTitles(recent);
+  const count = useMemo(() => attentionCount(st.sessions), [st.sessions]);
+  const recent = useMemo(() => currentSessions(st, Date.now(), sid), [st.sessions, st.hidden, st.opened, sid]);
+  const titles = useMemo(() => taskTitles(recent), [recent]);
   const project = [session.taskTitle && session.title, session.branch].filter(Boolean).join(' · ');
 
   // 始终订阅结构化对话流；仅在切到原始终端时才在 TerminalPane 挂载 xterm 并订阅终端字节流
   useEffect(() => conn.attachThread(sid), [sid]);
 
   const typingTimer = useRef<number | undefined>(undefined);
-  const onTyping = (on: boolean) => {
+  const onTyping = useCallback((on: boolean) => {
     clearTimeout(typingTimer.current);
     if (on) setTyping(true);
     else typingTimer.current = window.setTimeout(() => setTyping(false), TYPING_RELEASE_MS);
-  };
+  }, []);
+  const onOpenTerminal = useCallback(() => {
+    setTermHint(null);
+    setViewMode('term');
+  }, []);
+  const onCommands = useCallback(() => setPanel(true), []);
+  const onOpenModel = useCallback(() => setModelOpen(true), []);
+  const onOpenSide = useCallback(() => {
+    setSideVisible(true);
+    setSideExpanded(true);
+  }, []);
+  const onDismissSide = useCallback(() => setSideVisible(false), []);
 
   const activeApproval = session.pending?.kind === 'approval' && canRespond(session, st.capabilities);
 
@@ -161,7 +193,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
           {observing ? (
             <>
               <span>{control.owner === 'terminal' ? '电脑操作中' : control.owner ? '其他设备操作中' : '等待接手'} · 只读</span>
-              <button type="button" disabled={taking || !st.threadReady.has(sid) || !conn.synced(sid)} onClick={() => void take()}>{taking ? '接手中…' : '接手操作'}</button>
+              <button type="button" disabled={taking || !st.threadReady || !conn.synced(sid)} onClick={() => void take()}>{taking ? '接手中…' : '接手操作'}</button>
             </>
           ) : editing ? (
             <>
@@ -170,15 +202,15 @@ export function SessionView({ session }: { session: SessionInfo }) {
                 <button type="button" onClick={() => setViewMode('term')}>查看输入</button>
               ) : (
                 <>
-                  <button type="button" className="secondary" disabled={!st.termReady.has(sid)} onClick={() => conn.send('term.input', { sid, data: '\x15' })}>清行 Ctrl+U</button>
-                  <button type="button" disabled={!st.termReady.has(sid)} onClick={() => conn.send('term.input', { sid, data: '\r' })}>回车</button>
+                  <button type="button" className="secondary" disabled={!st.termReady} onClick={() => conn.send('term.input', { sid, data: '\x15' })}>清行 Ctrl+U</button>
+                  <button type="button" disabled={!st.termReady} onClick={() => conn.send('term.input', { sid, data: '\r' })}>回车</button>
                 </>
               )}
             </>
           ) : <span>本机操作中 · 电脑可按 Ctrl+G 接回</span>}
         </div>
       )}
-      <LimitBar session={session} now={now} />
+      {session.state === 'limited' && session.limit && <LimitBar session={session} limit={session.limit} />}
 
       {viewMode === 'term' ? (
         <>
@@ -232,13 +264,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
         <ThreadView
           session={session}
           items={items}
-          now={now}
           connStatus={st.status}
           covered={switcher || menu || modelOpen || panel || (!observing && sideVisible && sideExpanded)}
-          onOpenTerminal={desktop ? undefined : () => {
-            setTermHint(null);
-            setViewMode('term');
-          }}
+          onOpenTerminal={desktop ? undefined : onOpenTerminal}
         />
       )}
 
@@ -262,7 +290,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
             editing={editing}
             side={side}
             choosing={termChoosing}
-            onCommands={() => setPanel(true)}
+            onCommands={onCommands}
             onSlashSent={onSlashSent}
             onTyping={onTyping}
           />
@@ -274,21 +302,17 @@ export function SessionView({ session }: { session: SessionInfo }) {
               visible={sideVisible}
               expanded={sideExpanded}
               onExpanded={setSideExpanded}
-              onDismiss={() => setSideVisible(false)}
+              onDismiss={onDismissSide}
             />}
             <Composer
               session={session}
               profile={profile}
               threadItems={items}
-              quotaGroups={desktop ? [] : activeQuotaGroups}
+              quotaGroups={activeQuotaGroups}
               quotas={st.quotas}
-              now={now}
-              onCommands={() => setPanel(true)}
-              onOpenModel={() => setModelOpen(true)}
-              onOpenSide={desktop ? undefined : () => {
-                setSideVisible(true);
-                setSideExpanded(true);
-              }}
+              onCommands={onCommands}
+              onOpenModel={onOpenModel}
+              onOpenSide={desktop ? undefined : onOpenSide}
               sideActive={sideVisible || !!side?.open}
               onSlashSent={onSlashSent}
               onTyping={onTyping}
@@ -303,7 +327,6 @@ export function SessionView({ session }: { session: SessionInfo }) {
         <SessionSwitcherSheet
           sessions={recent}
           currentSid={session.sid}
-          now={now}
           onPick={(targetSid) => {
             setSwitcher(false);
             if (targetSid !== session.sid) location.hash = `#/s/${targetSid}`;
@@ -331,19 +354,18 @@ export function SessionView({ session }: { session: SessionInfo }) {
 function SessionSwitcherSheet({
   sessions,
   currentSid,
-  now,
   onPick,
   onClose,
 }: {
   sessions: SessionInfo[];
   currentSid: string;
-  now: number;
   onPick: (sid: string) => void;
   onClose: () => void;
 }) {
-  const { readTurns } = useConn();
-  const titles = taskTitles(sessions);
-  const sorted = orderedTasks(sessions, readTurns).filter((s) => !s.interrupted);
+  const readTurns = useConnSelector((s) => s.readTurns);
+  const now = useNow(30_000);
+  const titles = useMemo(() => taskTitles(sessions), [sessions]);
+  const sorted = useMemo(() => orderedTasks(sessions, readTurns).filter((s) => !s.interrupted), [sessions, readTurns]);
 
   return (
     <Sheet title="切换最近会话" onClose={onClose}>
@@ -536,10 +558,9 @@ const STRATEGIES: { id: LimitStrategy; label: (l: LimitInfo) => string }[] = [
 ];
 
 /** 额度用尽：倒计时 + 接下来会怎样 + 改策略 / 取消 */
-function LimitBar({ session, now }: { session: SessionInfo; now: number }) {
+function LimitBar({ session, limit: l }: { session: SessionInfo; limit: LimitInfo }) {
   const [busy, setBusy] = useState(false);
-  const l = session.limit;
-  if (session.state !== 'limited' || !l) return null;
+  const now = useNow(1000);
   const at = l.resetsAt;
   const call = async (t: 'limit.policy' | 'limit.cancel', data: object) => {
     setBusy(true);

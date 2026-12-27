@@ -1,9 +1,10 @@
 // 对话输入：上方编辑正文，下方工具栏可添加附件、切换模型和查看用量。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo, ThreadItem } from '@ccremote/protocol';
 import { composeCmd, effortCmd } from '../lib/commands.ts';
 import { conn } from '../lib/conn.ts';
 import { loadHistory, pushHistory } from '../lib/store.ts';
+import { useNow } from '../lib/time.ts';
 import { DesktopModelMark } from '../ui/DesktopModel.tsx';
 import { DesktopUsageCard, useDesktopComposer } from './DesktopComposer.tsx';
 import { useInputDraft } from './InputDraft.tsx';
@@ -127,13 +128,85 @@ function DualQuotaRing({ five, seven, size = 16 }: { five: number | null; seven:
   );
 }
 
-export function Composer({
+function QuotaPopover({
+  quotaGroups,
+  quotas,
+  currentGroupId,
+  onClose,
+}: {
+  quotaGroups: QuotaGroupInfo[];
+  quotas: Record<string, QuotaSnapshot>;
+  currentGroupId?: string;
+  onClose: () => void;
+}) {
+  const now = useNow(30_000);
+  return (
+    <div className="k-pop k-quota-card" role="dialog" aria-label="实时用量配额">
+      <div className="k-pop-head">
+        <b>用量</b>
+        <span>5h / 7d 实时配额</span>
+      </div>
+      <div className="k-quota-rows">
+        {quotaGroups.length > 0 ? (
+          quotaGroups.map((g) => {
+            const q = quotas[g.id];
+            const isCurrent = g.id === currentGroupId;
+            const five = q?.fiveHour ?? null;
+            const seven = q?.sevenDay ?? null;
+            return (
+              <div key={g.id} className={`k-quota-row${isCurrent ? ' current' : ''}`}>
+                <DualQuotaRing
+                  five={five ? five.usedPercentage : null}
+                  seven={seven ? seven.usedPercentage : null}
+                  size={34}
+                />
+                <div className="k-quota-info">
+                  <div className="k-quota-name-line">
+                    <b className="truncate">{g.label}</b>
+                    {isCurrent && <span className="k-cur-pill">当前</span>}
+                  </div>
+                  {five || seven ? (
+                    <div className="k-quota-metrics">
+                      {five && (
+                        <div className="k-quota-metric">
+                          <span className={`k-qdot tone-${quotaTone(five.usedPercentage)}`} />
+                          <span>5h {Math.round(five.usedPercentage)}%</span>
+                          <span className="k-quota-reset">{formatResetCountdown(five.resetsAt, now)}</span>
+                        </div>
+                      )}
+                      {seven && (
+                        <div className="k-quota-metric">
+                          <span className={`k-qdot tone-${quotaTone(seven.usedPercentage)}`} />
+                          <span>7d {Math.round(seven.usedPercentage)}%</span>
+                          <span className="k-quota-reset">{formatResetCountdown(seven.resetsAt, now)}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="k-quota-none">暂无额度数据</div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        ) : (
+          <div className="k-quota-none">当前配置未返回账号窗口配额</div>
+        )}
+      </div>
+      <a className="k-pop-foot-link" href="#/quotas" onClick={onClose}>
+        <span>查看完整用量</span>
+        <span aria-hidden="true">→</span>
+      </a>
+    </div>
+  );
+}
+
+export const Composer = memo(function Composer({
   session,
   profile,
   threadItems,
   quotaGroups,
   quotas,
-  now,
   onCommands,
   onOpenModel,
   onOpenSide,
@@ -148,7 +221,6 @@ export function Composer({
   threadItems: ThreadItem[];
   quotaGroups: QuotaGroupInfo[];
   quotas: Record<string, QuotaSnapshot>;
-  now: number;
   onCommands?: () => void;
   onOpenModel?: () => void;
   onOpenSide?: () => void;
@@ -177,11 +249,35 @@ export function Composer({
     void loadHistory().then((list) => (history.current = { list, i: -1 }));
   }, [sid]);
 
+  const prevText = useRef('');
+  const prevHeight = useRef(0);
   useEffect(() => {
     const el = ta.current;
     if (!el) return;
+    const prev = prevText.current;
+    prevText.current = text;
+    if (!text) {
+      if (prevHeight.current !== 0) {
+        el.style.height = '';
+        prevHeight.current = 0;
+      }
+      return;
+    }
+    // 持续追加打字时跳过先缩回 auto 的强制重排；仅删除/替换可能变矮时重新测量。
+    const mayShrink = text.length < prev.length || !text.startsWith(prev);
+    if (!mayShrink) {
+      if (prevHeight.current >= 140) return;
+      const h = Math.min(el.scrollHeight, 140);
+      if (h > el.clientHeight) {
+        el.style.height = `${h}px`;
+        prevHeight.current = h;
+      }
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    const h = Math.min(el.scrollHeight, 140);
+    el.style.height = `${h}px`;
+    prevHeight.current = h;
   }, [text]);
 
   useEffect(() => {
@@ -447,67 +543,12 @@ export function Composer({
         {/* 浮层 3：「用量」双环浮层（展示各账号分组的 5h/7d 双同心进度环、占用百分比与重置倒计时） */}
         {popover === 'quota' && desktop && <DesktopUsageCard usage={desktop.usage} />}
         {popover === 'quota' && !desktop && (
-          <div className="k-pop k-quota-card" role="dialog" aria-label="实时用量配额">
-            <div className="k-pop-head">
-              <b>用量</b>
-              <span>5h / 7d 实时配额</span>
-            </div>
-            <div className="k-quota-rows">
-              {quotaGroups.length > 0 ? (
-                quotaGroups.map((g) => {
-                  const q = quotas[g.id];
-                  const isCurrent = g.id === currentGroupId;
-                  const five = q?.fiveHour ?? null;
-                  const seven = q?.sevenDay ?? null;
-                  return (
-                    <div key={g.id} className={`k-quota-row${isCurrent ? ' current' : ''}`}>
-                      <DualQuotaRing
-                        five={five ? five.usedPercentage : null}
-                        seven={seven ? seven.usedPercentage : null}
-                        size={34}
-                      />
-                      <div className="k-quota-info">
-                        <div className="k-quota-name-line">
-                          <b className="truncate">{g.label}</b>
-                          {isCurrent && <span className="k-cur-pill">当前</span>}
-                        </div>
-                        {five || seven ? (
-                          <div className="k-quota-metrics">
-                            {five && (
-                              <div className="k-quota-metric">
-                                <span className={`k-qdot tone-${quotaTone(five.usedPercentage)}`} />
-                                <span>5h {Math.round(five.usedPercentage)}%</span>
-                                <span className="k-quota-reset">{formatResetCountdown(five.resetsAt, now)}</span>
-                              </div>
-                            )}
-                            {seven && (
-                              <div className="k-quota-metric">
-                                <span className={`k-qdot tone-${quotaTone(seven.usedPercentage)}`} />
-                                <span>7d {Math.round(seven.usedPercentage)}%</span>
-                                <span className="k-quota-reset">{formatResetCountdown(seven.resetsAt, now)}</span>
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="k-quota-none">暂无额度数据</div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
-              ) : (
-                <div className="k-quota-none">当前配置未返回账号窗口配额</div>
-              )}
-            </div>
-            <a
-              className="k-pop-foot-link"
-              href="#/quotas"
-              onClick={() => setPopover(null)}
-            >
-              <span>查看完整用量</span>
-              <span aria-hidden="true">→</span>
-            </a>
-          </div>
+          <QuotaPopover
+            quotaGroups={quotaGroups}
+            quotas={quotas}
+            currentGroupId={currentGroupId}
+            onClose={() => setPopover(null)}
+          />
         )}
 
         {/* 浮层 4：「上下文与统计」浮层（展示上下文占比进度条、消息/工具步骤计数、模型信息与一键压缩入口） */}
@@ -709,4 +750,4 @@ export function Composer({
     </form>
   );
   return <>{form}{desktop?.sheet}</>;
-}
+});

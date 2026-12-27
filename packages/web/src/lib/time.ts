@@ -1,13 +1,25 @@
 // 倒计时和相对时间。所有时间戳：秒级的来自 statusLine（resets_at、expires_at），毫秒级的来自后台程序。
 import { useEffect, useState } from 'react';
 
-/** 每秒刷新一次的当前时间（毫秒）。 */
-export function useNow(intervalMs = 1000): number {
+/** 按指定周期刷新当前时间（毫秒）；禁用或页面不可见时暂停，回到前台立即同步。 */
+export function useNow(intervalMs = 1000, enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), intervalMs);
-    return () => clearInterval(t);
-  }, [intervalMs]);
+    if (!enabled) return;
+    const tick = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') setNow(Date.now());
+    };
+    tick();
+    const t = setInterval(tick, intervalMs);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') setNow(Date.now());
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(t);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [intervalMs, enabled]);
   return now;
 }
 

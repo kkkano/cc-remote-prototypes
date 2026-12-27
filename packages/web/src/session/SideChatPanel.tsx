@@ -1,7 +1,7 @@
 // 方案 A 独立悬浮可折叠侧边对话面板：
 // - Claude Code：单次临时旁路问答（底层 /btw），实时流式 Markdown 展示回答，答完自动收起终端浮层且保留面板记录；
 // - Codex CLI：可持续多轮官方侧边会话（底层 /side + Ctrl+X 焦点/收起/关闭控制），支持持续追问与随时折叠回主对话。
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { SessionInfo, SideChatState, SideMessage } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import {
@@ -50,7 +50,7 @@ function SideAssistantItem({ msg }: { msg: SideMessage }) {
   );
 }
 
-export function SideChatPanel({
+export const SideChatPanel = memo(function SideChatPanel({
   session,
   side,
   visible,
@@ -86,11 +86,34 @@ export function SideChatPanel({
     if (el && expanded) el.scrollTop = el.scrollHeight;
   }, [expanded, messages.length, lastLen, busy]);
 
+  const prevText = useRef('');
+  const prevHeight = useRef(0);
   useEffect(() => {
     const el = taRef.current;
     if (!el) return;
+    const prev = prevText.current;
+    prevText.current = text;
+    if (!text) {
+      if (prevHeight.current !== 0) {
+        el.style.height = '';
+        prevHeight.current = 0;
+      }
+      return;
+    }
+    const mayShrink = text.length < prev.length || !text.startsWith(prev);
+    if (!mayShrink && prevHeight.current >= 96) return;
+    if (!mayShrink) {
+      const h = Math.min(96, el.scrollHeight);
+      if (h > el.clientHeight) {
+        el.style.height = `${h}px`;
+        prevHeight.current = h;
+      }
+      return;
+    }
     el.style.height = 'auto';
-    el.style.height = `${Math.min(96, el.scrollHeight)}px`;
+    const h = Math.min(96, el.scrollHeight);
+    el.style.height = `${h}px`;
+    prevHeight.current = h;
   }, [text, expanded]);
 
   if (!visible) return null;
@@ -301,4 +324,4 @@ export function SideChatPanel({
       </section>
     </div>
   );
-}
+});

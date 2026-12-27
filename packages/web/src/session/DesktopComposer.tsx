@@ -3,7 +3,7 @@ import type { AntigravityUsage, SessionInfo } from '@ccremote/protocol';
 import { DESKTOP_TEXT_LIMIT, validDesktopModel } from '@ccremote/protocol/antigravity';
 import { NewSessionSheet } from '../home/NewSessionSheet.tsx';
 import { desktopEffortLabels, desktopModelInfo, desktopOperationId, saveDesktopModel, selectedDesktopModel } from '../lib/antigravity.ts';
-import { conn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { DesktopModelSheet } from '../ui/DesktopModel.tsx';
 
 const commands = [
@@ -34,17 +34,24 @@ export function useDesktopComposer(
   show: (kind: 'quota' | 'context' | 'commands' | null) => void,
 ) {
   const { sid } = session;
-  const [selected, setSelected] = useState(() => session.agent === 'antigravity' ? selectedDesktopModel(sid) : undefined);
+  const isDesktop = session.agent === 'antigravity';
+  const [selected, setSelected] = useState(() => isDesktop ? selectedDesktopModel(sid) : undefined);
   const [panel, setPanel] = useState<Panel | null>(null);
   const [highlight, setHighlight] = useState(0);
   const menu = useRef<HTMLDivElement>(null);
-  if (session.agent !== 'antigravity') return;
+  const desktopState = useConnSelector((s) => (isDesktop ? {
+    usage: s.desktopUsage[sid],
+    antigravity: s.antigravity,
+    status: s.status,
+    threadReady: s.threadReady.has(sid),
+    profiles: s.profiles,
+  } : null), shallowEqual);
+  if (!isDesktop || !desktopState) return;
 
-  const st = conn.state;
-  const usage = st.desktopUsage[sid];
+  const { usage, antigravity, status, threadReady, profiles } = desktopState;
   const current = desktopModelInfo(selected ?? usage?.model);
-  const capabilities = st.antigravity?.capabilities;
-  const synced = st.status === 'open' && st.threadReady.has(sid) && st.antigravity?.status === 'online';
+  const capabilities = antigravity?.capabilities;
+  const synced = status === 'open' && threadReady && antigravity?.status === 'online';
   const command = parseCommand(text);
   const choices = command?.name === 'help'
     ? [{ name: 'help', label: '查看全部命令' }]
@@ -148,7 +155,7 @@ export function useDesktopComposer(
       </div>
     ),
     sheet: panel === 'new'
-      ? <NewSessionSheet profiles={st.profiles} desktopDefaults={{ projectId: session.desktopProjectId, model: selected }} onClose={() => setPanel(null)} />
+      ? <NewSessionSheet profiles={profiles} desktopDefaults={{ projectId: session.desktopProjectId, model: selected }} onClose={() => setPanel(null)} />
       : panel && <DesktopModelSheet effort={panel === 'effort'} value={selected} recent={usage?.model} onChange={pickModel} onClose={() => setPanel(null)} />,
   };
 }

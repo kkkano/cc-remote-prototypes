@@ -1094,6 +1094,13 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
     } else if (patch.state && patch.state !== 'running' && patch.state !== 'needs_confirm' && e.info.turnStartedAt != null && patch.turnStartedAt === undefined) {
       patch.turnStartedAt = null;
     }
+    // 剔除与现有值完全相等的冗余字段，避免无意义广播与状态写盘。
+    let changed = false;
+    for (const key of Object.keys(patch) as (keyof SessionInfo)[]) {
+      if (Object.is(e.info[key], patch[key])) delete patch[key];
+      else changed = true;
+    }
+    if (!changed) return;
     Object.assign(e.info, patch);
     // 监听者在事件里又改了会话（如续跑计划随状态补全）时，排在当前事件之后发出，
     // 否则后面的监听者（发给手机的）会先发新补丁、再发旧补丁，手机上留下旧值

@@ -2,7 +2,7 @@
 // - 三重隔离：DOMParser 白名单清洗 + iframe sandbox=""（不透明源、禁脚本/表单/弹窗）+ 严格内联 CSP 禁外联资源。
 // - 成品无框融入正文，桌面 hover/focus 或移动端触控按需显露「⋯ 更多 / ⛶ 放大」操作条。
 // - 支持源码切换、并排对比、复制源码、SVG 复制为图片、下载文件与全屏缩放拖拽弹窗；失败时自动退回源码与报错。
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { IconCheck, IconCode, IconCopy, IconDownload, IconMaximize, IconMore, IconX } from '../ui/Icons.tsx';
 
 export type PreviewKind = 'svg' | 'html';
@@ -249,7 +249,7 @@ async function copySvgAsPng(markup: string, width = 800, height = 500): Promise<
   }
 }
 
-export function InlinePreview({
+export const InlinePreview = memo(function InlinePreview({
   kind,
   code,
   lang,
@@ -604,4 +604,4 @@ export function InlinePreview({
       )}
     </>
   );
-}
+});

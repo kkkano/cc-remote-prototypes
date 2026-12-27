@@ -206,15 +206,32 @@ function highlightGeneric(code: string, lang: 'js' | 'py' | 'sh' | 'cfamily' | '
   return out;
 }
 
-/** 对代码块分词（超大块降级纯文本以保持移动端 60fps 流畅） */
+const HIGHLIGHT_CACHE_MAX = 160;
+const highlightCache = new Map<string, SyntaxToken[]>();
+
+/** 对代码块分词（超大块降级纯文本，并缓存近期结果以保持移动端 60fps 流畅） */
 export function highlightCode(code: string, lang: string): SyntaxToken[] {
   if (!code || code.length > 16_000) return [{ kind: 'plain', text: code }];
   const norm = normalizeLang(lang);
   if (norm === 'plain') return [{ kind: 'plain', text: code }];
-  if (norm === 'diff') return highlightDiff(code);
-  if (norm === 'json') return highlightJson(code);
-  if (norm === 'yaml') return highlightYaml(code);
-  if (norm === 'xml') return highlightXml(code);
-  if (norm === 'css') return highlightCss(code);
-  return highlightGeneric(code, norm as 'js' | 'py' | 'sh' | 'cfamily' | 'sql');
+  const key = `${norm}\0${code}`;
+  const cached = highlightCache.get(key);
+  if (cached) {
+    highlightCache.delete(key);
+    highlightCache.set(key, cached);
+    return cached;
+  }
+  let tokens: SyntaxToken[];
+  if (norm === 'diff') tokens = highlightDiff(code);
+  else if (norm === 'json') tokens = highlightJson(code);
+  else if (norm === 'yaml') tokens = highlightYaml(code);
+  else if (norm === 'xml') tokens = highlightXml(code);
+  else if (norm === 'css') tokens = highlightCss(code);
+  else tokens = highlightGeneric(code, norm as 'js' | 'py' | 'sh' | 'cfamily' | 'sql');
+  if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
+    const oldest = highlightCache.keys().next().value;
+    if (oldest !== undefined) highlightCache.delete(oldest);
+  }
+  highlightCache.set(key, tokens);
+  return tokens;
 }

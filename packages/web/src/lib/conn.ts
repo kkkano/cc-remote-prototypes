@@ -1,11 +1,60 @@
 // WebSocket 连接：认证、断线重连（带 lastSeq 补发）、心跳、会话与额度状态。
 // 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
-import { useSyncExternalStore } from 'react';
+import { useRef, useSyncExternalStore } from 'react';
 import type { AntigravityInfo, AntigravityUsage, ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionControl, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
 import { kvDel, kvGet, kvSet } from './store.ts';
 import { hasResult, hiddenSnapshot, shouldReveal, taskGroup, type HiddenSessions, type ReadTurns } from './tasks.ts';
+
+/** 比较服务端下发的纯 JSON 数据，未变化时复用旧对象引用避免触发无关子树重渲染。 */
+function sameData(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameData(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const ka = Object.keys(oa);
+  const kb = Object.keys(ob);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(ob, k) || !sameData(oa[k], ob[k])) return false;
+  }
+  return true;
+}
+
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const ka = Object.keys(oa);
+  const kb = Object.keys(ob);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(ob, k) || !Object.is(oa[k], ob[k])) return false;
+  }
+  return true;
+}
+
+function reuseSessions(prev: SessionInfo[], next: SessionInfo[]): SessionInfo[] {
+  if (!prev.length && !next.length) return prev;
+  const byId = new Map<string, SessionInfo>();
+  for (const s of prev) byId.set(s.sid, s);
+  let sameArray = prev.length === next.length;
+  const merged = next.map((s, i) => {
+    const old = byId.get(s.sid);
+    const chosen = old && sameData(old, s) ? old : s;
+    if (sameArray && prev[i] !== chosen) sameArray = false;
+    return chosen;
+  });
+  return sameArray ? prev : merged;
+}
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -68,6 +117,7 @@ export class Conn {
   private listeners = new Set<() => void>();
   private sinks = new Map<string, TermSink>();
   private threadSubs = new Set<string>();
+  private threadIndex = new Map<string, Map<string, number>>();
   private lastSeq = new Map<string, number>();
   private pending = new Map<string, { resolve: (sid?: string) => void; reject: (e: Error) => void }>();
   private sidePending = new Set<string>();
@@ -120,6 +170,14 @@ export class Conn {
   }
 
   private set(patch: Partial<ConnState>): void {
+    let changed = false;
+    for (const k of Object.keys(patch) as (keyof ConnState)[]) {
+      if (!Object.is(this.state[k], patch[k])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
     this.state = { ...this.state, ...patch };
     for (const l of this.listeners) l();
   }
@@ -167,6 +225,7 @@ export class Conn {
 
   private clearDevice(): void {
     this.threadSubs.clear();
+    this.threadIndex.clear();
     this.sinks.clear();
     this.lastSeq.clear();
     this.set({ authFailure: undefined, device: null, push: null, sessions: [], antigravity: undefined, threads: {}, desktopUsage: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, hidden: {}, opened: new Set(), capabilities: [], serverVersion: null, refreshRequired: false });
@@ -299,19 +358,21 @@ export class Conn {
     void kvSet(`read:${device.id}:${task}`, turnId);
   }
 
-  private syncReadTurns(sessions: SessionInfo[]): void {
+  private computeReadTurns(sessions: SessionInfo[]): ReadTurns {
     const device = this.state.device?.id;
-    if (!device) return;
+    if (!device) return this.state.readTurns;
     const tasks = (list: SessionInfo[]) => new Set(list.filter((s) => s.agent !== 'antigravity').map((s) => s.taskId ?? s.sid));
     const before = tasks(this.state.sessions);
     const current = tasks(sessions);
-    const readTurns = { ...this.state.readTurns };
+    let readTurns: ReadTurns = this.state.readTurns;
     for (const task of before) {
       if (current.has(task)) continue;
-      delete readTurns[task];
+      if (task in readTurns) {
+        if (readTurns === this.state.readTurns) readTurns = { ...readTurns };
+        delete readTurns[task];
+      }
       void kvDel(`read:${device}:${task}`);
     }
-    this.set({ readTurns });
     for (const task of current) {
       if (before.has(task)) continue;
       void kvGet<string>(`read:${device}:${task}`).then((turn) => {
@@ -319,31 +380,64 @@ export class Conn {
         if (this.state.sessions.some((s) => (s.taskId ?? s.sid) === task)) this.set({ readTurns: { ...this.state.readTurns, [task]: turn } });
       });
     }
+    return readTurns;
   }
 
-  private replaceSessions(sessions: SessionInfo[]): void {
-    this.syncReadTurns(sessions);
+  private replaceSessions(rawSessions: SessionInfo[], extra: Partial<ConnState> = {}): void {
+    const sessions = reuseSessions(this.state.sessions, rawSessions);
+    const readTurns = this.computeReadTurns(sessions);
     const ids = new Set(sessions.map((s) => s.sid));
-    const threads = { ...this.state.threads };
-    const desktopUsage = { ...this.state.desktopUsage };
-    const sides = { ...this.state.sides };
-    const controls = { ...this.state.controls };
-    const threadReady = new Set(this.state.threadReady);
-    const termReady = new Set(this.state.termReady);
-    for (const sid of new Set([...Object.keys(threads), ...Object.keys(sides), ...Object.keys(controls), ...this.threadSubs, ...this.sinks.keys()])) {
+    const patch: Partial<ConnState> = { ...extra, sessions, readTurns, hidden: this.syncHidden(sessions) };
+    if ('antigravity' in extra && sameData(this.state.antigravity, extra.antigravity)) {
+      patch.antigravity = this.state.antigravity;
+    }
+
+    let threads = this.state.threads;
+    let desktopUsage = this.state.desktopUsage;
+    let sides = this.state.sides;
+    let controls = this.state.controls;
+    let threadReady = this.state.threadReady;
+    let termReady = this.state.termReady;
+
+    for (const sid of new Set([...Object.keys(threads), ...Object.keys(desktopUsage), ...Object.keys(sides), ...Object.keys(controls), ...this.threadSubs, ...this.sinks.keys()])) {
       if (ids.has(sid)) continue;
-      delete threads[sid];
-      delete desktopUsage[sid];
-      delete sides[sid];
-      delete controls[sid];
+      if (sid in threads) {
+        if (threads === this.state.threads) threads = { ...threads };
+        delete threads[sid];
+      }
+      if (sid in desktopUsage) {
+        if (desktopUsage === this.state.desktopUsage) desktopUsage = { ...desktopUsage };
+        delete desktopUsage[sid];
+      }
+      if (sid in sides) {
+        if (sides === this.state.sides) sides = { ...sides };
+        delete sides[sid];
+      }
+      if (sid in controls) {
+        if (controls === this.state.controls) controls = { ...controls };
+        delete controls[sid];
+      }
+      if (threadReady.has(sid)) {
+        if (threadReady === this.state.threadReady) threadReady = new Set(threadReady);
+        threadReady.delete(sid);
+      }
+      if (termReady.has(sid)) {
+        if (termReady === this.state.termReady) termReady = new Set(termReady);
+        termReady.delete(sid);
+      }
       this.threadSubs.delete(sid);
+      this.threadIndex.delete(sid);
       this.sinks.delete(sid);
       this.lastSeq.delete(sid);
       this.catchingUp.delete(sid);
-      threadReady.delete(sid);
-      termReady.delete(sid);
     }
-    this.set({ sessions, hidden: this.syncHidden(sessions), threads, desktopUsage, sides, controls, threadReady, termReady });
+    if (threads !== this.state.threads) patch.threads = threads;
+    if (desktopUsage !== this.state.desktopUsage) patch.desktopUsage = desktopUsage;
+    if (sides !== this.state.sides) patch.sides = sides;
+    if (controls !== this.state.controls) patch.controls = controls;
+    if (threadReady !== this.state.threadReady) patch.threadReady = threadReady;
+    if (termReady !== this.state.termReady) patch.termReady = termReady;
+    this.set(patch);
   }
 
   private onMessage(m: ServerMessage): void {
@@ -360,53 +454,94 @@ export class Conn {
       }
       case 'sessions':
         clearTimeout(this.handshake);
-        this.replaceSessions(m.data.list);
-        return this.set({ status: 'open', antigravity: m.data.antigravity });
+        return this.replaceSessions(m.data.list, { status: 'open', antigravity: m.data.antigravity });
       case 'commands':
+        if (sameData(this.state.commands, m.data.list)) return;
         return this.set({ commands: m.data.list });
       case 'session': {
-        const sessions = this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s));
-        if (m.data.patch.taskId) this.syncReadTurns(sessions);
-        return this.set({ sessions, hidden: this.state.hidden[m.data.sid] ? this.syncHidden(sessions) : this.state.hidden });
+        let changed = false;
+        const sessions = this.state.sessions.map((s) => {
+          if (s.sid !== m.data.sid) return s;
+          const next = { ...s, ...m.data.patch };
+          if (sameData(s, next)) return s;
+          changed = true;
+          return next;
+        });
+        if (!changed) return;
+        const readTurns = m.data.patch.taskId ? this.computeReadTurns(sessions) : this.state.readTurns;
+        return this.set({ sessions, readTurns, hidden: this.state.hidden[m.data.sid] ? this.syncHidden(sessions) : this.state.hidden });
       }
       case 'session.removed':
         return this.replaceSessions(this.state.sessions.filter((s) => s.sid !== m.data.sid));
       case 'control': {
+        const prev = this.state.controls[m.data.sid];
+        if (m.data.lease || m.data.draft) {
+          if (sameData(prev, m.data)) return;
+          return this.set({ controls: { ...this.state.controls, [m.data.sid]: m.data } });
+        }
+        if (!prev) return;
         const controls = { ...this.state.controls };
-        if (m.data.lease || m.data.draft) controls[m.data.sid] = m.data;
-        else delete controls[m.data.sid];
+        delete controls[m.data.sid];
         return this.set({ controls });
       }
       case 'quota':
+        if (sameData(this.state.quotas[m.data.group], m.data)) return;
         return this.set({ quotas: { ...this.state.quotas, [m.data.group]: m.data } });
-      case 'thread.snapshot':
+      case 'thread.snapshot': {
         if (!this.threadSubs.has(m.data.sid)) return;
+        const idx = new Map<string, number>();
+        m.data.items.forEach((it, i) => idx.set(it.id, i));
+        this.threadIndex.set(m.data.sid, idx);
+        const threadReady = this.state.threadReady.has(m.data.sid)
+          ? this.state.threadReady
+          : new Set(this.state.threadReady).add(m.data.sid);
+        const prevUsage = this.state.desktopUsage[m.data.sid];
+        const usageChanged = !sameData(prevUsage, m.data.desktopUsage);
         return this.set({
-          threadReady: new Set(this.state.threadReady).add(m.data.sid),
+          threadReady,
           threads: { ...this.state.threads, [m.data.sid]: m.data.items },
-          desktopUsage: { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage },
+          ...(usageChanged ? { desktopUsage: { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage } } : {}),
         });
+      }
       case 'side.state':
         if (!this.threadSubs.has(m.data.sid) && !this.sinks.has(m.data.sid)) return;
+        if (sameData(this.state.sides[m.data.sid], m.data.side)) return;
         return this.set({ sides: { ...this.state.sides, [m.data.sid]: m.data.side } });
       case 'thread.upsert': {
         if (!this.threadSubs.has(m.data.sid) || !this.state.threadReady.has(m.data.sid)) return;
-        const cur = this.state.threads[m.data.sid] ?? [];
-        const next = cur.slice();
-        const indexById = new Map<string, number>();
-        next.forEach((it, idx) => indexById.set(it.id, idx));
-        for (const item of m.data.items) {
-          const idx = indexById.get(item.id);
-          if (idx !== undefined) next[idx] = item;
-          else {
-            indexById.set(item.id, next.length);
-            next.push(item);
+        const hasItems = m.data.items.length > 0;
+        const usageChanged = m.data.desktopUsage !== undefined && !sameData(this.state.desktopUsage[m.data.sid], m.data.desktopUsage);
+        if (!hasItems && !usageChanged) return;
+        const patch: Partial<ConnState> = {};
+        if (hasItems) {
+          const cur = this.state.threads[m.data.sid] ?? [];
+          let indexById = this.threadIndex.get(m.data.sid);
+          if (!indexById || indexById.size !== cur.length) {
+            indexById = new Map<string, number>();
+            cur.forEach((it, idx) => indexById!.set(it.id, idx));
+            this.threadIndex.set(m.data.sid, indexById);
           }
+          const next = cur.slice();
+          let itemsChanged = false;
+          for (const item of m.data.items) {
+            const idx = indexById.get(item.id);
+            if (idx !== undefined) {
+              if (!sameData(next[idx], item)) {
+                next[idx] = item;
+                itemsChanged = true;
+              }
+            } else {
+              indexById.set(item.id, next.length);
+              next.push(item);
+              itemsChanged = true;
+            }
+          }
+          if (itemsChanged) patch.threads = { ...this.state.threads, [m.data.sid]: next };
         }
-        return this.set({
-          threads: { ...this.state.threads, [m.data.sid]: next },
-          ...(m.data.desktopUsage && { desktopUsage: { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage } }),
-        });
+        if (usageChanged) {
+          patch.desktopUsage = { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage };
+        }
+        return this.set(patch);
       }
       case 'term.snapshot':
         if (!this.sinks.has(m.data.sid) || m.data.seq < (this.lastSeq.get(m.data.sid) ?? 0)) return;
@@ -705,4 +840,16 @@ export const conn = new Conn(captureToken());
 
 export function useConn(): ConnState {
   return useSyncExternalStore(conn.subscribe, () => conn.state);
+}
+
+/** 按需订阅连接状态切片，避免无关会话或字段变更引发整棵组件树重渲染。 */
+export function useConnSelector<T>(selector: (state: ConnState) => T, equal: (a: T, b: T) => boolean = Object.is): T {
+  const cache = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+  const getSnapshot = () => {
+    const next = selector(conn.state);
+    if (cache.current.has && equal(cache.current.value, next)) return cache.current.value;
+    cache.current = { has: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(conn.subscribe, getSnapshot, getSnapshot);
 }

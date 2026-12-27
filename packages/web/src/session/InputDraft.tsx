@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from 'react';
 import type { SessionInfo } from '@ccremote/protocol';
-import { conn, Unconfirmed } from '../lib/conn.ts';
+import { conn, Unconfirmed, useConnSelector } from '../lib/conn.ts';
 import { draftKey, kvDel, kvGet, kvSet } from '../lib/store.ts';
 
 type Review = { text: string; reason: string };
@@ -8,6 +8,7 @@ type Review = { text: string; reason: string };
 /** 当前草稿和待核实的上一条输入分开保存，迟到的回执不会改写新草稿。 */
 export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
   const sid = session.sid;
+  const ready = useConnSelector(() => conn.ready(sid));
   const key = mode === 'thread' ? draftKey(sid) : `term:${draftKey(sid)}`;
   const reviewKey = `review:${conn.state.device?.id}:${key}`;
   const [text, updateText] = useState('');
@@ -120,5 +121,5 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
       <button type="button" onClick={clearReview}>已核对</button>
     </details>
   ) : (sending || feedback) && <div className="input-feedback" aria-live="polite">{sending ? '正在写入…' : feedback}</div>;
-  return { text, setText, submitText, status, composition, composing, canSend: loaded && !sending && !review && conn.ready(sid) };
+  return { text, setText, submitText, status, composition, composing, canSend: loaded && !sending && !review && ready };
 }

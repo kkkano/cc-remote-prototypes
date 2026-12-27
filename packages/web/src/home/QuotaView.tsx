@@ -1,6 +1,6 @@
 // 独立额度页（#/quotas）：按账号展示 5 小时 / 7 天额度环形仪表与当前受限会话状态。
-import { useState } from 'react';
-import { useConn } from '../lib/conn.ts';
+import { useMemo, useState } from 'react';
+import { shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { limitPlanText } from '../lib/limit.ts';
 import { clock, hms, useNow } from '../lib/time.ts';
 import { AgentMark } from '../ui/Icons.tsx';
@@ -10,13 +10,21 @@ import { NewSessionSheet } from './NewSessionSheet.tsx';
 import { attentionCount, orderedTasks, taskTitles } from '../lib/tasks.ts';
 
 export function QuotaView() {
-  const st = useConn();
-  const now = useNow();
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    profiles: s.profiles,
+    quotaGroups: s.quotaGroups,
+    quotas: s.quotas,
+    sessions: s.sessions,
+    readTurns: s.readTurns,
+  }), shallowEqual);
   const [sheet, setSheet] = useState(false);
 
-  const groups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id));
-  const titles = taskTitles(st.sessions);
-  const limited = orderedTasks(st.sessions, st.readTurns).filter((s) => s.state === 'limited');
+  const groups = useMemo(() => st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id)), [st.quotaGroups, st.profiles]);
+  const titles = useMemo(() => taskTitles(st.sessions), [st.sessions]);
+  const limited = useMemo(() => orderedTasks(st.sessions, st.readTurns).filter((s) => s.state === 'limited'), [st.sessions, st.readTurns]);
+  const hasCountdown = limited.some((s) => !!s.limit?.resetsAt);
+  const now = useNow(hasCountdown ? 1000 : 30_000);
 
   return (
     <div className="home kettu-home">

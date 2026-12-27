@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { DesktopStatus } from '../home/DesktopStatus.tsx';
 import { Home } from '../home/Home.tsx';
 import { QuotaView } from '../home/QuotaView.tsx';
 import { PairView, codeFromHash } from '../pair/PairView.tsx';
 import { Settings } from '../settings/Settings.tsx';
 import { SessionView } from '../session/SessionView.tsx';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { IconX } from '../ui/Icons.tsx';
 import { ConnectionCheck } from './ConnectionCheck.tsx';
 
@@ -32,12 +32,20 @@ const STATUS_TEXT = {
 } as const;
 
 export function App() {
-  const st = useConn();
   const hash = useHashRoute();
   const [checking, setChecking] = useState(false);
-  const check = () => setChecking(true);
+  const check = useCallback(() => setChecking(true), []);
   const m = /^#\/s\/([A-Za-z0-9_-]+)/.exec(hash);
-  const session = m ? st.sessions.find((s) => s.sid === m[1]) : undefined;
+  const routeSid = m?.[1];
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    serverVersion: s.serverVersion,
+    refreshRequired: s.refreshRequired,
+    notices: s.notices,
+    antigravityStatus: s.antigravity?.status,
+    session: routeSid ? s.sessions.find((x) => x.sid === routeSid) : undefined,
+  }), shallowEqual);
+  const session = st.session;
   // 后台程序重启时中断的会话没有终端可看，回到首页操作。
   useEffect(() => {
     if (session?.interrupted) location.hash = '#/';
@@ -54,9 +62,9 @@ export function App() {
   ) : m ? (
     session ? (
       <SessionView key={session.sid} session={session} />
-    ) : m[1]?.startsWith('ag_') && st.antigravity && st.antigravity.status !== 'online' ? (
+    ) : routeSid?.startsWith('ag_') && st.antigravityStatus && st.antigravityStatus !== 'online' ? (
       <div className="empty">
-        <DesktopStatus status={st.antigravity.status} />
+        <DesktopStatus status={st.antigravityStatus} />
         <a href={hash.endsWith('/history') ? '#/history' : '#/'}>返回会话列表</a>
       </div>
     ) : st.status === 'open' ? (

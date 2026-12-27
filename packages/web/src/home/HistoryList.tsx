@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ConversationSummary, ProfileSummary, SessionInfo } from '@ccremote/protocol';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { matchesSession, taskStatus } from '../lib/tasks.ts';
 import { ago, useNow } from '../lib/time.ts';
 import { AgentMark, IconCheck, IconChevronDown, IconChevronRight, IconFolder, IconHistory, IconRefresh } from '../ui/Icons.tsx';
@@ -14,6 +14,7 @@ type DesktopEntry = Omit<ConversationSummary, 'agent'> & { key: string; agent: '
 type HistoryResult = { list: HistoryEntry[]; failed: string[] };
 
 const DESKTOP = '@antigravity';
+const HISTORY_PAGE_SIZE = 80;
 
 // 配置名由用户定义，保留单个 @ 前缀给桌面项目。
 function profileValue(name: string) {
@@ -52,7 +53,12 @@ function activeSession(record: HistoryEntry, sessions: SessionInfo[]) {
 }
 
 export function HistoryList({ query }: { query: string }) {
-  const { status, profiles, sessions, antigravity } = useConn();
+  const { status, profiles, sessions, antigravity } = useConnSelector((s) => ({
+    status: s.status,
+    profiles: s.profiles,
+    sessions: s.sessions,
+    antigravity: s.antigravity,
+  }), shallowEqual);
   const connected = status === 'open';
   const now = useNow(60_000);
   const [history, setHistory] = useState<HistoryResult | null>(null);
@@ -61,6 +67,11 @@ export function HistoryList({ query }: { query: string }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [choosing, setChoosing] = useState<HistoryEntry | null>(null);
   const [busy, setBusy] = useState('');
+  const [limit, setLimit] = useState(HISTORY_PAGE_SIZE);
+
+  useEffect(() => {
+    setLimit(HISTORY_PAGE_SIZE);
+  }, [query, filter]);
 
   useEffect(() => {
     setChoosing(null);
@@ -97,29 +108,36 @@ export function HistoryList({ query }: { query: string }) {
     }
   };
 
+  const selected = useMemo(() => profiles.find((p) => profileValue(p.name) === filter), [profiles, filter]);
+  const desktopOnly = !!antigravity && filter.startsWith(DESKTOP);
+  const project = useMemo(() => antigravity?.projects.find((p) => `${DESKTOP}/${p.id}` === filter), [antigravity?.projects, filter]);
+  const loading = !desktopOnly && profiles.length > 0 && !history;
+  const failed = useMemo(
+    () => (desktopOnly ? [] : history?.failed.filter((name) => !selected || selected.name === name) ?? []),
+    [desktopOnly, history?.failed, selected],
+  );
+  const { visible, hasTerminalHistory } = useMemo(() => {
+    const list: (HistoryEntry | DesktopEntry)[] = desktopOnly ? [] : history?.list.filter((item) =>
+      (!selected || item.profiles.includes(selected)) && (!query || matchesConversation(item, query))) ?? [];
+    const terminal = list.length > 0;
+    if (!selected) {
+      for (const session of sessions) {
+        if (session.agent !== 'antigravity' || !session.agentSessionId) continue;
+        if (project && session.desktopProjectId !== project.id) continue;
+        if (!matchesSession(session, query)) continue;
+        list.push({
+          key: session.sid, agent: 'antigravity', id: session.agentSessionId, session,
+          title: session.taskTitle || session.title, cwd: session.cwd, updatedAt: session.lastEventAt,
+        });
+      }
+    }
+    list.sort((a, b) => b.updatedAt - a.updatedAt);
+    return { visible: list, hasTerminalHistory: terminal };
+  }, [desktopOnly, history?.list, selected, query, sessions, project]);
+  const shown = visible.length > limit ? visible.slice(0, limit) : visible;
+
   if (!connected) return <p className="empty" role="status">等待连接电脑…</p>;
   if (!profiles.length && !antigravity) return <p className="empty">请先在电脑上配置 Claude Code 或 Codex CLI。</p>;
-
-  const selected = profiles.find((p) => profileValue(p.name) === filter);
-  const desktopOnly = !!antigravity && filter.startsWith(DESKTOP);
-  const project = antigravity?.projects.find((p) => `${DESKTOP}/${p.id}` === filter);
-  const loading = !desktopOnly && profiles.length > 0 && !history;
-  const failed = desktopOnly ? [] : history?.failed.filter((name) => !selected || selected.name === name) ?? [];
-  const visible: (HistoryEntry | DesktopEntry)[] = desktopOnly ? [] : history?.list.filter((item) =>
-    (!selected || item.profiles.includes(selected)) && (!query || matchesConversation(item, query))) ?? [];
-  const hasTerminalHistory = visible.length > 0;
-  if (!selected) {
-    for (const session of sessions) {
-      if (session.agent !== 'antigravity' || !session.agentSessionId) continue;
-      if (project && session.desktopProjectId !== project.id) continue;
-      if (!matchesSession(session, query)) continue;
-      visible.push({
-        key: session.sid, agent: 'antigravity', id: session.agentSessionId, session,
-        title: session.taskTitle || session.title, cwd: session.cwd, updatedAt: session.lastEventAt,
-      });
-    }
-  }
-  visible.sort((a, b) => b.updatedAt - a.updatedAt);
   const all = antigravity ? '全部会话' : '全部配置';
   const filterLabel = antigravity ? '筛选启动配置或桌面项目' : '筛选启动配置';
   const chooseFilter = (key: string) => {
@@ -172,7 +190,7 @@ export function HistoryList({ query }: { query: string }) {
         <>
           {hasTerminalHistory && <p className="resume-note" role="note">若 Claude Code 或 Codex 会话仍在电脑的独立终端运行，请先退出再继续。</p>}
           <ul className="task-list">
-            {visible.map((record) => {
+            {shown.map((record) => {
               const desktop = record.agent === 'antigravity';
               const active = desktop ? record.session : activeSession(record, sessions);
               const profile = selected ?? (!desktop && record.profiles.length === 1 ? record.profiles[0] : undefined);
@@ -207,6 +225,11 @@ export function HistoryList({ query }: { query: string }) {
               );
             })}
           </ul>
+          {visible.length > shown.length && (
+            <button type="button" className="other-all" onClick={() => setLimit((n) => n + HISTORY_PAGE_SIZE)}>
+              显示更多历史会话（剩余 {visible.length - shown.length} 条）
+            </button>
+          )}
         </>
       )}
       {choosing && (

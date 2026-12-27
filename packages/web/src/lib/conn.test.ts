@@ -254,4 +254,40 @@ describe('升级重连', () => {
     sockets[2]!.receive('session.removed', { sid: 'two' });
     expect(c.state.readTurns).toEqual({});
   });
+
+  it('全量 sessions 同步合并为单次通知，并复用未变更会话与容器引用', async () => {
+    const { c, first } = await setup();
+    first.receive('hello', { serverVersion: '0.1.0', capabilities: [], profiles: [], quotaGroups: [], device: { id: 'phone' }, push: null });
+    let notifications = 0;
+    const unsub = c.subscribe(() => { notifications++; });
+    const s1 = { sid: 'one', title: '项目 A', state: 'idle', lastEventAt: 100 };
+    const s2 = { sid: 'two', title: '项目 B', state: 'running', lastEventAt: 200 };
+    const ag = { status: 'online', projects: [{ id: 'p1', name: '周报', cwd: '/w' }] };
+    first.receive('sessions', { list: [s1, s2], antigravity: ag });
+    expect(notifications).toBe(1);
+    const snapSessions = c.state.sessions;
+    const snapThreads = c.state.threads;
+    const snapControls = c.state.controls;
+    const snapReady = c.state.threadReady;
+    const snapAg = c.state.antigravity;
+
+    // 重复收到内容相同的 sessions 快照：不触发重渲染，全部引用不变
+    first.receive('sessions', { list: [{ ...s1 }, { ...s2 }], antigravity: { status: 'online', projects: [{ id: 'p1', name: '周报', cwd: '/w' }] } });
+    expect(notifications).toBe(1);
+    expect(c.state.sessions).toBe(snapSessions);
+    expect(c.state.threads).toBe(snapThreads);
+    expect(c.state.controls).toBe(snapControls);
+    expect(c.state.threadReady).toBe(snapReady);
+    expect(c.state.antigravity).toBe(snapAg);
+
+    // 仅 s2 更新时：只通知 1 次，s1 复用原对象引用，无关容器引用保持不变
+    first.receive('sessions', { list: [{ ...s1 }, { ...s2, state: 'idle', lastEventAt: 300 }], antigravity: ag });
+    expect(notifications).toBe(2);
+    expect(c.state.sessions[0]).toBe(snapSessions[0]);
+    expect(c.state.sessions[1]).not.toBe(snapSessions[1]);
+    expect(c.state.threads).toBe(snapThreads);
+    expect(c.state.controls).toBe(snapControls);
+    expect(c.state.threadReady).toBe(snapReady);
+    unsub();
+  });
 });

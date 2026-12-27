@@ -3,6 +3,7 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { extname, join, normalize, sep } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
@@ -57,6 +58,9 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
 };
+
+const COMPRESSIBLE_EXT = new Set(['.html', '.js', '.css', '.json', '.webmanifest', '.svg']);
+const MAX_STATIC_CACHE = 48;
 
 const MAX_BODY = 256 * 1024;
 /** 一条命令回车之后、下一条开始之前的间隔 */
@@ -142,6 +146,8 @@ export class AppServer {
   private readonly mobileOrigin: string | null;
   readonly devices: DeviceStore;
   private readonly warnedOrigins = new Set<string>();
+  /** 带内容哈希的静态构建产物 gzip 缓存，避免移动端重复压缩与读盘 */
+  private readonly staticCache = new Map<string, { raw: Buffer; gzip: Buffer }>();
   /** 归属按 WebSocket 区分，同一个本机令牌的两个窗口也分别接手。 */
   private readonly controls = new Map<string, { owner: Client | null; lease?: number; draft: boolean }>();
   private nextLease = 0;
@@ -365,7 +371,7 @@ export class AppServer {
 
     if (p.startsWith('/api/') || p.startsWith('/internal/')) return json(res, 404, { error: 'not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method' });
-    return this.serveStatic(p, res);
+    return this.serveStatic(p, req, res);
   }
 
   private async readJson(req: IncomingMessage, max = 8 * 1024): Promise<unknown> {
@@ -514,7 +520,7 @@ export class AppServer {
     }
   }
 
-  private serveStatic(pathname: string, res: ServerResponse): void {
+  private serveStatic(pathname: string, req: IncomingMessage, res: ServerResponse): void {
     const root = this.o.webRoot;
     if (!root) {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('ccremote 正在运行，但没有找到网页构建产物（先运行 pnpm build）。');
@@ -531,18 +537,47 @@ export class AppServer {
     let target = inside && existsSync(file) && statSync(file).isFile() ? file : join(root, 'index.html');
     if (!existsSync(target)) target = join(root, 'index.html');
     const ext = extname(target);
+    const immutable = target.includes(`${sep}assets${sep}`);
     const headers: Record<string, string> = { 'content-type': MIME[ext] ?? 'application/octet-stream', 'x-content-type-options': 'nosniff' };
-    headers['cache-control'] = target.includes(`${sep}assets${sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache';
+    headers['cache-control'] = immutable ? 'public, max-age=31536000, immutable' : 'no-cache';
     if (ext === '.html') {
       headers['content-security-policy'] = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:";
-      res.writeHead(200, headers).end(readFileSync(target));
+    }
+    const acceptsGzip = COMPRESSIBLE_EXT.has(ext) && /\bgzip\b/i.test(String(req.headers['accept-encoding'] ?? ''));
+    if (COMPRESSIBLE_EXT.has(ext)) {
+      headers.vary = 'Accept-Encoding';
+      let entry = immutable ? this.staticCache.get(target) : undefined;
+      if (!entry) {
+        const raw = readFileSync(target);
+        const gzip = raw.length >= 1024 ? gzipSync(raw, { level: 6 }) : raw;
+        entry = { raw, gzip };
+        if (immutable) {
+          if (this.staticCache.size >= MAX_STATIC_CACHE) {
+            const first = this.staticCache.keys().next().value;
+            if (first !== undefined) this.staticCache.delete(first);
+          }
+          this.staticCache.set(target, entry);
+        }
+      }
+      const useGzip = acceptsGzip && entry.gzip !== entry.raw && entry.gzip.length < entry.raw.length;
+      const body = useGzip ? entry.gzip : entry.raw;
+      if (useGzip) headers['content-encoding'] = 'gzip';
+      headers['content-length'] = String(body.length);
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') res.end();
+      else res.end(body);
       return;
     }
     res.writeHead(200, headers);
-    createReadStream(target).pipe(res);
+    if (req.method === 'HEAD') res.end();
+    else createReadStream(target).pipe(res);
   }
 
   // ---------------- WebSocket ----------------
+
+  private sendRaw(c: Client, payload: string): void {
+    if (c.ws.readyState === c.ws.OPEN) c.ws.send(payload);
+  }
 
   private send(c: Client, m: ServerMessage): void {
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(m));
@@ -561,7 +596,12 @@ export class AppServer {
   }
 
   private broadcast(m: ServerMessage): void {
-    for (const c of this.clients) if (c.authed) this.send(c, m);
+    let payload: string | undefined;
+    for (const c of this.clients) {
+      if (!c.authed || c.ws.readyState !== c.ws.OPEN) continue;
+      payload ??= JSON.stringify(m);
+      this.sendRaw(c, payload);
+    }
   }
 
   private onConnection(ws: WebSocket): void {
@@ -896,14 +936,23 @@ export class AppServer {
     mgr.on('commands', (list) => this.broadcast(msg('commands', { list })));
     mgr.on('notice', (n) => this.broadcast(msg('notice', n)));
     mgr.on('thread', (sid, items) => {
-      const m = msg('thread.upsert', { sid, items });
-      for (const c of this.clients) if (c.authed && c.threadSubs.has(sid)) this.send(c, m);
+      let payload: string | undefined;
+      for (const c of this.clients) {
+        if (!c.authed || !c.threadSubs.has(sid) || c.ws.readyState !== c.ws.OPEN) continue;
+        payload ??= JSON.stringify(msg('thread.upsert', { sid, items }));
+        this.sendRaw(c, payload);
+      }
     });
     mgr.on('side', (sid, side) => {
-      const m = msg('side.state', { sid, side });
-      for (const c of this.clients) if (c.authed && (c.threadSubs.has(sid) || c.subs.has(sid))) this.send(c, m);
+      let payload: string | undefined;
+      for (const c of this.clients) {
+        if (!c.authed || (!c.threadSubs.has(sid) && !c.subs.has(sid)) || c.ws.readyState !== c.ws.OPEN) continue;
+        payload ??= JSON.stringify(msg('side.state', { sid, side }));
+        this.sendRaw(c, payload);
+      }
     });
     mgr.on('frame', (sid, f) => {
+      let payload: string | undefined;
       for (const c of this.clients) {
         if (!c.authed || !c.subs.has(sid)) continue;
         if (c.stale.has(sid) || c.syncing.has(sid)) continue;
@@ -913,7 +962,9 @@ export class AppServer {
           this.waitDrain(c, sid);
           continue;
         }
-        this.send(c, msg('term.data', { sid, seq: f.seq, data: f.data }));
+        if (c.ws.readyState !== c.ws.OPEN) continue;
+        payload ??= JSON.stringify(msg('term.data', { sid, seq: f.seq, data: f.data }));
+        this.sendRaw(c, payload);
       }
     });
   }

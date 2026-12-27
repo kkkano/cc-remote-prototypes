@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { useConn } from '../lib/conn.ts';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { agentLabel } from '../lib/labels.ts';
 import { attentionCount, currentSessions, groups, matchesSession, orderedTasks, taskGroup, taskTitles, unread } from '../lib/tasks.ts';
 import { resolveTheme, toggleThemeQuick, useThemeMode } from '../lib/theme.ts';
@@ -15,7 +15,12 @@ import { OtherMenu, TaskMenu } from './TaskMenu.tsx';
 const OTHER_PREVIEW = 5;
 
 export function Home({ showHistory }: { showHistory: boolean }) {
-  const st = useConn();
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    profiles: s.profiles,
+    hasSessions: s.sessions.length > 0,
+    attention: attentionCount(s.sessions),
+  }), shallowEqual);
   const themeMode = useThemeMode();
   const resolvedTheme = resolveTheme(themeMode);
   const [sheet, setSheet] = useState(false);
@@ -23,7 +28,8 @@ export function Home({ showHistory }: { showHistory: boolean }) {
   const [query, setQuery] = useState('');
 
   const connected = st.status === 'open';
-  const openSheet = () => setSheet(true);
+  const openSheet = useCallback(() => setSheet(true), []);
+  const clearQuery = useCallback(() => setQuery(''), []);
   const searchLabel = showHistory ? '搜索历史会话' : '搜索会话';
   const q = query.trim().toLowerCase();
 
@@ -32,7 +38,7 @@ export function Home({ showHistory }: { showHistory: boolean }) {
       <header className="k-top">
         <h1>我的任务</h1>
         <div className={`task-connection host-${st.status}`} role="status">
-          {connected ? '已连接' : st.sessions.length ? '上次同步' : '连接中'}
+          {connected ? '已连接' : st.hasSessions ? '上次同步' : '连接中'}
         </div>
         <div className="k-top-actions">
           <button
@@ -81,28 +87,39 @@ export function Home({ showHistory }: { showHistory: boolean }) {
         </div>
       )}
 
-      {showHistory ? <HistoryList query={q} /> : <CurrentSessions query={q} onClear={() => setQuery('')} onNew={openSheet} />}
-      <BottomNav active="home" attentionCount={attentionCount(st.sessions)} canLaunch={connected} onNew={openSheet} />
+      {showHistory ? <HistoryList query={q} /> : <CurrentSessions query={q} onClear={clearQuery} onNew={openSheet} />}
+      <BottomNav active="home" attentionCount={st.attention} canLaunch={connected} onNew={openSheet} />
       {sheet && <NewSessionSheet profiles={st.profiles} onClose={() => setSheet(false)} />}
     </div>
   );
 }
 
 function CurrentSessions({ query, onClear, onNew }: { query: string; onClear: () => void; onNew: () => void }) {
-  const st = useConn();
-  const now = useNow();
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    sessions: s.sessions,
+    hidden: s.hidden,
+    opened: s.opened,
+    readTurns: s.readTurns,
+    profiles: s.profiles,
+    antigravity: s.antigravity,
+  }), shallowEqual);
+  const now = useNow(30_000);
   const [menuSid, setMenuSid] = useState('');
   const [managing, setManaging] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const connected = st.status === 'open';
-  const sessions = currentSessions(st, now);
-  const hidden = st.sessions.filter((s) => st.hidden[s.sid]).map((s) => s.sid);
-  const titles = taskTitles(sessions);
-  const filtered = orderedTasks(sessions, st.readTurns).filter((s) => matchesSession(s, query, titles.get(s.sid)));
-  const brands = new Map(st.profiles.map((p) => [agentLabel(p), p]));
-  const selected = sessions.find((s) => s.sid === menuSid);
-  const others = filtered.filter((s) => taskGroup(s) === 3);
+  const sessions = useMemo(() => currentSessions(st, now), [st.sessions, st.hidden, st.opened, now]);
+  const hidden = useMemo(() => st.sessions.filter((s) => st.hidden[s.sid]).map((s) => s.sid), [st.sessions, st.hidden]);
+  const titles = useMemo(() => taskTitles(sessions), [sessions]);
+  const filtered = useMemo(
+    () => orderedTasks(sessions, st.readTurns).filter((s) => matchesSession(s, query, titles.get(s.sid))),
+    [sessions, st.readTurns, query, titles],
+  );
+  const brands = useMemo(() => new Map(st.profiles.map((p) => [agentLabel(p), p])), [st.profiles]);
+  const selected = useMemo(() => sessions.find((s) => s.sid === menuSid), [sessions, menuSid]);
+  const others = useMemo(() => filtered.filter((s) => taskGroup(s) === 3), [filtered]);
   const canManage = !query && !!(others.length || hidden.length);
   useEffect(() => {
     if (!selected) setMenuSid('');
@@ -140,7 +157,7 @@ function CurrentSessions({ query, onClear, onNew }: { query: string; onClear: ()
               <>
                 <ul className="task-list">
                   {visible.map((s) => (
-                    <SessionCard key={s.sid} s={s} now={now} title={titles.get(s.sid)!} onMenu={() => setMenuSid(s.sid)} />
+                    <SessionCard key={s.sid} s={s} now={now} title={titles.get(s.sid)!} onMenu={setMenuSid} />
                   ))}
                 </ul>
                 {other && rows.length > OTHER_PREVIEW && (

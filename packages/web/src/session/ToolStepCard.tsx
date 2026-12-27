@@ -1,6 +1,6 @@
 // 极简黑白工作过程分组与步骤行（默认单行摘要展示，展开后通过淡灰极细左竖线连接步骤列表）：
 // 支持连续步骤自然中文汇总、展开淡灰细竖线列表、按工具语义展开 Shell / Diff / WebSearch / Skill / Plan / Subagent 详情。
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ThreadItem, TodoItem, ToolCategory } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import {
@@ -371,7 +371,7 @@ function useStepOutput(sid: string, item: StepItem, open: boolean) {
   return ref && loaded?.ref === ref ? loaded.output : undefined;
 }
 
-function PlanCard({ item, sid }: { item: ToolItem; sid: string }) {
+const PlanCard = memo(function PlanCard({ item, sid }: { item: ToolItem; sid: string }) {
   const todos: TodoItem[] = item.todos ?? [];
   const [collapsed, setCollapsed] = useState(false);
   const output = useStepOutput(sid, item, !collapsed) ?? item.output;
@@ -415,10 +415,10 @@ function PlanCard({ item, sid }: { item: ToolItem; sid: string }) {
       {!collapsed && output && <pre className="ks-pre mono">{output}</pre>}
     </div>
   );
-}
+});
 
 /** 独立子代理任务卡片 */
-function SubagentCard({ item, paused = false, sid }: { item: ToolItem; paused?: boolean; sid: string }) {
+const SubagentCard = memo(function SubagentCard({ item, paused = false, sid }: { item: ToolItem; paused?: boolean; sid: string }) {
   const [expanded, setExpanded] = useState<boolean>();
   const open = expanded ?? item.status === 'error';
   const output = useStepOutput(sid, item, open) ?? item.output;
@@ -494,7 +494,7 @@ function SubagentCard({ item, paused = false, sid }: { item: ToolItem; paused?: 
       )}
     </div>
   );
-}
+});
 
 /** 中文、换行和屏宽都会影响行数，按实际排版决定是否需要展开按钮。 */
 function ThoughtBody({ text, onExpand }: { text: string; onExpand: () => void }) {
@@ -522,7 +522,7 @@ function ThoughtBody({ text, onExpand }: { text: string; onExpand: () => void })
 }
 
 /** 单个工具 / 思考 / 过程说明步骤行（极简黑白单行，点击按需原地展开详情卡片） */
-export function StepCard({
+export const StepCard = memo(function StepCard({
   sid,
   item,
   onRail = false,
@@ -708,7 +708,7 @@ export function StepCard({
       </div>
     </div>
   );
-}
+});
 
 /** 将一段连续工作步骤归并为自然中文摘要（如“读取 3 个文件，编辑 1 处”） */
 function summarizeRun(steps: StepItem[]): {
@@ -797,9 +797,16 @@ function summarizeRun(steps: StepItem[]): {
   };
 }
 
+function sameSteps(a: StepItem[], b: StepItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 /** 单条过程也使用同一分组，流式追加时保留轨道内各步骤的展开状态。 */
-export function RunGroup({ sid, steps, paused = false, live = false }: { sid: string; steps: StepItem[]; paused?: boolean; live?: boolean }) {
-  const info = summarizeRun(steps);
+export const RunGroup = memo(function RunGroup({ sid, steps, paused = false, live = false }: { sid: string; steps: StepItem[]; paused?: boolean; live?: boolean }) {
+  const info = useMemo(() => summarizeRun(steps), [steps]);
   const [expanded, setExpanded] = useState<boolean>();
   // 自动跟随桌面进度时只挂载最近的步骤。用户展开详情后固定已打开的列表。
   const [pinnedStart, setPinnedStart] = useState<number>();
@@ -856,4 +863,9 @@ export function RunGroup({ sid, steps, paused = false, live = false }: { sid: st
       )}
     </div>
   );
-}
+}, (prev, next) =>
+  prev.sid === next.sid &&
+  prev.paused === next.paused &&
+  prev.live === next.live &&
+  sameSteps(prev.steps, next.steps),
+);

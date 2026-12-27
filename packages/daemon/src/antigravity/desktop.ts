@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -49,6 +49,7 @@ export class AntigravityDesktop {
   private polling?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private changed?: (results: DesktopResult[]) => void;
+  private endpointCache?: { stamp: string; value: z.infer<typeof endpoint> };
 
   constructor(private readonly paths = desktopPaths()) {}
 
@@ -63,9 +64,18 @@ export class AntigravityDesktop {
     this.changed = undefined;
   }
 
-  private async request(route: 'list' | 'send' | 'create', body?: object): Promise<unknown> {
+  private readEndpoint(): z.infer<typeof endpoint> {
     const file = join(this.paths.home, 'endpoint.json');
-    const { port, secret, pid } = endpoint.parse(JSON.parse(readFileSync(file, 'utf8')));
+    const stat = statSync(file);
+    const stamp = `${stat.mtimeMs}:${stat.size}`;
+    if (this.endpointCache?.stamp === stamp) return this.endpointCache.value;
+    const value = endpoint.parse(JSON.parse(readFileSync(file, 'utf8')));
+    this.endpointCache = { stamp, value };
+    return value;
+  }
+
+  private async request(route: 'list' | 'send' | 'create', body?: object): Promise<unknown> {
+    const { port, secret, pid } = this.readEndpoint();
     process.kill(pid, 0); // 上次退出时留下的地址可能已被其他程序复用
     const response = await fetch(`http://127.0.0.1:${port}/${route}`, {
       method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
