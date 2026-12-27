@@ -2,6 +2,18 @@
 
 当前使用说明从[项目首页](../../README.md)进入。旧版资料按提交固定，便于查阅当时的命令、截图和协议。
 
+## 从 0.2.0 升级到 0.3.0
+
+- 「当前会话」和「历史会话」共用首页。按启动配置或桌面项目筛选历史记录，搜索标题、目录或会话 ID，继续原会话。[手机使用指南](../remote-access.md#发送并重开任务)
+- 「需要我处理」按等待用户操作的会话计数。未读失败归入「最近结果」，重启时中断的托管记录可从「其他会话」恢复。输入草稿自动静默保存。[首页分组和角标](../remote-access.md#首页分组和角标)
+- 支持从手机新建和续聊 Antigravity Desktop 主会话，选择模型与推理强度、上传附件、用 `/` 打开快捷命令，并查看桌面记录的思考、工具详情和 Token 用量。[桌面接入步骤](../remote-access.md#连接-antigravity-desktop)
+
+升级前保存草稿并核对托管中的任务。更新安装包或从源码重新构建，重启后台后在手机手动刷新。使用 Antigravity Desktop 时，安装新版 Sidecar，并在 Automations 中启用或重新启动 **ccremote**。现有配对设备也可使用桌面会话。[桌面权限](../security.md#antigravity-desktop-权限)
+
+## 0.2.0 快照
+
+仓库提交 `eadf0f1` 保存了 0.2.0 的源码和文档。[项目首页](https://github.com/kkkano/cc-remote-prototypes/blob/eadf0f1b2d37c509348cd9826332ab6a98e3b821/README.md) · [文档与截图](https://github.com/kkkano/cc-remote-prototypes/tree/eadf0f1b2d37c509348cd9826332ab6a98e3b821/docs)
+
 ## 0.1.0 快照
 
 仓库提交 `917f574` 保存了 0.1.0 的源码和文档。[项目首页](https://github.com/kkkano/cc-remote-prototypes/blob/917f57448001339554b8694cfe9582442d5adbf2/README.md) · [文档与截图](https://github.com/kkkano/cc-remote-prototypes/tree/917f57448001339554b8694cfe9582442d5adbf2/docs)

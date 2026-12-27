@@ -1,6 +1,6 @@
 # 架构说明
 
-`ccremote` 的电脑后台持有每个引擎的 PTY（Windows 使用 ConPTY）。手机网页、电脑浏览器和 `run` / `attach` 终端通过同一套协议访问会话。引擎记录和屏幕快照分别支撑对话流和原始终端。
+`ccremote` 后台托管 Claude Code 和 Codex CLI 的 PTY（Windows 使用 ConPTY），通过本机 Sidecar 连接 Antigravity Desktop。手机网页和电脑浏览器使用同一套会话列表，`run` / `attach` 终端访问托管进程。
 
 ## 从手机到本地进程
 
@@ -15,6 +15,11 @@ flowchart TB
   Pty <--> Engine["Claude Code 或 Codex CLI"]
   Engine --> Events["记录、回调与屏幕解析"]
   Events -->|"轮次与待办"| Manager
+  Server <--> Bridge["AntigravityDesktop"]
+  Bridge <-->|"本机回环"| Sidecar["Automations 中的 ccremote"]
+  Sidecar <-->|"ConversationService 与 agentapi"| App["Antigravity Desktop"]
+  App --> Logs["桌面会话日志"]
+  Logs -->|"按需读取步骤"| Bridge
 ```
 
 [`@ccremote/protocol`](../packages/protocol/src/index.ts) 定义消息结构和校验规则。网页用 HTTP 检查入口、浏览目录、读取历史和上传附件，用 WebSocket 订阅新状态和提交操作。电脑终端用本机令牌请求终端身份。访问边界见[安全与隐私](security.md)。
@@ -45,11 +50,23 @@ stateDiagram-v2
 | --- | --- |
 | `active` | 展示当前活动、耗时和可能的审批或提问。 |
 | `completed` | 展示本轮结果，允许继续追问。 |
-| `failed` | 显示执行失败，未读失败优先进入待办。 |
+| `failed` | 在「最近结果」显示失败原因，未读结果排在已读结果前面。 |
 | `interrupted` | 标明本轮中断，保留已有输出供核对。 |
 | `unknown` | 缺少确定结果，提示核对对话和终端。 |
 
-首页按「需要我处理」「进行中」「最近结果」「其他会话」分组。首次连接只同步摘要。已读进度按浏览器保存，用 `taskId` 和轮次匹配，旧记录回退到 `sid`。未读仅针对完成、失败和中断的轮次。[首页分组与排序](../packages/web/src/lib/tasks.ts)
+首页默认打开「当前会话」。「需要我处理」和待办角标只统计待审批、待回答、待核实、启动确认和需要手动处理额度的会话。提交操作后等待电脑回执、已安排自动续跑的会话归入「进行中」。后台重启中断或已退出的会话归入「其他会话」，有自动恢复计划的归入「进行中」。
+
+首次连接只同步摘要。「最近结果」单独统计完成、失败和手动中断的未读轮次。已读进度按浏览器保存，用 `taskId` 和轮次匹配，旧记录回退到 `sid`。[首页分组与排序](../packages/web/src/lib/tasks.ts)
+
+切到「历史会话」时，网页按启动配置请求 `/api/conversations`，按引擎、会话 ID 和项目目录合并托管记录，再与桌面主会话一起按更新时间排序。已在托管的记录直接打开原会话，已退出的同配置任务走 `resume`，其余终端记录用原目录和记录 ID 请求 `launch`。桌面会话直接订阅原对话。[历史列表与恢复](../packages/web/src/home/HistoryList.tsx)
+
+## Antigravity Desktop 接入
+
+`ccremote antigravity install` 把独立脚本和清单安装到 `~/.gemini/config/sidecars/ccremote/`。用户在 Automations 中启用组件后，桌面客户端提供本机服务地址和调用凭据。Google Remote Control 与此组件各自启用。[Sidecar 安装](../packages/daemon/src/antigravity/install.ts)
+
+1. 网页认证时声明 `antigravity: true`。后台每 3 秒向组件请求项目和会话列表，组件分页读取 `ConversationService`，结合本地只读索引排除归档、子会话与独立 CLI 会话。列表变化时，后台将桌面摘要与托管会话一起发送给网页。
+2. 网页用 `ag_<会话 ID>` 订阅 `thread`。后台按需读取该对话的步骤日志，共享同一会话的读取器，按步骤推送消息、思考记录、工具结果与 Token 用量。桌面进程负责执行、审批和归档。[记录解析](../packages/daemon/src/antigravity/transcript.ts)
+3. 新建时，组件校验项目并调用 `CreateConversation`。发送前重新核对会话、项目和空闲状态，调用桌面提供的 `agentapi send-message --as-user`。后台在原会话中找到新增的匹配输入后才确认送达。遇到不确定的结果，网页保留输入供核对。[桌面组件](../packages/daemon/src/antigravity/sidecar.ts) · [后台接入](../packages/daemon/src/antigravity/desktop.ts)
 
 ## 启动、交接和恢复
 
@@ -75,11 +92,11 @@ sequenceDiagram
   PC->>Host: Ctrl+] 分离，保留进程
 ```
 
-`sid` 指向本次托管的 PTY，`agentSessionId` 指向引擎记录，`taskId` 在首页恢复任务时沿用。重新附着沿用原 `sid`。进程退出后，点「恢复」会用引擎记录启动新进程并分配新 `sid`。外部终端独立启动的会话需先退出，再从「恢复最近记录」选择。后台按引擎、真实记录目录和记录 ID 拦截重复恢复。
+`sid` 指向本次托管的 PTY，`agentSessionId` 指向引擎记录，`taskId` 在首页恢复任务时沿用。重新附着沿用原 `sid`。进程退出后，点「恢复」会用引擎记录启动新进程并分配新 `sid`。外部终端独立启动的会话需先退出，再从「历史会话」选择。后台按引擎、真实记录目录和记录 ID 拦截重复恢复。
 
 后台把会话登记表和额度快照先写入临时文件，再重命名为 `state.json`。写入时排除待办卡、提交过程、启动提示和临时活动。重启时标记被中断的进程，按最后事件时间保留最近 30 条记录。损坏文件会另存供排查。[会话存储](../packages/daemon/src/state/store.ts)
 
-## 双引擎适配与侧边对话
+## 托管终端与侧边对话
 
 两种引擎共用任务列表和输入协议，后台按引擎解释启动参数与输出。
 

@@ -1,7 +1,7 @@
 {
   "name": "cc-remote",
-  "version": "0.2.0",
-  "description": "用手机遥控电脑上的 Claude Code 和 Codex",
+  "version": "0.3.0",
+  "description": "用手机接手 Claude Code 和 Codex CLI 任务，新建和续聊 Antigravity Desktop 会话",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/kkkano/cc-remote-prototypes.git" },
   "type": "module",

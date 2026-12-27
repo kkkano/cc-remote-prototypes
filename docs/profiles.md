@@ -1,6 +1,8 @@
 # 启动配置（Profile）
 
-一套启动配置决定使用哪种引擎、账号、模型和记录目录。首次使用可直接运行以下命令。源码用户把 `ccremote` 换成 `node packages/daemon/dist/cli.js`，本地包用户使用 `pnpm exec ccremote`。
+一套启动配置决定 Claude Code 或 Codex CLI 使用的账号、模型和记录目录。Antigravity Desktop 从桌面客户端读取项目，在 Automations 中启用。[桌面接入步骤](remote-access.md#连接-antigravity-desktop)
+
+首次使用托管终端时可直接运行以下命令。源码用户把 `ccremote` 换成 `node packages/daemon/dist/cli.js`，本地包用户使用 `pnpm exec ccremote`。
 
 ```sh
 ccremote profiles list
@@ -14,9 +16,11 @@ ccremote doctor
 
 ## 在手机上选配置和记录
 
-1. 点「新会话」。首次只有一套配置会自动选中。此后最近成功使用的配置排在最前，页面会带回上次使用的项目目录。配置已移除时需重新选择。
+首页点「历史会话」可查看每套配置最近的 30 条记录，按更新时间排序。共用记录只显示一次。点「全部配置」可以筛选账号或模型对应的配置。检测到 Antigravity 时，入口显示「全部会话」，还可按桌面项目筛选。先退出电脑独立终端中的同一会话，再点「继续」。配置默认跳过权限确认时，页面会先显示该设置。
+
+1. 新建对话时点「新会话」。首次只有一套配置会自动选中。此后最近成功使用的配置排在最前，页面会带回上次使用的项目目录。配置已移除时需重新选择。
 2. 点「浏览…」选择电脑目录，或从最近目录和 `cwd_presets` 中选取。后台检查启动程序与目录，修正提示的问题后点「启动」。
-3. 想继续已有对话时，先退出外部终端中的同一会话，再在「恢复最近记录」切换「全部项目」或「当前项目」。每次最多返回 30 条，可在这些记录里搜索标题、目录或 ID。[新会话截图](images/new-session.png)
+3. 要找更早的项目记录，可在「恢复最近记录」切换到「当前项目」，再按标题、目录或 ID 搜索。[新会话截图](images/new-session.png)
 
 `agent` 支持 `claude` 和 `codex`。网页根据配置或引擎上报的 `model` 识别 Gemini，并显示相应的彩色图标。实际启动程序由 `agent`、`exec` 或 `shell` 决定。
 

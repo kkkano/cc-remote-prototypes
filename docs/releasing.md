@@ -55,9 +55,9 @@ $archive = Join-Path $artifactDir "cc-remote-$packageVersion.tgz"
 pnpm smoke:package "$archive"
 ```
 
-`pnpm build` 把最新网页、根目录 `README.md` 和 `LICENSE` 同步进 `packages/daemon`，将 `@ccremote/protocol` 打进 CLI。修改网页或 README 后重新构建再打包。冒烟脚本要求绝对路径，默认使用 `.artifacts/pnpm-store` 离线安装。若缺少元数据、缓存包或本地平台的原生构建，联网运行 `pnpm smoke:package "$archive" --online`。缓存就绪后再运行一次离线命令。
+`pnpm build` 把最新网页、根目录 `README.md` 和 `LICENSE` 同步进 `packages/daemon`，生成 `dist/cli.js` 和可单独复制到 Automations 的 `dist/antigravity.js`。修改网页或 README 后重新构建再打包。冒烟脚本要求绝对路径，默认使用 `.artifacts/pnpm-store` 离线安装。若缺少元数据、缓存包或本地平台的原生构建，联网运行 `pnpm smoke:package "$archive" --online`。缓存就绪后再运行一次离线命令。
 
-`scripts/package-smoke.mjs` 使用独立目录解包、安装和运行。脚本比对包内 README、许可证和版本，检查 `run` / `attach` 帮助、`service install --dry-run`、独立安装的 `node-pty`、`profiles check`、后台启动前后的 `doctor`、`/api/health`、WebSocket `hello` 版本、网页、Service Worker、清单和图标。
+`scripts/package-smoke.mjs` 使用独立目录解包、安装和运行。脚本比对包内 README、许可证和版本，检查 Sidecar 文件、`antigravity install` 与 `run` / `attach` 帮助、`service install --dry-run`、独立安装的 `node-pty`、`profiles check`、后台启动前后的 `doctor`、`/api/health`、WebSocket `hello` 版本、网页、Service Worker、清单和图标。
 
 接着，Chrome 以 390 × 844 触屏视口在回环地址配对，启动模拟 Claude 的真实 PTY，发送首条任务并核对回执和完成状态。关闭页面后从根地址重新打开，检查「最近结果」、会话地址、输入次数和退出。通知发往回环地址的测试接收器。配置中的示例域名只用来验证自检。长 Diff、多步回答和双引擎交接可用[交互试用](#交互试用)复查。
 
@@ -81,6 +81,7 @@ pnpm exec ccremote service install --dry-run
 4. 选择项目、发送、核对结果、关页和重新进入。断网重连后检查待办状态，遇到「结果待核实」先对照终端，确认输入次数。[首条任务步骤](remote-access.md#发送并重开任务)
 5. 用 `run` 启动真实引擎，在手机完成一次接手和审批。电脑按 `Ctrl+G` 接回、`Ctrl+]` 分离，再按提示 `attach`。按实际可用的 Claude 和 Codex 账号分别记录结果。[交接步骤](remote-access.md#电脑和手机交接)
 6. 在真机核对浅深主题、软键盘、滚动取消和按钮按下反馈。浏览器支持震动时验证「轻触震动」开关。开启通知后发送一条测试通知，记录设备系统、浏览器、引擎版本与实际到达情况。[手机设置](remote-access.md#外观与轻触反馈)
+7. 验收 Antigravity Desktop 时使用 Node.js 22.13 或更新的 LTS 版本。运行 `pnpm exec ccremote antigravity install`，在 Automations 启用或重新启动组件。用测试项目新建会话，选择模型并发送消息，核对桌面只收到一次，再从手机历史列表打开同一会话。自动化测试使用打包后的组件和模拟桌面服务。[桌面接入步骤](remote-access.md#连接-antigravity-desktop) · [浏览器回归](../e2e/antigravity.spec.ts)
 
 ## 发布前检查
 

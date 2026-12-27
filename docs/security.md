@@ -16,6 +16,8 @@ flowchart TB
   S --> PTY["当前用户权限下的引擎进程"]
   PTY -->|"回环地址与会话密钥"| Hooks["Claude 回调"]
   Hooks --> S
+  S -->|"本机回环与独立凭据"| Sidecar["ccremote Sidecar"]
+  Sidecar --> App["Antigravity Desktop"]
 ```
 
 默认监听 `127.0.0.1:18765`。远程入口应保留浏览器 `Origin` 并支持 WebSocket 升级。带来源的 API 和 WebSocket 请求允许回环地址或配置的 `public_origin`。同源 GET 和 CLI 请求可能省略 `Origin`，受保护接口仍会校验凭据。[入口配置](remote-access.md#配置入口) · [服务端实现](../packages/daemon/src/server/server.ts)
@@ -47,13 +49,19 @@ flowchart TB
 
 `Ctrl+]` 分离后进程仍在运行。最后一个电脑终端离开时解除独占。回执丢失时先核对对话与原始终端，再决定是否重发。后台重启后，恢复引擎记录会创建新进程。[交接和恢复](architecture.md#启动交接和恢复)
 
+## Antigravity Desktop 权限
+
+在 **Automations** 启用 **ccremote** 后，已有配对设备也能查看桌面项目及未归档的主会话、读取对话和工具详情、创建会话、指定模型，并以桌面用户身份向空闲会话发消息。审批由桌面客户端处理。点 **Pause** 可暂停连接，丢失设备时另行吊销该设备的配对授权。[桌面接入](remote-access.md#连接-antigravity-desktop)
+
+组件只监听 `127.0.0.1` 的随机端口，要求独立凭据并拒绝带 `Origin` 的请求。后台通过 `~/.ccremote/antigravity/endpoint.json` 读取连接信息。该文件包含本机访问凭据。`sent.json` 和 `created.json` 各保留最近 4096 条操作记录，用于识别重复提交。创建记录含项目 ID 和取得的会话 ID。[组件实现](../packages/daemon/src/antigravity/sidecar.ts)
+
 ## 文件和浏览器存储
 
 | 位置 | 保存与清理方式 |
 | --- | --- |
 | 启动配置 | Claude 通过临时 `--settings` 和子进程环境注入。Codex 的 `overlay` 用 `-c` 传参，`files` 在 `~/.ccremote/codex-homes/` 保存独立副本。限制该目录和本地密钥文件的读取权限。[配置示例](profiles.md) |
 | 任务与历史 | `state.json` 保存会话摘要和额度。历史浏览每条最多读取开头 512 KiB 与末尾 256 KiB，返回 ID、引擎、目录、最长 120 字的脱敏标题和修改时间。已授权用户打开任务详情后可读对话和终端。 |
-| 上传附件 | 单个文件上限 15 MiB。后台校验类型，将文件保存到 `~/.ccremote/uploads/<sid>/`。移除已退出的会话时清理对应目录。 |
+| 上传附件 | 单个文件上限 15 MiB。托管终端的附件保存在 `~/.ccremote/uploads/<sid>/`，移除登记时一并清理。桌面会话的附件单独保存在 `~/.ccremote/antigravity/uploads/<sid>/`，发送时将路径写入提示词，文件保留在电脑上。 |
 | 预览 | HTML 和 SVG 内联预览上限 2 MiB。HTML 使用清洗后的内容、隔离的 `iframe sandbox` 与内容安全策略。SVG 按允许列表清洗后作为图片显示。[预览实现](../packages/web/src/session/InlinePreview.tsx) |
 | 浏览器数据 | 设备令牌、最近配置、项目目录和已读进度保存在本地。对话与终端分别保存草稿和待核对输入。提示词历史去重后最多 50 条。草稿和历史优先使用 IndexedDB，受限时回退到本地存储或内存。 |
 | 离线缓存 | Service Worker 缓存网页入口和静态资源，跳过 `/api/`、`/ws` 与 `/internal/`。吊销设备会中止后台访问，浏览器内已存内容需在该设备清除站点数据。 |
