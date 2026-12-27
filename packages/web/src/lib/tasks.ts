@@ -1,30 +1,45 @@
-import type { SessionInfo } from '@ccremote/protocol';
+import type { SessionInfo, ThreadItem } from '@ccremote/protocol';
 import { agentLabel, STATE_LABEL } from './labels.ts';
 import { clock } from './time.ts';
 
 export const groups = ['需要我处理', '进行中', '最近结果', '其他会话'] as const;
 export type ReadTurns = Record<string, string>;
 
+// 桌面端会一次返回全部历史。当前列表只保留正在执行、一天内更新或本次打开过的会话。
+export function currentSessions(sessions: SessionInfo[], threads: Record<string, ThreadItem[]>, now: number, currentSid?: string) {
+  const since = now - 24 * 60 * 60 * 1000;
+  return sessions.filter((s) => s.agent !== 'antigravity' || s.state !== 'idle' || s.lastEventAt >= since
+    || s.sid === currentSid || !!threads[s.sid]);
+}
+
+export function matchesSession(s: SessionInfo, query: string, title = s.taskTitle) {
+  return !query || [title, s.title, s.cwd, s.branch, s.profile, s.agent, s.model, s.agentSessionId]
+    .some((value) => value?.toLowerCase().includes(query));
+}
+
 export function hasResult(s: SessionInfo): boolean {
   return !!s.turn && ['completed', 'failed', 'interrupted'].includes(s.turn.outcome);
 }
 
 export function unread(s: SessionInfo, read: ReadTurns): boolean {
-  return hasResult(s) && s.turn?.id !== read[s.taskId ?? s.sid];
+  return !s.interrupted && hasResult(s) && s.turn?.id !== read[s.taskId ?? s.sid];
 }
 
-export function taskGroup(s: SessionInfo, read: ReadTurns): number {
-  if (s.state === 'needs_confirm' || s.startupPrompt) return 0;
-  if (s.limit?.resumeAt != null && (s.state === 'limited' || s.interrupted)) return 1;
-  if (s.state === 'limited' || s.interrupted || s.unexpectedExit) return 0;
+export function taskGroup(s: SessionInfo): number {
+  // 后台中断的会话可以带着上一轮结果，只有已安排自动恢复的仍在进行中。
+  if (s.state === 'exited') return s.interrupted && s.limit?.resumeAt != null ? 1 : 3;
+  if (s.state === 'needs_confirm') {
+    const status = s.interaction?.status;
+    return status === 'submitting' || status === 'awaitingFeedback' ? 1 : 0;
+  }
+  if (s.startupPrompt) return 0;
+  if (s.state === 'limited') return s.limit?.resumeAt != null ? 1 : 0;
   if (s.state === 'starting' || s.state === 'running' || (s.state === 'idle' && s.associating)) return 1;
-  if (s.state === 'error' && !s.turn) return 0;
-  if (s.turn?.outcome === 'failed' && unread(s, read)) return 0;
-  return hasResult(s) ? 2 : 3;
+  return s.state === 'error' || hasResult(s) ? 2 : 3;
 }
 
-export function attentionCount(sessions: SessionInfo[], read: ReadTurns): number {
-  return sessions.filter((s) => taskGroup(s, read) === 0).length;
+export function attentionCount(sessions: SessionInfo[]): number {
+  return sessions.filter((s) => taskGroup(s) === 0).length;
 }
 
 function attentionOrder(s: SessionInfo): number {
@@ -35,12 +50,12 @@ function attentionOrder(s: SessionInfo): number {
 
 export function orderedTasks(sessions: SessionInfo[], read: ReadTurns): SessionInfo[] {
   return [...sessions].sort((a, b) => {
-    const group = taskGroup(a, read);
-    const priority = group - taskGroup(b, read);
+    const group = taskGroup(a);
+    const priority = group - taskGroup(b);
     if (priority) return priority;
     if (group === 0) return attentionOrder(a) - attentionOrder(b) || (a.pending?.createdAt ?? a.limit?.since ?? a.lastEventAt) - (b.pending?.createdAt ?? b.limit?.since ?? b.lastEventAt);
     if (group === 1) return (b.turn?.startedAt ?? b.startedAt) - (a.turn?.startedAt ?? a.startedAt);
-    if (group === 2) return Number(unread(b, read)) - Number(unread(a, read)) || (b.turn?.endedAt ?? 0) - (a.turn?.endedAt ?? 0);
+    if (group === 2) return Number(unread(b, read)) - Number(unread(a, read)) || (b.turn?.endedAt ?? b.lastEventAt) - (a.turn?.endedAt ?? a.lastEventAt);
     return b.lastEventAt - a.lastEventAt;
   });
 }
@@ -64,6 +79,7 @@ export function taskTitles(sessions: SessionInfo[]): Map<string, string> {
 }
 
 export function taskStatus(s: SessionInfo): string {
+  if (s.agent === 'antigravity') return s.state === 'idle' ? '空闲' : '桌面执行中';
   if (s.interaction) {
     if (s.interaction.status === 'uncertain') return '结果待核实';
     return s.interaction.status === 'submitting' ? '正在提交' : '等待电脑确认';

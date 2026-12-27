@@ -1,9 +1,23 @@
 // 网页、电脑终端与后台共用的 WebSocket 协议（v1）。见 docs/architecture.md。
 import { z } from 'zod';
+import { DESKTOP_MODEL_ID, DESKTOP_OPERATION_ID, DESKTOP_TEXT_LIMIT, DESKTOP_TITLE_LIMIT } from './antigravity.ts';
 
 export const PROTOCOL_VERSION = 1;
 
-export type AgentKind = 'claude' | 'codex';
+export type LaunchAgent = 'claude' | 'codex';
+export type AgentKind = LaunchAgent | 'antigravity';
+
+export interface AntigravityInfo {
+  status: 'detected' | 'offline' | 'unavailable' | 'online';
+  projects: { id: string; name: string; cwd: string }[];
+  capabilities?: ('create' | 'model' | 'upload')[];
+}
+
+/** 桌面在本会话实际记录的模型和 Token。最新一笔输入包含缓存读取。 */
+export interface AntigravityUsage {
+  model?: string;
+  tokens?: { input: number; cacheRead: number; output: number; lastInput: number };
+}
 
 export type SessionState = 'starting' | 'idle' | 'running' | 'needs_confirm' | 'limited' | 'error' | 'exited';
 
@@ -150,6 +164,7 @@ export interface TaskTurn {
 export interface SessionInfo {
   sid: string;
   agent: AgentKind;
+  desktopProjectId?: string;
   profile: string;
   title: string;
   /** 仅供已认证页面展示。title 仍是可用于通知的项目名。 */
@@ -211,7 +226,7 @@ export interface LaunchCheck {
 /** 下发给手机的 Profile 摘要：不含任何 env 值、密钥引用或命令行。 */
 export interface ProfileSummary {
   name: string;
-  agent: AgentKind;
+  agent: LaunchAgent;
   model: string | null;
   effort: string | null;
   cwdPresets: string[];
@@ -287,6 +302,8 @@ export type NamedKey = (typeof NAMED_KEYS)[number];
 const sid = z.string().min(1).max(64);
 const cols = z.number().int().min(20).max(500);
 const rows = z.number().int().min(5).max(300);
+const desktopModel = z.string().regex(DESKTOP_MODEL_ID, '模型 ID 格式无效').optional();
+const operationId = z.string().regex(DESKTOP_OPERATION_ID);
 // 带回最后一次看到的控制权代次，避免延迟到达的按键越过一次接手又接回。
 const write = { v: z.literal(1), lease: z.number().int().positive().optional() };
 
@@ -302,7 +319,18 @@ export interface SessionControl {
 }
 
 export const ClientMessage = z.discriminatedUnion('t', [
-  z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512), client: z.enum(['terminal', 'web']).optional() }) }),
+  z.object({ v: z.literal(1), t: z.literal('auth'), data: z.object({ token: z.string().min(1).max(512), client: z.enum(['terminal', 'web']).optional(), antigravity: z.boolean().optional() }) }),
+  z.object({
+    v: z.literal(1), t: z.literal('antigravity.create'), id: z.string().min(1).max(64),
+    data: z.object({
+      operationId, projectId: z.string().min(1).max(256), model: desktopModel,
+      title: z.string().trim().min(1).max(DESKTOP_TITLE_LIMIT).regex(/^[^\r\n\0]+$/).optional(),
+    }),
+  }),
+  z.object({
+    v: z.literal(1), t: z.literal('antigravity.send'), id: z.string().min(1).max(64),
+    data: z.object({ sid, messageId: operationId, model: desktopModel, text: z.string().min(1).max(DESKTOP_TEXT_LIMIT).refine((v) => !!v.trim() && !v.includes('\0'), '请输入有效文本') }),
+  }),
   z.object({
     v: z.literal(1),
     t: z.literal('sub'),
@@ -405,7 +433,7 @@ export type ClientMessage = z.infer<typeof ClientMessage>;
 export type ServerMessage =
   | { v: 1; t: 'hello'; data: { serverVersion: string; capabilities?: string[]; profiles: ProfileSummary[]; quotaGroups: QuotaGroupInfo[]; device: DeviceHello; push: PushHello } }
   | { v: 1; t: 'commands'; data: { list: CommandCount[] } }
-  | { v: 1; t: 'sessions'; data: { list: SessionInfo[] } }
+  | { v: 1; t: 'sessions'; data: { list: SessionInfo[]; antigravity?: AntigravityInfo } }
   | { v: 1; t: 'control'; data: SessionControl }
   | { v: 1; t: 'session'; data: { sid: string; patch: Partial<SessionInfo> } }
   | { v: 1; t: 'session.removed'; data: { sid: string } }
@@ -413,8 +441,8 @@ export type ServerMessage =
   | { v: 1; t: 'term.snapshot'; data: { sid: string; seq: number; data: string; cols: number; rows: number } }
   | { v: 1; t: 'term.data'; data: { sid: string; seq: number; data: string } }
   | { v: 1; t: 'term.ready'; data: { sid: string; seq: number } }
-  | { v: 1; t: 'thread.snapshot'; data: { sid: string; items: ThreadItem[] } }
-  | { v: 1; t: 'thread.upsert'; data: { sid: string; items: ThreadItem[] } }
+  | { v: 1; t: 'thread.snapshot'; data: { sid: string; items: ThreadItem[]; desktopUsage?: AntigravityUsage } }
+  | { v: 1; t: 'thread.upsert'; data: { sid: string; items: ThreadItem[]; desktopUsage?: AntigravityUsage } }
   | { v: 1; t: 'side.state'; data: { sid: string; side: SideChatState } }
   | { v: 1; t: 'notice'; data: { level: 'info' | 'warn' | 'error'; text: string } }
   | { v: 1; t: 'ack'; data: { id: string; sid?: string } }

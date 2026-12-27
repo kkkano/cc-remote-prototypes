@@ -1,5 +1,6 @@
 // 官方 Agent 品牌 Logo（Simple Icons CC0-1.0 / lobe-icons MIT）与 Kettu 风格极简线性 SVG 图标（不含 emoji）。
 import { useId } from 'react';
+import type { AgentKind } from '@ccremote/protocol';
 import { agentLabel } from '../lib/labels.ts';
 
 /** 官方 Claude 星芒 Logo（Simple Icons CC0-1.0） */
@@ -19,12 +20,29 @@ export function AgentMark({
   model,
   size = 18,
 }: {
-  agent: 'claude' | 'codex';
+  agent: AgentKind;
   model?: string | null;
   size?: number;
 }) {
+  return <BrandMark brand={agentLabel({ agent, model })} size={size} />;
+}
+
+export function BrandMark({ brand, size = 18 }: { brand: ReturnType<typeof agentLabel>; size?: number }) {
   const gradient = useId();
-  const brand = agentLabel({ agent, model });
+  if (brand === 'Antigravity') {
+    return (
+      <svg className="agent-mark" viewBox="0 0 24 24" width={size} height={size} fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id={gradient} x1="0%" y1="80%" x2="96%" y2="20%">
+            <stop stopColor="var(--brand-gemini-1)" />
+            <stop offset="55%" stopColor="var(--brand-gemini-2)" />
+            <stop offset="100%" stopColor="var(--brand-gemini-4)" />
+          </linearGradient>
+        </defs>
+        <path d="M2 18C7 18 8 5 12 5S17 18 22 18" stroke={`url(#${gradient})`} strokeWidth="3.8" strokeLinecap="round" />
+      </svg>
+    );
+  }
   if (brand === 'Gemini') {
     return (
       <svg className="agent-mark agent-mark-gemini" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">

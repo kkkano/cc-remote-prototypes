@@ -3,7 +3,7 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import type { LimitInfo, LimitStrategy, SessionInfo } from '@ccremote/protocol';
 import { conn, useConn } from '../lib/conn.ts';
 import { isInteractiveSlashCommand } from '../lib/commands.ts';
-import { attentionCount, canRespond, orderedTasks, taskGroup, taskStatus, taskTitles, unread } from '../lib/tasks.ts';
+import { attentionCount, canRespond, currentSessions, orderedTasks, taskGroup, taskStatus, taskTitles, unread } from '../lib/tasks.ts';
 import { limitPlanText } from '../lib/limit.ts';
 import { ago, clock, hms, useNow } from '../lib/time.ts';
 import { setViewPrefs, useViewPrefs, type DockMode, type KeysMode, type SessionViewMode } from '../lib/viewPrefs.ts';
@@ -24,7 +24,8 @@ export function SessionView({ session }: { session: SessionInfo }) {
   const st = useConn();
   const now = useNow();
   const view = useViewPrefs();
-  const [viewMode, setViewMode] = useState<SessionViewMode>(location.hash === `#/s/${session.sid}/term` ? 'term' : view.defaultView);
+  const desktop = session.agent === 'antigravity';
+  const [viewMode, setViewMode] = useState<SessionViewMode>(desktop ? 'thread' : location.hash === `#/s/${session.sid}/term` ? 'term' : view.defaultView);
   const [termHint, setTermHint] = useState<string | null>(null);
   const [switcher, setSwitcher] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -70,7 +71,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
   };
   const items = st.threads[sid] ?? [];
   const side = st.sides[sid];
-  const profile = st.profiles.find((p) => p.name === session.profile);
+  const profile = desktop ? undefined : st.profiles.find((p) => p.name === session.profile);
   const activeQuotaGroups = st.quotaGroups.filter((g) => st.profiles.some((p) => p.quotaGroup === g.id));
 
   // 当后台推送侧边打开或新增侧边消息时，自动展示侧边面板（支持切换会话重置）
@@ -96,8 +97,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
     prevSideOpen.current = isOpen;
   }, [side?.open, side?.messages.length]);
 
-  const count = attentionCount(st.sessions, st.readTurns);
-  const titles = taskTitles(st.sessions);
+  const count = attentionCount(st.sessions);
+  const recent = currentSessions(st.sessions, st.threads, now, sid);
+  const titles = taskTitles(recent);
   const project = [session.taskTitle && session.title, session.branch].filter(Boolean).join(' · ');
 
   // 始终订阅结构化对话流；仅在切到原始终端时才在 TerminalPane 挂载 xterm 并订阅终端字节流
@@ -115,7 +117,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
   return (
     <div className="session k-session">
       <header className="bar-top k-session-bar">
-        <a className="k-circle-btn back" href="#/" aria-label="返回会话列表">
+        <a className="k-circle-btn back" href={location.hash === `#/s/${sid}/history` ? '#/history' : '#/'} aria-label="返回会话列表">
           <IconBack size={19} />
           {count > 0 && <span className="k-title-badge" aria-label={`${count} 项待处理`}>{count > 9 ? '9+' : count}</span>}
         </a>
@@ -148,9 +150,9 @@ export function SessionView({ session }: { session: SessionInfo }) {
             )}
           </span>
         </button>
-        <button type="button" className="k-circle-btn more" aria-label="会话选项" aria-expanded={menu} onClick={() => setMenu(true)}>
+        {desktop ? <AgentMark agent="antigravity" size={22} /> : <button type="button" className="k-circle-btn more" aria-label="会话选项" aria-expanded={menu} onClick={() => setMenu(true)}>
           <IconMore size={18} />
-        </button>
+        </button>}
       </header>
 
       {control && session.state !== 'exited' && (
@@ -232,7 +234,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
           now={now}
           connStatus={st.status}
           covered={switcher || menu || modelOpen || panel || (!observing && sideVisible && sideExpanded)}
-          onOpenTerminal={() => {
+          onOpenTerminal={desktop ? undefined : () => {
             setTermHint(null);
             setViewMode('term');
           }}
@@ -240,7 +242,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
       )}
 
       {!observing && (!editing || viewMode === 'term') && <div className={`controls${viewMode === 'term' ? ' controls-term' : ''}`}>
-        <Dock
+        {!desktop && <Dock
           session={session}
           profile={profile}
           commands={st.commands}
@@ -251,7 +253,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
           modelOpen={modelOpen}
           onModelOpen={setModelOpen}
           onSlashSent={onSlashSent}
-        />
+        />}
 
         {viewMode === 'term' ? (
           <TermComposer
@@ -265,24 +267,24 @@ export function SessionView({ session }: { session: SessionInfo }) {
           />
         ) : (
           <>
-            <SideChatPanel
+            {!desktop && <SideChatPanel
               session={session}
               side={side}
               visible={sideVisible}
               expanded={sideExpanded}
               onExpanded={setSideExpanded}
               onDismiss={() => setSideVisible(false)}
-            />
+            />}
             <Composer
               session={session}
               profile={profile}
               threadItems={items}
-              quotaGroups={activeQuotaGroups}
+              quotaGroups={desktop ? [] : activeQuotaGroups}
               quotas={st.quotas}
               now={now}
               onCommands={() => setPanel(true)}
               onOpenModel={() => setModelOpen(true)}
-              onOpenSide={() => {
+              onOpenSide={desktop ? undefined : () => {
                 setSideVisible(true);
                 setSideExpanded(true);
               }}
@@ -298,7 +300,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
 
       {switcher && (
         <SessionSwitcherSheet
-          sessions={st.sessions}
+          sessions={recent}
           currentSid={session.sid}
           now={now}
           onPick={(targetSid) => {
@@ -347,7 +349,7 @@ function SessionSwitcherSheet({
       <div className="switcher-list" role="listbox" aria-label="最近会话列表">
         {sorted.map((s) => {
           const active = s.sid === currentSid;
-          const attention = taskGroup(s, readTurns) === 0;
+          const attention = taskGroup(s) === 0;
           return (
             <button
               key={s.sid}

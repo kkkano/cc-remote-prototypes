@@ -1,10 +1,55 @@
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { webRoot } from '../packages/daemon/src/assets.ts';
 import { desktop, startDesktop } from '../packages/daemon/test/desktop.ts';
 import { until } from '../packages/daemon/test/helpers.ts';
 import { startTasks, tasks } from './task-fixture.ts';
+
+test('首页历史会话直接续聊电脑的 Codex 记录，退出后恢复原任务', async ({ page }) => {
+  const { home, manager, url, close } = await startDesktop(webRoot());
+  try {
+    const cwd = join(home, 'weekly-report');
+    const dir = join(home, 'sessions', '2025', '01', '02');
+    const id = '33333333-cccc';
+    const file = join(dir, `rollout-2025-01-02T01-02-03-${id}.jsonl`);
+    mkdirSync(cwd);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, [
+      { type: 'session_meta', payload: { id, cwd, source: 'cli' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '整理周报' }] } },
+    ].map((item) => JSON.stringify(item)).join('\n') + '\n');
+
+    await page.goto(url);
+    await expect(page.getByText('还没有任务')).toBeVisible();
+    const history = page.getByRole('link', { name: '历史会话' });
+    await history.tap();
+    const record = page.getByRole('button', { name: /整理周报.*继续/ });
+    await expect(record).toContainText('weekly-report');
+    await record.tap();
+    await expect(page.locator('.bar-top .st')).toHaveText('等你回复');
+    const original = manager.list()[0]!;
+    expect(original).toMatchObject({ profile: 'codex-native', agentSessionId: id });
+    expect(original.cwd.replace(/\\/g, '/')).toBe(cwd.replace(/\\/g, '/'));
+    await page.getByLabel('提示词', { exact: true }).fill('继续核对数据');
+    await page.getByRole('button', { name: '发送', exact: true }).tap();
+    await expect(page.locator('.th-assistant').last()).toContainText('echo: 继续核对数据');
+    expect(readFileSync(file, 'utf8')).toContain('继续核对数据');
+    manager.stop(original.sid);
+    await until(() => original.state === 'exited');
+    await page.getByRole('link', { name: '返回会话列表' }).tap();
+    await expect(page.getByRole('region', { name: '其他会话' })).toContainText('整理周报');
+    await history.tap();
+    await record.tap();
+    await expect(page).toHaveURL(/#\/s\//);
+    expect(manager.list()).toHaveLength(1);
+    const resumed = manager.list()[0]!;
+    expect(resumed.sid).not.toBe(original.sid);
+    expect(resumed).toMatchObject({ taskId: original.taskId, agentSessionId: id });
+  } finally {
+    await close();
+  }
+});
 
 for (const agent of ['claude', 'codex']) {
   test(`电脑启动 ${agent}，手机接手审批，电脑接回追问并重新附着`, async ({ page }, testInfo) => {
@@ -120,8 +165,11 @@ test('手机接手半条输入，核对后续写或清行，断线后重新接�
     await pc.wait('已中断');
     rig = await startDesktop(webRoot(), { home: rig.home });
     await page.goto(rig.url);
-    const card = page.locator('li.card').filter({ hasText: '电脑半行手机补充' });
+    const card = page.getByRole('region', { name: '其他会话' }).locator('li.card').filter({ hasText: '电脑半行手机补充' });
     await expect(card).toContainText('后台重启时中断');
+    await expect(page.getByRole('region', { name: '需要我处理' })).toHaveCount(0);
+    await expect(page.locator('.dock-badge')).toHaveCount(0);
+    await expect(card.getByRole('button', { name: '移除' })).toBeEnabled();
     await card.getByRole('button', { name: '恢复', exact: true }).click();
     await expect(page.getByRole('button', { name: '切换最近会话' })).toContainText('电脑半行手机补充');
     const next = rig.manager.list()[0]!;
@@ -176,22 +224,24 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
       const last = await cards.last().locator('.title').boundingBox();
       const nav = await page.locator('.dock-nav-wrap').boundingBox();
       expect(last!.y + last!.height).toBeLessThan(nav!.y);
-      await expect(needs.locator('li')).toHaveCount(3);
-      await expect(badge).toHaveText('3');
+      await expect(needs.locator('li')).toHaveCount(2);
+      await expect(badge).toHaveText('2');
       await expect(card('A')).toContainText('usage-store.ts');
       await expect(card('A')).toContainText('+2 −1');
       await expect(card('B')).toContainText('共 2 题');
       await expect(card('C')).toHaveClass(/st-running/);
       await expect(card('D')).toContainText('echo: 生成导出样例');
       await expect(card('D').getByLabel('未读结果')).toBeVisible();
-      await expect(card('E')).toContainText('执行失败 · stream disconnected');
+      await expect(results).toContainText('执行失败 · stream disconnected');
+      await expect(card('E').getByLabel('未读结果')).toBeVisible();
+      await expect(results.getByRole('heading')).toContainText('2 未读');
     };
     await verifyList();
     await page.getByRole('button', { name: '搜索会话' }).click();
     await page.getByRole('searchbox').fill('存储格式');
     await expect(cards).toHaveCount(1);
     await expect(needs.getByRole('heading')).toContainText('1');
-    await expect(badge).toHaveText('3');
+    await expect(badge).toHaveText('2');
     await page.getByRole('button', { name: '搜索会话' }).click();
     await page.getByRole('button', { name: /切换到.*模式/ }).click();
     await verifyList();
@@ -201,7 +251,7 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     expect(subscriptions).toEqual([]);
     const order = await cards.locator('.title').allTextContents();
     await open('B');
-    await expect(page.getByLabel('3 项待处理')).toBeVisible();
+    await expect(page.getByLabel('2 项待处理')).toBeVisible();
     await page.getByRole('button', { name: '切换最近会话' }).click();
     await expect(page.locator('.switcher-row .t')).toHaveText(order);
     await page.getByRole('button', { name: '关闭', exact: true }).click();
@@ -212,7 +262,7 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     await expect(page.locator('.bar-top .st')).toHaveText('本轮已完成');
     expect(input('B').endsWith('\r\r\r')).toBe(true);
     await back();
-    await expect(badge).toHaveText('2');
+    await expect(badge).toHaveText('1');
     await open('A');
     await expect(page.locator('.diff-add-num')).toHaveText('+2');
     await back();
@@ -223,8 +273,11 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     peer.send('approval', { sid: ids.A, action: 'allow', pendingId: peer.sessions.get(ids.A)?.pending?.id }, 'other');
     await until(() => peer.sessions.get(ids.A)?.turn?.outcome === 'completed');
     offline = false;
-    await expect(badge).toHaveText('1');
     await expect(card('A').getByRole('button', { name: '允许一次' })).toHaveCount(0);
+    await expect(results).toContainText('修正统计日期');
+    await expect(needs).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
+    await expect(card('E').getByLabel('未读结果')).toBeVisible();
     for (const [i, [name]] of tasks.entries()) expect(input(name)).toBe(before[i] + (name === 'A' ? '\r' : ''));
 
     await open('C');
@@ -238,6 +291,7 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     await expect(page.locator('.k-title-badge')).toHaveCount(0);
     await back();
     await expect(results).toContainText('核对失败处理');
+    await expect(card('E').getByLabel('未读结果')).toHaveCount(0);
     await expect(needs).toHaveCount(0);
     await open('D');
     await expect(page.locator('.th-assistant')).toContainText('echo: 生成导出样例');

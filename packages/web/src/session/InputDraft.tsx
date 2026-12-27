@@ -14,7 +14,6 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
   const [review, setReview] = useState<Review>();
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState('');
-  const [draftStatus, setDraftStatus] = useState('');
   const [loaded, setLoaded] = useState(false);
   const latest = useRef('');
   const dirty = useRef(false);
@@ -36,7 +35,6 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
       if (draft && !edited.current) {
         latest.current = draft;
         updateText(draft);
-        setDraftStatus('已恢复草稿');
       }
       setReview(previous);
       setLoaded(true);
@@ -61,12 +59,9 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
     if (!edited.current || text === latest.current) return;
     latest.current = text;
     dirty.current = true;
-    setDraftStatus('');
     const timer = setTimeout(() => {
       dirty.current = false;
-      if (text) void kvSet(key, text).then(() => {
-        if (latest.current === text) setDraftStatus('草稿已保存');
-      });
+      if (text) void kvSet(key, text);
       else void kvDel(key);
     }, 300);
     return () => clearTimeout(timer);
@@ -95,14 +90,13 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
     void kvSet(reviewKey, backup);
     latest.current = '';
     dirty.current = false;
-    setDraftStatus('');
     setText('');
     void kvDel(key);
     try {
       await send();
       clearReview();
       const current = conn.state.sessions.find((s) => s.sid === sid);
-      setFeedback(current?.turn?.id === session.turn?.id ? '已写入，等待电脑反馈' : '已写入');
+      setFeedback(session.agent === 'antigravity' ? '已送达桌面会话' : current?.turn?.id === session.turn?.id ? '已写入，等待电脑反馈' : '已写入');
       return true;
     } catch (err) {
       const reason = err instanceof Unconfirmed ? '结果待核实' : (err as Error).message;
@@ -126,5 +120,5 @@ export function useInputDraft(session: SessionInfo, mode: 'thread' | 'term') {
       <button type="button" onClick={clearReview}>已核对</button>
     </details>
   ) : (sending || feedback) && <div className="input-feedback" aria-live="polite">{sending ? '正在写入…' : feedback}</div>;
-  return { text, setText, submitText, status, draftStatus, composition, composing, canSend: loaded && !sending && !review && conn.ready(sid) };
+  return { text, setText, submitText, status, composition, composing, canSend: loaded && !sending && !review && conn.ready(sid) };
 }

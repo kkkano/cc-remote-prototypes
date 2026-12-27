@@ -1,6 +1,6 @@
 // 极简黑白工作过程分组与步骤行（默认单行摘要展示，展开后通过淡灰极细左竖线连接步骤列表）：
 // 支持连续步骤自然中文汇总、展开淡灰细竖线列表、按工具语义展开 Shell / Diff / WebSearch / Skill / Plan / Subagent 详情。
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { ThreadItem, TodoItem, ToolCategory } from '@ccremote/protocol';
 import { conn } from '../lib/conn.ts';
 import {
@@ -223,7 +223,7 @@ function ShellDetail({ command, output, exitCode, failed }: { command?: string; 
       {command && (
         <div className="ks-sec">
           <div className="ks-sec-head">
-            <span>命令</span>
+            <span>命令{exitCode === 0 && ' · 退出码 0'}</span>
             <CopyMini text={command} label="复制命令" />
           </div>
           <pre className="ks-shell-cmd mono">{command}</pre>
@@ -279,6 +279,7 @@ function WebDetail({ item }: { item: ToolItem }) {
           <span>{query}</span>
         </div>
       )}
+      {item.name === 'search_web' && item.detail && <div className="ks-web-domain">限定站点 · {item.detail}</div>}
       {url && (
         <a className="ks-web-url-pill" href={url} target="_blank" rel="noreferrer noopener">
           <IconGlobe size={13} />
@@ -303,7 +304,7 @@ function WebDetail({ item }: { item: ToolItem }) {
         </div>
       )}
       {sources.length === 0 && (item.status === 'empty' || (!item.output && item.status === 'done')) && (
-        <p className="ks-shell-none">暂无搜索结果</p>
+        <p className="ks-shell-none">{item.name === 'search_web' ? '桌面未记录来源链接' : '暂无搜索结果'}</p>
       )}
       {item.output && (
         <div className="ks-sec">
@@ -495,6 +496,31 @@ function SubagentCard({ item, paused = false, sid }: { item: ToolItem; paused?: 
   );
 }
 
+/** 中文、换行和屏宽都会影响行数，按实际排版决定是否需要展开按钮。 */
+function ThoughtBody({ text, onExpand }: { text: string; onExpand: () => void }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [long, setLong] = useState(false);
+  const [full, setFull] = useState(false);
+  useLayoutEffect(() => {
+    const el = body.current!;
+    const measure = () => setLong(el.scrollHeight > 160);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text]);
+  return (
+    <div className="ks-step-body ks-think-body">
+      <div ref={body} className={`ks-think-text${long && !full ? ' clamped' : ''}`}>{text}</div>
+      {long && (
+        <button type="button" className="ks-show-more" aria-expanded={full} onClick={() => { onExpand(); setFull(!full); }}>
+          {full ? '收起思考' : '展开全部思考'}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** 单个工具 / 思考 / 过程说明步骤行（极简黑白单行，点击按需原地展开详情卡片） */
 export function StepCard({
   sid,
@@ -513,7 +539,6 @@ export function StepCard({
   // 工具开始时可能已经挂载，收到失败回填后自动展开，用户手动选择优先。
   const [expanded, setExpanded] = useState<boolean>();
   const open = expanded ?? (defaultOpen || isErr);
-  const [full, setFull] = useState(false);
   const output = useStepOutput(sid, item, open);
 
   if (item.kind === 'assistant') {
@@ -548,7 +573,6 @@ export function StepCard({
   if (item.kind === 'thinking') {
     const running = !!item.streaming;
     const expandable = !!item.text.trim();
-    const long = item.text.length > 420;
     const preview = item.title?.replaceAll('**', '');
     return (
       <div className={`ks-step ks-step-think${onRail ? ' on-rail' : ''}${running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
@@ -573,16 +597,7 @@ export function StepCard({
               {onRail && expandable && <span className="ks-chev">{open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}</span>}
             </span>
           </button>
-          {open && expandable && (
-            <div className="ks-step-body ks-think-body">
-              <div className={`ks-think-text${long && !full ? ' clamped' : ''}`}>{item.text}</div>
-              {long && (
-                <button type="button" className="ks-show-more" onClick={() => setFull((v) => !v)}>
-                  {full ? '收起思考' : '展开全部思考'}
-                </button>
-              )}
-            </div>
-          )}
+          {open && expandable && <ThoughtBody text={item.text} onExpand={() => setExpanded(true)} />}
         </div>
       </div>
     );
@@ -597,7 +612,7 @@ export function StepCard({
   const aborted = item.status === 'aborted';
   const incomplete = item.status === 'incomplete';
   const empty = item.status === 'empty';
-  const expandable = !!(item.detail || item.output || item.diff || item.web?.sources?.length || item.web?.url || item.skill);
+  const expandable = !!(item.detail || item.output || item.diff || item.web?.sources?.length || item.web?.url || item.web?.query || item.skill);
 
   const verb = item.verb || item.name;
   const target = item.target || (item.summary !== verb ? item.summary : '');
@@ -618,7 +633,7 @@ export function StepCard({
           {!diff && item.detail && (
             <div className="ks-sec">
               <div className="ks-sec-head">
-                <span>{category === 'mcp' ? `参数 · ${item.mcp?.tool ?? item.name}` : '输入'}</span>
+                <span>{category === 'mcp' ? `参数 · ${item.mcp?.tool ?? item.name}` : ['read_file', 'edit_file', 'write_file'].includes(item.name) ? '文件路径' : '输入'}</span>
                 <CopyMini text={item.detail} label="复制" />
               </div>
               <pre className="ks-pre mono">{item.detail}</pre>
@@ -680,7 +695,7 @@ export function StepCard({
             ) : aborted ? (
               <span className="ks-denied-badge">已中断</span>
             ) : incomplete ? (
-              <span className="ks-muted-badge">不完整</span>
+              <span className="ks-muted-badge">{item.name === 'run_command' ? '未回报结果' : '不完整'}</span>
             ) : empty ? (
               <span className="ks-muted-badge">暂无数据</span>
             ) : item.durationMs != null ? (
@@ -734,6 +749,7 @@ function summarizeRun(steps: StepItem[]): {
     }
     if (s.kind === 'thinking') {
       thoughts++;
+      pushIcon('think');
       if (s.streaming) running = true;
       continue;
     }
@@ -759,6 +775,7 @@ function summarizeRun(steps: StepItem[]): {
   }
 
   const parts: string[] = [];
+  if (thoughts) parts.push(`思考 ${thoughts} 段`);
   if (skills) parts.push(skills === 1 && skillNames[0] ? `加载技能 ${skillNames[0]}` : `加载 ${skills} 个技能`);
   if (reads) parts.push(`读取 ${reads} 个文件`);
   if (searches) parts.push(`搜索 ${searches} 次`);
@@ -767,7 +784,6 @@ function summarizeRun(steps: StepItem[]): {
   if (execs) parts.push(`运行 ${execs} 条命令`);
   if (mcps) parts.push(`调用 ${mcps} 个扩展工具`);
   if (others) parts.push(`使用 ${others} 个工具`);
-  if (!parts.length && thoughts) parts.push(`思考 ${thoughts} 段`);
   if (!parts.length && notes) parts.push(`过程说明 ${notes} 条`);
 
   return {
@@ -782,13 +798,18 @@ function summarizeRun(steps: StepItem[]): {
 }
 
 /** 单条过程也使用同一分组，流式追加时保留轨道内各步骤的展开状态。 */
-export function RunGroup({ sid, steps, paused = false }: { sid: string; steps: StepItem[]; paused?: boolean }) {
+export function RunGroup({ sid, steps, paused = false, live = false }: { sid: string; steps: StepItem[]; paused?: boolean; live?: boolean }) {
   const info = summarizeRun(steps);
-  const [open, setOpen] = useState(false);
+  const [expanded, setExpanded] = useState<boolean>();
+  // 自动跟随桌面进度时只挂载最近的步骤。用户展开详情后固定已打开的列表。
+  const [pinnedStart, setPinnedStart] = useState<number>();
+  const open = expanded ?? (live || pinnedStart != null);
+  const hidden = pinnedStart ?? (live && expanded === undefined ? Math.max(0, steps.length - 6) : 0);
+  const latestThought = live ? steps.findLast((step) => step.kind === 'thinking') : undefined;
 
   return (
     <div className={`ks-run-group${info.running ? ' is-running' : ''}`} data-open={open ? '' : undefined}>
-      <button type="button" className="ks-run-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      <button type="button" className="ks-run-head" aria-expanded={open} title={info.label} onClick={() => { setPinnedStart(undefined); setExpanded(!open); }}>
         <span className="ks-run-icons" aria-hidden="true">
           {info.running && !paused ? (
             <TurnDots phase={phaseFromCategory(info.leadCategory)} />
@@ -824,11 +845,12 @@ export function RunGroup({ sid, steps, paused = false }: { sid: string; steps: S
         </div>
       ))}
       {open && (
-        <div className="ks-rail">
-          {steps.map((step) => {
+        <div className="ks-rail" onClickCapture={() => setPinnedStart(hidden)}>
+          {hidden > 0 && <button type="button" className="ks-show-more" onClick={() => setPinnedStart(0)}>查看之前的 {hidden} 个步骤</button>}
+          {steps.slice(hidden).map((step) => {
             if (step.kind === 'tool' && step.todos?.length) return <PlanCard key={step.id} sid={sid} item={step} />;
             if (step.kind === 'tool' && inferCategory(step) === 'agent') return <SubagentCard key={step.id} sid={sid} item={step} paused={paused} />;
-            return <StepCard key={step.id} sid={sid} item={step} onRail paused={paused} />;
+            return <StepCard key={step.id} sid={sid} item={step} onRail paused={paused} defaultOpen={step === latestThought} />;
           })}
         </div>
       )}

@@ -7,6 +7,7 @@ import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type DeviceSummary, type ServerMessage } from '@ccremote/protocol';
+import { desktopSid } from '@ccremote/protocol/antigravity';
 import { DeviceStore, LOCAL_DEVICE_ID, PAIR_ERRORS, type Device } from '../auth/devices.ts';
 import type { PasswordLogin } from '../auth/password.ts';
 import type { Notifier } from '../push/notifier.ts';
@@ -18,6 +19,7 @@ import { MAX_UPLOAD_BYTES, UploadError, saveUpload } from './uploads.ts';
 import { listProfileConversations, listDirs } from '../ingest/browse.ts';
 import { ConfigError, phoneOrigin } from '../config/load.ts';
 import { TerminalInput } from '../pty/input.ts';
+import type { AntigravityDesktop } from '../antigravity/desktop.ts';
 
 export interface ServerOptions {
   host: string;
@@ -34,6 +36,7 @@ export interface ServerOptions {
   /** VAPID 公钥；没有则不提供 Web Push */
   vapidKey?: string;
   manager: SessionManager;
+  antigravity?: AntigravityDesktop;
   log: Logger;
   version: string;
   webRoot: string | null;
@@ -125,6 +128,7 @@ interface Client {
   deviceId: string | null;
   subs: Set<string>;
   threadSubs: Set<string>;
+  desktop?: Map<string, () => void>;
   /** 积压过多时暂停增量，恢复后补发快照 */
   stale: Set<string>;
   syncing: Map<string, symbol>;
@@ -169,6 +173,9 @@ export class AppServer {
       this.http.once('error', reject);
       this.http.listen(this.o.port, this.o.host, () => {
         this.http.off('error', reject);
+        this.o.antigravity?.start(() => {
+          for (const c of this.clients) if (c.authed && c.desktop) this.sendSessions(c);
+        });
         resolve();
       });
     });
@@ -180,6 +187,7 @@ export class AppServer {
   }
 
   async close(): Promise<void> {
+    this.o.antigravity?.stop();
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
     await new Promise<void>((r) => this.http.close(() => r()));
@@ -475,7 +483,7 @@ export class AppServer {
     if (req.method !== 'POST') return json(res, 405, { error: 'method' });
     if (!this.bearer(req)) return json(res, 401, { error: '令牌无效' });
     const sid = url.searchParams.get('sid') ?? '';
-    const s = this.o.manager.get(sid);
+    const s = desktopSid(sid) ? this.o.antigravity?.sessions.find((session) => session.sid === sid) : this.o.manager.get(sid);
     if (!s || s.state === 'exited') return json(res, 404, { error: '会话不存在或已结束' });
     const declared = Number(req.headers['content-length'] ?? 0);
     if (declared > MAX_UPLOAD_BYTES) return json(res, 413, { error: '文件超过 15 MB' });
@@ -538,6 +546,18 @@ export class AppServer {
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(m));
   }
 
+  private sendSessions(c: Client) {
+    const list = this.o.manager.list();
+    const desktop = this.o.antigravity;
+    if (!c.desktop || !desktop) return this.send(c, msg('sessions', { list }));
+    for (const [sid, detach] of c.desktop) {
+      if (desktop.sessions.some((s) => s.sid === sid)) continue;
+      detach();
+      c.desktop.delete(sid);
+    }
+    this.send(c, msg('sessions', { list: [...list, ...desktop.sessions], antigravity: desktop.info }));
+  }
+
   private broadcast(m: ServerMessage): void {
     for (const c of this.clients) if (c.authed) this.send(c, m);
   }
@@ -560,6 +580,7 @@ export class AppServer {
       clearInterval(heartbeat);
       clearTimeout(authTimer);
       this.clients.delete(c);
+      c.desktop?.forEach((detach) => detach());
       c.input.cancel();
       for (const sid of this.controls.keys()) this.release(c, sid);
     });
@@ -592,6 +613,7 @@ export class AppServer {
       this.devices.touch(dev.id);
       c.authed = true;
       c.terminal = m.data.client === 'terminal';
+      if (m.data.client === 'web' && m.data.antigravity && this.o.antigravity) c.desktop = new Map();
       c.deviceId = dev.id;
       clearTimeout(authTimer);
       this.send(
@@ -606,7 +628,7 @@ export class AppServer {
         }),
       );
       for (const sid of this.controls.keys()) this.sendControl(c, sid);
-      this.send(c, msg('sessions', { list: mgr.list() }));
+      this.sendSessions(c);
       for (const q of mgr.quotaList()) this.send(c, msg('quota', q));
       if (mgr.commands.length) this.send(c, msg('commands', { list: mgr.commands }));
       return;
@@ -620,10 +642,34 @@ export class AppServer {
       const d = m.data as { sid?: string; kind?: string; key?: string };
       this.o.log.info('audit', { device: c.deviceId, type: m.t, sid: d.sid, kind: d.kind, key: d.key });
     }
+    if (m.data && 'sid' in m.data && desktopSid(m.data.sid) && m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'antigravity.send') {
+      throw new Error('请在 Antigravity 桌面端处理此操作');
+    }
     switch (m.t) {
+      case 'antigravity.create': {
+        if (!c.desktop || !this.o.antigravity || c.ws.readyState !== c.ws.OPEN) throw new Error('请在已连接的网页中创建桌面会话');
+        const sid = await this.o.antigravity.create(m.data);
+        this.send(c, msg('ack', { id: m.id, sid }));
+        return;
+      }
+      case 'antigravity.send': {
+        const { sid } = m.data;
+        if (!c.desktop?.has(sid) || !this.o.antigravity || c.ws.readyState !== c.ws.OPEN) throw new Error('请先打开桌面会话');
+        await this.o.antigravity.send(m.data);
+        this.send(c, msg('ack', { id: m.id, sid }));
+        return;
+      }
       case 'sub': {
         const mode = m.data.mode ?? 'both';
         const { sid } = m.data;
+        if (desktopSid(sid)) {
+          if (!c.desktop || !this.o.antigravity || mode !== 'thread') throw new Error('请在网页对话中打开 Antigravity');
+          c.desktop.get(sid)?.();
+          c.desktop.delete(sid);
+          const detach = this.o.antigravity.subscribe(sid, (type, items, desktopUsage) => this.send(c, msg(type, { sid, items, desktopUsage })));
+          c.desktop.set(sid, detach);
+          return;
+        }
         const info = mgr.get(sid);
         if (!info) {
           this.send(c, msg('error', { code: 'no_session', text: `会话 ${m.data.sid} 不存在` }));
@@ -657,6 +703,11 @@ export class AppServer {
         return;
       }
       case 'unsub':
+        if (desktopSid(m.data.sid)) {
+          c.desktop?.get(m.data.sid)?.();
+          c.desktop?.delete(m.data.sid);
+          return;
+        }
         c.syncing.delete(m.data.sid);
         c.subs.delete(m.data.sid);
         c.threadSubs.delete(m.data.sid);
@@ -821,7 +872,9 @@ export class AppServer {
 
   private wireManager(): void {
     const mgr = this.o.manager;
-    mgr.on('added', () => this.broadcast(msg('sessions', { list: mgr.list() })));
+    mgr.on('added', () => {
+      for (const c of this.clients) if (c.authed) this.sendSessions(c);
+    });
     mgr.on('removed', (sid) => {
       this.controls.delete(sid);
       for (const c of this.clients) {

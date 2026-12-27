@@ -136,7 +136,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
 
       <BottomNav
         active="settings"
-        attentionCount={attentionCount(st.sessions, st.readTurns)}
+        attentionCount={attentionCount(st.sessions)}
         canLaunch={st.status === 'open'}
         onNew={() => setSheet(true)}
       />

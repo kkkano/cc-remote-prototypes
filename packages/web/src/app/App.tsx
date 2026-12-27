@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { DesktopStatus } from '../home/DesktopStatus.tsx';
 import { Home } from '../home/Home.tsx';
 import { QuotaView } from '../home/QuotaView.tsx';
 import { PairView, codeFromHash } from '../pair/PairView.tsx';
@@ -11,7 +12,11 @@ import { ConnectionCheck } from './ConnectionCheck.tsx';
 function useHashRoute(): string {
   const [hash, setHash] = useState(location.hash);
   useEffect(() => {
-    const on = () => setHash(location.hash);
+    const on = () => {
+      if (location.hash === '#/antigravity') history.replaceState(history.state, '', '#/history');
+      setHash(location.hash);
+    };
+    on();
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   }, []);
@@ -49,13 +54,18 @@ export function App() {
   ) : m ? (
     session ? (
       <SessionView key={session.sid} session={session} />
+    ) : m[1]?.startsWith('ag_') && st.antigravity && st.antigravity.status !== 'online' ? (
+      <div className="empty">
+        <DesktopStatus status={st.antigravity.status} />
+        <a href={hash.endsWith('/history') ? '#/history' : '#/'}>返回会话列表</a>
+      </div>
     ) : st.status === 'open' ? (
       <p className="empty">
         这个会话不存在了。<a href="#/">返回会话列表</a>
       </p>
     ) : null
   ) : (
-    <Home />
+    <Home key={hash} showHistory={hash === '#/history'} />
   );
 
   return (

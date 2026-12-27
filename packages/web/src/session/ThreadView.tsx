@@ -81,6 +81,14 @@ function deriveTurnStatus(session: SessionInfo, items: ThreadItem[]): LiveStatus
   if (last?.kind === 'assistant' && last.phase === 'commentary' && last.text.trim()) {
     return { kind: 'thinking', label: last.text.trim() };
   }
+  if (session.agent === 'antigravity') {
+    if (last?.kind === 'tool' && last.name === 'update_focus' && last.target) return { kind: 'thinking', label: last.target };
+    if (last?.kind === 'tool' && last.status === 'done' && last.target) {
+      return { kind: 'thinking', label: `已${last.verb ?? '完成'} ${last.target}` };
+    }
+    if (last?.kind === 'thinking' && last.title) return { kind: 'thinking', label: last.title };
+    return { kind: 'thinking', label: '等待桌面返回进度…' };
+  }
   return { kind: 'thinking', label: !tools.length && session.activity ? session.activity : '思考中' };
 }
 
@@ -249,7 +257,7 @@ export function ThreadView({
   now: number;
   connStatus?: ConnStatus;
   covered: boolean;
-  onOpenTerminal: () => void;
+  onOpenTerminal?: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const result = useRef<HTMLElement>(null);
@@ -375,7 +383,7 @@ export function ThreadView({
         : session.state === 'idle' && session.activity
           ? { tone: 'warn' as const, text: session.activity }
           : userStalled
-            ? { tone: 'warn' as const, text: '已写入终端，等待 Agent 响应…（可能正在重连或卡在提示）' }
+            ? { tone: 'warn' as const, text: onOpenTerminal ? '已写入终端，等待 Agent 响应…（可能正在重连或卡在提示）' : '等待 Antigravity 桌面端响应…' }
             : null
       : null;
 
@@ -394,14 +402,24 @@ export function ThreadView({
                 <AgentMark agent={session.agent} model={session.model} size={36} />
               </div>
               <h2>{session.taskTitle || session.title}</h2>
-              <p>{session.state === 'starting' ? '正在启动…' : st.controls[session.sid]?.mine === false ? '正在等待第一条消息' : '想在这个项目里做什么？'}</p>
+              <p>{session.agent === 'antigravity' && disconnected ? '正在同步桌面记录…'
+                : session.state === 'starting' ? '正在启动…'
+                : st.controls[session.sid]?.mine === false ? '正在等待第一条消息'
+                : session.cwd ? '想在这个项目里做什么？' : '想聊点什么？'}</p>
             </div>
           )}
 
           {turns.map(({ key, blocks }) => (
             <section key={key} className="th-turn">
               {blocks.map((block) => {
-                if (block.kind === 'run') return <RunGroup key={block.key} sid={session.sid} steps={block.steps} paused={pauseMotion} />;
+                if (block.kind === 'run') {
+                  const live = session.agent === 'antigravity' && showTurnStatus && block === turns.at(-1)?.blocks.at(-1);
+                  const first = block.steps[0];
+                  if (session.agent === 'antigravity' && block.steps.length === 1 && first?.kind === 'thinking') {
+                    return <StepCard key={block.key} sid={session.sid} item={first} defaultOpen={live} paused={pauseMotion} />;
+                  }
+                  return <RunGroup key={block.key} sid={session.sid} steps={block.steps} paused={pauseMotion} live={live} />;
+                }
                 const item = block.item;
                 if (item.kind === 'tool') return <StepCard key={item.id} sid={session.sid} item={item} defaultOpen paused={pauseMotion} />;
                 if (item.kind === 'user') {
@@ -435,7 +453,7 @@ export function ThreadView({
 
           {activeQuestion && <QuestionCard key={activeQuestion.id} anchor={pendingEnd} sid={session.sid} pendingId={activeQuestion.id} disabled={!actionable} agent={session.agent} model={session.model} questions={activeQuestion.questions} />}
 
-          {terminalHelp && (
+          {terminalHelp && onOpenTerminal && (
             <div className="trust-card" role="status">
               <div className="trust-card-title">{session.startupPrompt || (slowStart ? '启动较慢' : session.interaction ? taskStatus(session) : disconnected ? '等待同步电脑' : '请在终端核对当前选项')}</div>
               <button type="button" className="btn-terminal-soft" onClick={onOpenTerminal}><IconTerminal size={15} />查看终端</button>
@@ -470,9 +488,9 @@ export function ThreadView({
                   <TurnClock since={turnSince} paused={pauseMotion} />
                   <i aria-hidden="true">·</i>
                   <span className="ks-status-text truncate">{turn.label}</span>
-                  <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
+                  {onOpenTerminal && <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
                     看终端
-                  </button>
+                  </button>}
                 </>
               ) : turn.kind === 'tool' ? (
                 <>
@@ -498,9 +516,9 @@ export function ThreadView({
             <div className="ks-status th-working ks-status-warn" role="status" aria-live="polite">
               <span className="ks-status-warn-dot" aria-hidden="true" />
               <span className="ks-status-text truncate">{idleOrErrorNotice.text}</span>
-              <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
+              {onOpenTerminal && <button type="button" className="ks-status-term-btn" onClick={onOpenTerminal}>
                 看终端
-              </button>
+              </button>}
             </div>
           )}
 

@@ -4,6 +4,8 @@ import type { ProfileSummary, QuotaGroupInfo, QuotaSnapshot, SessionInfo, Thread
 import { composeCmd, effortCmd } from '../lib/commands.ts';
 import { conn } from '../lib/conn.ts';
 import { loadHistory, pushHistory } from '../lib/store.ts';
+import { DesktopModelMark } from '../ui/DesktopModel.tsx';
+import { DesktopUsageCard, useDesktopComposer } from './DesktopComposer.tsx';
 import { useInputDraft } from './InputDraft.tsx';
 import { usePromptAttachments } from './PromptAttachments.tsx';
 import {
@@ -23,7 +25,7 @@ import {
   IconZap,
 } from '../ui/Icons.tsx';
 
-type PopoverKind = 'plus' | 'effort' | 'quota' | 'context' | null;
+type PopoverKind = 'plus' | 'effort' | 'quota' | 'context' | 'commands' | null;
 
 const EFFORT_LEVELS = [
   { id: 'low', label: 'Low' },
@@ -158,8 +160,9 @@ export function Composer({
 }) {
   const sid = session.sid;
   const alive = session.state !== 'exited';
-  const { text, setText, submitText, canSend, status, draftStatus, composing, composition } = useInputDraft(session, 'thread');
+  const { text, setText, submitText, canSend, status, composing, composition } = useInputDraft(session, 'thread');
   const [popover, setPopover] = useState<PopoverKind>(null);
+  const desktop = useDesktopComposer(session, text, setText, popover === 'commands', setPopover);
   const [effortDraft, setEffortDraft] = useState<string>(session.effort ?? profile?.effort ?? 'medium');
   const wrapRef = useRef<HTMLFormElement>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
@@ -199,7 +202,7 @@ export function Composer({
 
   const running = session.state === 'running';
   const empty = !text.trim();
-  const stop = empty && running;
+  const stop = !desktop && empty && running;
 
   const sendSlashQuick = (value: string) => {
     setPopover(null);
@@ -216,14 +219,24 @@ export function Composer({
   };
 
   const blocked = !!waitingAnswer || !!session.interaction || !!session.startupPrompt || session.state === 'starting' || (session.state === 'needs_confirm' && !hasPendingApproval);
-  const submit = () => {
-    setPopover(null);
+  const sendDisabled = !canSend || empty || desktop?.sendBlocked === true;
+  const remember = () => {
+    void pushHistory(text.trim()).then((list) => (history.current = { list, i: -1 }));
+  };
+  const submit = (asText = false) => {
     if (!alive || blocked || uploading || composing.current) return;
+    if (desktop?.command && !asText) return desktop.submitCommand();
+    setPopover(null);
     if (stop) {
       void conn.cmd({ kind: 'key', sid, key: 'Esc' }).catch((e: Error) => conn.notify('error', e.message));
       return;
     }
-    if (!canSend) return;
+    if (sendDisabled) return;
+    if (desktop) {
+      clearAttachments();
+      void submitText(desktop.send).then((sent) => { if (sent) remember(); });
+      return;
+    }
     const pending = session.pending;
     if (hasPendingApproval && pending?.kind === 'approval' && !empty) {
       void submitText(() => conn.approve(sid, pending.id, 'deny', text.trim()));
@@ -237,7 +250,7 @@ export function Composer({
     history.current = { list: [text.trim(), ...history.current.list.filter((v) => v !== text.trim())], i: -1 };
     void submitText(() => conn.cmd(payload)).then((sent) => {
       if (!sent) return;
-      void pushHistory(text.trim()).then((list) => (history.current = { list, i: -1 }));
+      remember();
       if (cmd.kind === 'slash') {
         if (/^\/(?:btw|side)(?:\s|$)/i.test(cmd.value)) onOpenSide?.();
         onSlashSent?.(cmd.value);
@@ -283,7 +296,8 @@ export function Composer({
     currentQuota?.sevenDay?.usedPercentage ??
     null;
 
-  const modelName = shortModel(session.model) || session.profile;
+  const modelName = desktop?.modelName ?? (shortModel(session.model) || session.profile);
+  const modelIcon = desktop ? <DesktopModelMark id={desktop.modelId} size={18} /> : <AgentMark agent={session.agent} model={session.model} size={18} />;
   const curEffortIdx = Math.max(0, EFFORT_LEVELS.findIndex((l) => l.id === effortDraft));
   const curEffortMeta = EFFORT_LEVELS[curEffortIdx] ?? EFFORT_LEVELS[1]!;
 
@@ -299,10 +313,12 @@ export function Composer({
   };
   const openModel = () => {
     setPopover(null);
-    onOpenModel?.();
+    if (desktop) desktop.run('model');
+    else onOpenModel?.();
   };
+  const feedback = note || desktop?.feedback;
 
-  return (
+  const form = (
     <form
       ref={wrapRef}
       className="composer k-composer"
@@ -312,6 +328,7 @@ export function Composer({
       }}
     >
       <div className="box">
+        {popover === 'commands' && desktop?.menu(() => submit(true), sendDisabled || uploading)}
         {popover === 'plus' && (
           <div className="k-pop k-attach-menu" role="menu" aria-label="输入工具">
             {onOpenSide && (
@@ -327,19 +344,23 @@ export function Composer({
               <IconHistory size={17} />历史提示词
             </button>
             <div className="k-menu-sep" role="separator" />
-            {onOpenModel && (
+            {(desktop || onOpenModel) && (
               <button type="button" role="menuitem" className="k-attach-item" aria-label="切换模型"
                 disabled={blocked || hasPendingApproval} onClick={openModel}>
-                <AgentMark agent={session.agent} model={session.model} size={17} />模型
+                {modelIcon}模型
                 <span className="truncate">{modelName}</span>
               </button>
             )}
-            <button type="button" role="menuitem" className="k-attach-item" aria-label="思考深度"
-              disabled={blocked || hasPendingApproval} onClick={() => setPopover('effort')}>
-              <IconSignal level={effortDraft} size={16} />思考深度
-              <span className="truncate">{curEffortMeta.label}</span>
+            <button type="button" role="menuitem" className="k-attach-item" aria-label={desktop ? '推理强度' : '思考深度'}
+              disabled={blocked || hasPendingApproval} onClick={() => desktop ? desktop.run('effort') : setPopover('effort')}>
+              <IconSignal level={desktop?.effort ?? effortDraft} size={16} />{desktop ? '推理强度' : '思考深度'}
+              <span className="truncate">{desktop ? desktop.effortLabel : curEffortMeta.label}</span>
             </button>
-            {onCommands && (
+            {desktop ? (
+              <button type="button" role="menuitem" className="k-attach-item" onClick={desktop.openCommands}>
+                <IconChat size={17} />快捷命令
+              </button>
+            ) : onCommands && (
               <button type="button" role="menuitem" className="k-attach-item" onClick={() => {
                 setPopover(null);
                 onCommands();
@@ -347,9 +368,9 @@ export function Composer({
                 <IconShield size={17} />权限与快捷命令
               </button>
             )}
-            <button type="button" role="menuitem" className="k-attach-item" disabled={blocked || hasPendingApproval || running}
-              onClick={() => sendSlashQuick(session.agent === 'codex' ? '/new' : '/clear')}>
-              <IconRefresh size={17} />新建干净上下文
+            <button type="button" role="menuitem" className="k-attach-item" disabled={blocked || hasPendingApproval || (!desktop && running)}
+              onClick={() => desktop ? desktop.run('new') : sendSlashQuick(session.agent === 'codex' ? '/new' : '/clear')}>
+              <IconRefresh size={17} />{desktop ? '新建会话' : '新建干净上下文'}
             </button>
           </div>
         )}
@@ -424,7 +445,8 @@ export function Composer({
         )}
 
         {/* 浮层 3：「用量」双环浮层（展示各账号分组的 5h/7d 双同心进度环、占用百分比与重置倒计时） */}
-        {popover === 'quota' && (
+        {popover === 'quota' && desktop && <DesktopUsageCard usage={desktop.usage} />}
+        {popover === 'quota' && !desktop && (
           <div className="k-pop k-quota-card" role="dialog" aria-label="实时用量配额">
             <div className="k-pop-head">
               <b>用量</b>
@@ -494,7 +516,12 @@ export function Composer({
             <div className="k-pop-head">
               <b>上下文与统计</b>
             </div>
-            <div className="k-ctx-meter">
+            {desktop ? (
+              <div className="k-ctx-kv">
+                <span>最近一次输入（含缓存）</span>
+                <b className="mono">{desktop.usage?.tokens ? `${desktop.usage.tokens.lastInput.toLocaleString()} Token` : '—'}</b>
+              </div>
+            ) : <div className="k-ctx-meter">
               <div className="k-ctx-meter-row">
                 <span>上下文</span>
                 <b className="mono">{session.ctx != null ? `${session.ctx}%` : '—'}</b>
@@ -502,7 +529,7 @@ export function Composer({
               <div className="k-ctx-bar" aria-hidden="true">
                 <span style={{ width: `${Math.max(0, Math.min(100, session.ctx ?? 0))}%` }} />
               </div>
-            </div>
+            </div>}
             <div className="k-ctx-sec">
               <div className="k-ctx-sec-title">会话</div>
               <div className="k-ctx-kv">
@@ -520,9 +547,9 @@ export function Composer({
                 <b className="mono">{stats.steps} 项</b>
               </div>
               <div className="k-ctx-kv">
-                <span>模型 / 深度</span>
+                <span>{desktop ? '最近使用模型' : '模型 / 深度'}</span>
                 <b className="mono truncate">
-                  {modelName}
+                  {desktop ? desktop.usage?.model ?? '—' : modelName}
                   {session.effort ? ` · ${session.effort}` : ''}
                 </b>
               </div>
@@ -533,7 +560,7 @@ export function Composer({
                 </div>
               )}
             </div>
-            {alive && (
+            {!desktop && alive && (
               <button
                 type="button"
                 className="k-pop-foot-link"
@@ -558,10 +585,10 @@ export function Composer({
 
         {tray}
         {status}
-        {(note || draftStatus) && (
+        {feedback && (
           <div className="composer-top-strip">
             <span className="draft" aria-live="polite">
-              {note || draftStatus}
+              {feedback}
             </span>
           </div>
         )}
@@ -571,13 +598,17 @@ export function Composer({
           rows={1}
           value={text}
           aria-label="提示词"
-          placeholder={placeholder}
+          placeholder={desktop?.waiting || placeholder}
           disabled={!alive}
           {...composition}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            desktop?.onInput(e.target.value);
+          }}
           onPaste={(e) => {
             if (e.clipboardData.files.length) {
               e.preventDefault();
+              if (desktop && !desktop.canUpload) return conn.notify('warn', '请等待新版 ccremote 后台同步后上传');
               void uploadFiles(Array.from(e.clipboardData.files));
             }
           }}
@@ -591,6 +622,8 @@ export function Composer({
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229 || composing.current) return;
+            desktop?.onKeyDown(e);
+            if (e.defaultPrevented) return;
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               submit();
@@ -598,7 +631,7 @@ export function Composer({
           }}
         />
 
-        <div className="k-composer-bar">
+        <div className={`k-composer-bar${desktop ? ' desktop-bar' : ''}`}>
           <button
             type="button"
             className={`ic k-plus-btn${popover === 'plus' ? ' open' : ''}`}
@@ -610,26 +643,33 @@ export function Composer({
           >
             <IconPlus size={24} />
           </button>
-          <button type="button" className="ic" aria-label="添加附件" title="文件和图片" disabled={!alive || uploading} onClick={chooseFiles}>
+          <button type="button" className="ic" aria-label="添加附件" title="文件和图片" disabled={!alive || uploading || (desktop && !desktop.canUpload)} onClick={chooseFiles}>
             <IconPaperclip size={21} />
           </button>
           <button
             type="button"
             className="k-meta-btn k-model-btn"
-            title={`${session.profile} · ${modelName}`}
-            aria-label={`选择模型，当前为 ${modelName}`}
-            disabled={!onOpenModel || !alive || blocked || hasPendingApproval}
+            title={desktop?.modelDescription ?? `${session.profile} · ${modelName}`}
+            aria-label={`选择模型，${desktop?.modelDescription ?? `当前为 ${modelName}`}`}
+            disabled={(!desktop && !onOpenModel) || !alive || blocked || hasPendingApproval}
             onClick={openModel}
           >
-            <AgentMark agent={session.agent} model={session.model} size={18} />
+            {modelIcon}
             <span className="truncate">{modelName}</span>
             <IconChevronDown size={14} />
           </button>
-          {(quotaPct != null || quotaGroups.length > 0) && (
+          {desktop?.effort && (
+            <button type="button" className="k-meta-btn desktop-depth-btn" aria-haspopup="dialog"
+              aria-label={`推理强度，当前为${desktop.effortLabel}（${desktop.effort}）`} title="调节推理强度"
+              disabled={!alive || blocked} onClick={() => desktop.run('effort')}>
+              <IconSignal level={desktop.effort} size={15} />{desktop.effortLabel}
+            </button>
+          )}
+          {(desktop || quotaPct != null || quotaGroups.length > 0) && (
             <button
               type="button"
-              className={`k-meta-btn${popover === 'quota' ? ' open' : ''}`}
-              aria-label="查看实时用量配额"
+              className={`k-meta-btn k-quota-btn${popover === 'quota' ? ' open' : ''}`}
+              aria-label={desktop ? '查看本会话用量' : '查看实时用量配额'}
               aria-expanded={popover === 'quota'}
               onClick={() => togglePopover('quota')}
             >
@@ -658,7 +698,8 @@ export function Composer({
           <button
             type="submit"
             className={`send-round${stop ? ' stop' : ''}`}
-            disabled={!alive || blocked || uploading || (empty && !running) || (!stop && !canSend) || !conn.ready(sid)}
+            title={!desktop?.command && desktop?.waiting || undefined}
+            disabled={!alive || blocked || uploading || (!desktop?.command && (stop ? !conn.ready(sid) : sendDisabled))}
             aria-label={stop ? '停止当前任务（Esc）' : hasPendingApproval ? '拒绝并发送' : '发送'}
           >
             {stop ? <IconStop size={16} /> : <IconSend size={21} />}
@@ -667,4 +708,5 @@ export function Composer({
       </div>
     </form>
   );
+  return <>{form}{desktop?.sheet}</>;
 }

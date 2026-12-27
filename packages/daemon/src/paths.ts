@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { desktopSid } from '@ccremote/protocol/antigravity';
 
 /** 运行时目录，默认 ~/.ccremote，可用 CCREMOTE_HOME 覆盖（测试用）。 */
 export function appHome(): string {
@@ -11,7 +12,8 @@ export const paths = {
   profiles: () => join(appHome(), 'profiles.yaml'),
   state: () => join(appHome(), 'state.json'),
   run: (sid: string) => join(appHome(), 'run', sid),
-  uploads: (sid: string) => join(appHome(), 'uploads', sid),
+  // 桌面会话不登记到 PTY 的 state.json，附件也要避开其启动清理目录。
+  uploads: (sid: string) => join(appHome(), desktopSid(sid) ? 'antigravity/uploads' : 'uploads', sid),
   lock: () => join(appHome(), 'daemon.lock'),
   devices: () => join(appHome(), 'devices.json'),
   vapid: () => join(appHome(), 'vapid.json'),

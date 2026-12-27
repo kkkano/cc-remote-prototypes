@@ -32,7 +32,7 @@ function run(exe, args, cwd = root) {
 }
 const members = run(tar, ['-tf', archive]).trim().split(/\r?\n/);
 assert(members.every((p) => p.startsWith('package/') && !p.split('/').includes('..')), '包路径不合法');
-for (const file of ['dist/cli.js', 'web/index.html', 'web/sw.js', 'web/manifest.webmanifest', 'relay/statusline.mjs', 'README.md', 'LICENSE']) assert(members.includes(`package/${file}`), `包缺少 ${file}`);
+for (const file of ['dist/cli.js', 'dist/antigravity.js', 'web/index.html', 'web/sw.js', 'web/manifest.webmanifest', 'relay/statusline.mjs', 'README.md', 'LICENSE']) assert(members.includes(`package/${file}`), `包缺少 ${file}`);
 assert(members.some((p) => p.startsWith('package/web/assets/') && p.endsWith('.js')), '包缺少网页脚本');
 run(tar, ['-xf', archive, '-C', extracted]);
 const pkg = JSON.parse(readFileSync(join(extracted, 'package', 'package.json'), 'utf8'));
@@ -68,7 +68,7 @@ function command(...args) {
 }
 assert.equal(command('--version').trim(), pkg.version);
 const help = command('help');
-for (const entry of ['run claude', 'run codex', 'attach <sid>', 'doctor', 'pair', 'service install|uninstall|status']) {
+for (const entry of ['run claude', 'run codex', 'attach <sid>', 'antigravity install', 'doctor', 'pair', 'service install|uninstall|status']) {
   assert(help.includes(`ccremote ${entry}`), `CLI 帮助缺少 ${entry}`);
 }
 assert(command('service', 'install', '--dry-run').includes('预览'));
@@ -137,7 +137,10 @@ async function firstTask(browser) {
   await expect(page.getByRole('button', { name: '开始对话' })).toBeVisible();
   assert(command('doctor').includes('手机已连通：1 台'));
   await page.getByRole('button', { name: '开始对话' }).click();
-  await expect(page.getByRole('radio', { name: /^smoke/ })).toHaveAttribute('aria-checked', 'true');
+  const profile = page.getByRole('radio', { name: /^smoke/ });
+  // 本机检测到 Antigravity 时会同时提供桌面入口，首次需要明确选择托管配置。
+  if (await page.getByRole('radio', { name: /Antigravity/ }).count()) await profile.click();
+  await expect(profile).toHaveAttribute('aria-checked', 'true');
   await page.getByLabel('项目目录').fill(project);
   await page.getByRole('button', { name: '启动', exact: true }).click();
   await expect(page.locator('.bar-top .st')).toHaveText('等你回复', { timeout: 20_000 });

@@ -1,10 +1,10 @@
 import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
-import type { AgentKind, ClientMessage, ProfileSummary, ServerMessage, SessionControl } from '@ccremote/protocol';
+import type { LaunchAgent, ClientMessage, ProfileSummary, ServerMessage, SessionControl } from '@ccremote/protocol';
 import { paths } from './paths.ts';
 import { TerminalKeys } from './pty/input.ts';
 
-type Run = { agent: AgentKind; profile?: string };
+type Run = { agent: LaunchAgent; profile?: string };
 type TerminalRequest = Run | { sid: string };
 
 export function parseTerminalArgs(cmd: 'run' | 'attach', args: string[]): TerminalRequest {

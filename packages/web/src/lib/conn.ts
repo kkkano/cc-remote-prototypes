@@ -2,7 +2,7 @@
 // 手机网络卡住时 WebSocket 看起来还开着，点出去的命令却在路上堆着，恢复后一起送达。
 // 所以：定时 ping，收不到 pong 就主动重连；命令要等电脑回 ack 才算发出，同样的命令在途时不重复发。
 import { useSyncExternalStore } from 'react';
-import type { ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionControl, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
+import type { AntigravityInfo, AntigravityUsage, ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionControl, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
 import { kvDel, kvGet, kvSet } from './store.ts';
 import { hasResult, type ReadTurns } from './tasks.ts';
@@ -25,6 +25,8 @@ export interface ConnState {
   quotaGroups: QuotaGroupInfo[];
   commands: CommandCount[];
   sessions: SessionInfo[];
+  antigravity?: AntigravityInfo;
+  desktopUsage: Record<string, AntigravityUsage | undefined>;
   quotas: Record<string, QuotaSnapshot>;
   threads: Record<string, ThreadItem[]>;
   sides: Record<string, SideChatState>;
@@ -81,7 +83,7 @@ export class Conn {
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
   private noticeTimers = new Map<number, number>();
-  state: ConnState = { status: 'connecting', capabilities: [], threadReady: new Set(), termReady: new Set(), controls: {}, readTurns: {}, serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, sides: {}, notices: [], device: null, push: null };
+  state: ConnState = { status: 'connecting', capabilities: [], threadReady: new Set(), termReady: new Set(), controls: {}, readTurns: {}, serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, desktopUsage: {}, sides: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -103,9 +105,10 @@ export class Conn {
   }
 
   /** 调用后台程序的 REST 接口（带设备令牌）；失败时抛出带中文说明的错误 */
-  async api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  async api<T>(path: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
     const res = await fetch(path, {
       method: init.method ?? 'GET',
+      signal: init.signal,
       headers: { authorization: `Bearer ${this._token ?? ''}`, ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}) },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
@@ -134,7 +137,7 @@ export class Conn {
     this.set({ status: 'connecting' });
     this.handshake = setTimeout(() => { if (this.ws === ws) this.reconnectNow(); }, 10_000);
     ws.onopen = () => {
-      if (this.ws === ws) ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token, client: 'web' } }));
+      if (this.ws === ws) ws.send(JSON.stringify({ v: 1, t: 'auth', data: { token: this._token, client: 'web', antigravity: true } }));
     };
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
@@ -164,7 +167,7 @@ export class Conn {
     this.threadSubs.clear();
     this.sinks.clear();
     this.lastSeq.clear();
-    this.set({ authFailure: undefined, device: null, push: null, sessions: [], threads: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, capabilities: [], serverVersion: null, refreshRequired: false });
+    this.set({ authFailure: undefined, device: null, push: null, sessions: [], antigravity: undefined, threads: {}, desktopUsage: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, capabilities: [], serverVersion: null, refreshRequired: false });
   }
 
   private disconnect(): void {
@@ -236,8 +239,9 @@ export class Conn {
   private syncReadTurns(sessions: SessionInfo[]): void {
     const device = this.state.device?.id;
     if (!device) return;
-    const before = new Set(this.state.sessions.map((s) => s.taskId ?? s.sid));
-    const current = new Set(sessions.map((s) => s.taskId ?? s.sid));
+    const tasks = (list: SessionInfo[]) => new Set(list.filter((s) => s.agent !== 'antigravity').map((s) => s.taskId ?? s.sid));
+    const before = tasks(this.state.sessions);
+    const current = tasks(sessions);
     const readTurns = { ...this.state.readTurns };
     for (const task of before) {
       if (current.has(task)) continue;
@@ -258,6 +262,7 @@ export class Conn {
     this.syncReadTurns(sessions);
     const ids = new Set(sessions.map((s) => s.sid));
     const threads = { ...this.state.threads };
+    const desktopUsage = { ...this.state.desktopUsage };
     const sides = { ...this.state.sides };
     const controls = { ...this.state.controls };
     const threadReady = new Set(this.state.threadReady);
@@ -265,6 +270,7 @@ export class Conn {
     for (const sid of new Set([...Object.keys(threads), ...Object.keys(sides), ...Object.keys(controls), ...this.threadSubs, ...this.sinks.keys()])) {
       if (ids.has(sid)) continue;
       delete threads[sid];
+      delete desktopUsage[sid];
       delete sides[sid];
       delete controls[sid];
       this.threadSubs.delete(sid);
@@ -274,7 +280,7 @@ export class Conn {
       threadReady.delete(sid);
       termReady.delete(sid);
     }
-    this.set({ sessions, threads, sides, controls, threadReady, termReady });
+    this.set({ sessions, threads, desktopUsage, sides, controls, threadReady, termReady });
   }
 
   private onMessage(m: ServerMessage): void {
@@ -292,7 +298,7 @@ export class Conn {
       case 'sessions':
         clearTimeout(this.handshake);
         this.replaceSessions(m.data.list);
-        return this.set({ status: 'open' });
+        return this.set({ status: 'open', antigravity: m.data.antigravity });
       case 'commands':
         return this.set({ commands: m.data.list });
       case 'session': {
@@ -312,7 +318,11 @@ export class Conn {
         return this.set({ quotas: { ...this.state.quotas, [m.data.group]: m.data } });
       case 'thread.snapshot':
         if (!this.threadSubs.has(m.data.sid)) return;
-        return this.set({ threadReady: new Set(this.state.threadReady).add(m.data.sid), threads: { ...this.state.threads, [m.data.sid]: m.data.items } });
+        return this.set({
+          threadReady: new Set(this.state.threadReady).add(m.data.sid),
+          threads: { ...this.state.threads, [m.data.sid]: m.data.items },
+          desktopUsage: { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage },
+        });
       case 'side.state':
         if (!this.threadSubs.has(m.data.sid) && !this.sinks.has(m.data.sid)) return;
         return this.set({ sides: { ...this.state.sides, [m.data.sid]: m.data.side } });
@@ -330,7 +340,10 @@ export class Conn {
             next.push(item);
           }
         }
-        return this.set({ threads: { ...this.state.threads, [m.data.sid]: next } });
+        return this.set({
+          threads: { ...this.state.threads, [m.data.sid]: next },
+          ...(m.data.desktopUsage && { desktopUsage: { ...this.state.desktopUsage, [m.data.sid]: m.data.desktopUsage } }),
+        });
       }
       case 'term.snapshot':
         if (!this.sinks.has(m.data.sid) || m.data.seq < (this.lastSeq.get(m.data.sid) ?? 0)) return;
@@ -517,7 +530,7 @@ export class Conn {
     });
   }
 
-  private agentOf(sid: string): 'claude' | 'codex' {
+  private agentOf(sid: string): SessionInfo['agent'] {
     return this.state.sessions.find((s) => s.sid === sid)?.agent ?? 'claude';
   }
 

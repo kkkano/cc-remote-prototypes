@@ -2,7 +2,8 @@ import { cpSync, existsSync, rmSync } from 'node:fs';
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: { cli: 'src/cli.ts' },
+  entry: { cli: 'src/cli.ts', antigravity: 'src/antigravity/main.ts' },
+  splitting: false, // Sidecar 随安装命令独立复制到 Antigravity 的 Automations 目录
   format: 'esm',
   platform: 'node',
   target: 'node22',

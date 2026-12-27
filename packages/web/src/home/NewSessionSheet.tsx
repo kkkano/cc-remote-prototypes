@@ -2,43 +2,21 @@
 // 按 Profile 列出全部项目或指定目录的 Claude/Codex 记录，退出外部终端后才能恢复。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ConversationSummary, LaunchCheck, ProfileSummary } from '@ccremote/protocol';
-import { conn } from '../lib/conn.ts';
+import { DESKTOP_TITLE_LIMIT, validDesktopModel } from '@ccremote/protocol/antigravity';
+import { desktopModelInfo, desktopOperationId, saveDesktopModel } from '../lib/antigravity.ts';
+import { conn, useConn } from '../lib/conn.ts';
 import { ago, useNow } from '../lib/time.ts';
+import { DesktopEffort, DesktopModelMark, DesktopModelSheet } from '../ui/DesktopModel.tsx';
 import { EffortSlider } from '../ui/EffortSlider.tsx';
-import { AgentMark, IconCheck, IconChevronDown, IconFolder, IconSearch, IconX } from '../ui/Icons.tsx';
+import { AgentMark, IconCheck, IconChevronDown, IconChevronRight, IconFolder, IconSearch, IconX } from '../ui/Icons.tsx';
 import { Sheet } from '../ui/Sheet.tsx';
 import { DirBrowser } from './DirBrowser.tsx';
+import { DesktopProjects, ProjectLabel } from './DesktopProjects.tsx';
+import { DesktopStatus } from './DesktopStatus.tsx';
+import { launchSession, listConversations, matchesConversation, recentLaunches, shortCwd } from './conversations.ts';
 
-const RECENT_KEY = 'ccremote.recentCwds';
-const LAST_PROFILE_KEY = 'ccremote.lastProfile';
-const LAUNCHES_KEY = 'ccremote.recentLaunches';
-type RecentLaunch = { profile: string; cwd: string };
 /** 输入目录时停顿这么久再查已有对话 */
 const CONVO_DEBOUNCE_MS = 400;
-
-function recentLaunches(): RecentLaunch[] {
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(LAUNCHES_KEY) ?? 'null');
-    if (Array.isArray(stored)) {
-      return stored.filter((item) => typeof item?.profile === 'string' && typeof item.cwd === 'string' && item.cwd.trim());
-    }
-    // 旧版本仅能确定最近一次的配对，其他目录仍作为手动候选。
-    const last = localStorage.getItem(LAST_PROFILE_KEY);
-    const dirs: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
-    if (!Array.isArray(dirs)) return [];
-    return dirs.filter((dir) => typeof dir === 'string' && dir.trim())
-      .map((cwd, index) => ({ profile: index === 0 && last ? last : '', cwd }));
-  } catch {
-    return [];
-  }
-}
-
-function rememberLaunch(profile: string, cwd: string) {
-  const others = recentLaunches().filter((item) => item.profile !== profile || item.cwd !== cwd);
-  try {
-    localStorage.setItem(LAUNCHES_KEY, JSON.stringify([{ profile, cwd }, ...others].slice(0, 16)));
-  } catch { /* 本机存储受限时仍进入已启动的会话。 */ }
-}
 
 async function checkLaunch(profile: string, cwd: string): Promise<LaunchCheck> {
   if (!conn.state.capabilities.includes('launch-check')) return {};
@@ -49,18 +27,30 @@ function describe(p: ProfileSummary): string {
   return [p.model ? p.model : '默认模型', p.effort ? p.effort : null].filter(Boolean).join(' · ');
 }
 
-function shortCwd(cwd: string): string {
-  const clean = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
-  const parts = clean.split('/');
-  return parts[parts.length - 1] || cwd;
-}
-
-export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummary[]; onClose: () => void }) {
+export function NewSessionSheet({ profiles, onClose, desktopDefaults }: {
+  profiles: ProfileSummary[];
+  onClose: () => void;
+  desktopDefaults?: { projectId?: string; model?: string };
+}) {
+  const { antigravity, status } = useConn();
   const [recent] = useState(recentLaunches);
   const lastName = recent[0]?.profile;
   const last = profiles.find((p) => p.name === lastName);
   const ordered = last ? [last, ...profiles.filter((p) => p !== last)] : profiles;
-  const [picked, setPicked] = useState(last?.name ?? (!lastName && profiles.length === 1 ? profiles[0]!.name : ''));
+  // null 专用于桌面入口，允许用户的启动配置也叫 Antigravity。
+  const [picked, setPicked] = useState<string | null>(() => {
+    if (desktopDefaults || (!profiles.length && antigravity)) return null;
+    return last?.name ?? (!lastName && !antigravity && profiles.length === 1 ? profiles[0]!.name : '');
+  });
+  const desktop = picked === null ? antigravity : undefined;
+  const [projectId, setProjectId] = useState(desktopDefaults?.projectId ?? '');
+  const [model, setModel] = useState(desktopDefaults?.model);
+  const [picker, setPicker] = useState<{ field: 'project' | 'model'; open: boolean }>();
+  const closePicker = () => setPicker((current) => current && { ...current, open: false });
+  const [title, setTitle] = useState('');
+  const creation = useRef<{ key: string; operationId: string } | null>(null);
+  const project = !projectId && desktop?.projects.length === 1 ? desktop.projects[0] : desktop?.projects.find((p) => p.id === projectId);
+  const canCreate = desktop?.status === 'online' && desktop.capabilities?.includes('create');
   const profile = profiles.find((p) => p.name === picked);
   const [cwd, setCwd] = useState(() => last ? recent[0]!.cwd : '');
   const [problem, setProblem] = useState<'engine' | 'cwd' | null>(null);
@@ -84,9 +74,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
     if (!convos) return [];
     const q = convoQuery.trim().toLowerCase();
     if (!q) return convos;
-    return convos.filter(
-      (c) => c.title.toLowerCase().includes(q) || c.cwd.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
-    );
+    return convos.filter((c) => matchesConversation(c, q));
   }, [convos, convoQuery]);
 
   const choose = (next: ProfileSummary) => {
@@ -133,15 +121,14 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
     setConvos(null);
     setConvoError('');
     if (!profile || historyDir === '') return;
-    let live = true;
+    const controller = new AbortController();
     const t = window.setTimeout(() => {
-      conn
-        .api<{ list: ConversationSummary[] }>(`/api/conversations?profile=${encodeURIComponent(profile.name)}${historyDir ? `&cwd=${encodeURIComponent(historyDir)}` : ''}`)
-        .then((r) => live && setConvos(r.list))
-        .catch((e: Error) => live && setConvoError(e.message));
+      listConversations(profile.name, historyDir, controller.signal)
+        .then((list) => !controller.signal.aborted && setConvos(list))
+        .catch((e: Error) => !controller.signal.aborted && setConvoError(e.message));
     }, historyDir ? CONVO_DEBOUNCE_MS : 0);
     return () => {
-      live = false;
+      controller.abort();
       clearTimeout(t);
     };
   }, [historyDir, profile]);
@@ -151,7 +138,7 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
     if (!profile || !dir || busy || problem === 'engine' || (!conversation && problem === 'cwd')) return;
     setBusy(true);
     try {
-      const sid = await conn.request('launch', {
+      const sid = await launchSession({
         profile: profile.name,
         cwd: dir,
         ...(effort ? { effort } : {}),
@@ -159,7 +146,6 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
         ...(debug ? { debug } : {}),
         ...(conversation ? { resume: conversation.id } : {}),
       });
-      rememberLaunch(profile.name, dir);
       onClose();
       if (sid) location.hash = `#/s/${sid}`;
     } catch (e) {
@@ -170,19 +156,54 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
     }
   };
 
+  const createDesktop = async () => {
+    if (busy || !canCreate || !project || !validDesktopModel(model) || status !== 'open') return;
+    const data = { projectId: project.id, title: title.trim() || undefined, model };
+    const key = JSON.stringify(data);
+    if (creation.current?.key !== key) creation.current = { key, operationId: desktopOperationId() };
+    setBusy(true);
+    try {
+      const sid = await conn.request('antigravity.create', { ...data, operationId: creation.current.operationId });
+      if (!sid) throw new Error('请在历史会话中核对创建结果');
+      saveDesktopModel(sid, model);
+      onClose();
+      location.hash = `#/s/${sid}`;
+    } catch (e) {
+      conn.notify('error', (e as Error).message);
+      setBusy(false);
+    }
+  };
+
+  if (canCreate && picker?.open && picker.field === 'project') {
+    return (
+      <Sheet key="project" title="选择桌面项目" onClose={closePicker}>
+        <DesktopProjects projects={desktop.projects} selected={project} onSelect={(id) => { setProjectId(id); closePicker(); }} />
+      </Sheet>
+    );
+  }
+  if (canCreate && picker?.open && picker.field === 'model') {
+    return <DesktopModelSheet creating value={model} onChange={(id) => { setModel(id); closePicker(); }} onClose={closePicker} />;
+  }
+
   return (
-    <Sheet title="新会话" onClose={onClose} footer={profile && !browsing && (
+    <Sheet title="新会话" onClose={onClose} footer={canCreate ? (
+      <div className="launch-sticky-foot">
+        <button type="submit" form="launch-desktop" className="primary" disabled={busy || !project || !validDesktopModel(model) || status !== 'open'}>
+          {busy ? '创建中…' : '创建会话'}
+        </button>
+      </div>
+    ) : profile && !browsing && (
       <div className="launch-sticky-foot">
         <button type="submit" form="launch-session" className="primary" disabled={busy || !cwd.trim() || !!problem}>
           {busy ? '启动中…' : '启动'}
         </button>
       </div>
     )}>
-      {!profiles.length && <p role="alert" className="field-err" tabIndex={-1} data-autofocus>电脑没有启动配置。请在电脑上运行 ccremote doctor，按提示配置 Claude 或 Codex，然后重启后台。</p>}
-      {!!profiles.length && !profile && (
+      {!profiles.length && !antigravity && <p role="alert" className="field-err" tabIndex={-1} data-autofocus>电脑没有启动配置。请在电脑上运行 ccremote doctor，按提示配置 Claude 或 Codex，然后重启后台。</p>}
+      {!!profiles.length && !profile && !desktop && (
         <p className={lastName ? 'field-err' : 'field-note'}>{lastName ? '上次的配置已不可用，请重新选择' : '选择启动配置'}</p>
       )}
-      <div role="radiogroup" aria-label="启动配置" className={`profiles${profiles.length >= 2 ? ' profiles-grid' : ''}`}>
+      <div role="radiogroup" aria-label="启动配置" className={`profiles${profiles.length + (antigravity ? 1 : 0) >= 2 ? ' profiles-grid' : ''}`}>
         {ordered.map((p) => (
           <button key={p.name} type="button" role="radio" aria-checked={p.name === picked} className="row profile-card"
             disabled={busy} ref={p.name === picked ? selected : undefined} onClick={() => choose(p)}
@@ -195,7 +216,51 @@ export function NewSessionSheet({ profiles, onClose }: { profiles: ProfileSummar
             {p.name === picked && <span className="profile-check"><IconCheck size={13} /></span>}
           </button>
         ))}
+        {antigravity && (
+          <button type="button" role="radio" aria-checked={!!desktop} className="row profile-card" disabled={busy} data-autofocus={desktop && !picker || undefined}
+            onClick={() => { setPicked(null); setProblem(null); setBrowsing(false); }}>
+            <AgentMark agent="antigravity" size={24} />
+            <span className="stack">
+              <span className="t truncate">Antigravity</span>
+              <span className="d truncate">{antigravity.status === 'online' ? '桌面客户端' : '桌面未连接'}</span>
+            </span>
+            {desktop && <span className="profile-check"><IconCheck size={13} /></span>}
+          </button>
+        )}
       </div>
+      {desktop && <DesktopStatus status={desktop.status} />}
+      {desktop?.status === 'online' && !canCreate && (
+        <p className="desktop-status" role="status">{desktop.capabilities ? '请更新 Antigravity 的 ccremote 组件，并在 Automations 中重新启动。' : '请重启电脑上的 ccremote 后台以启用新会话。'}</p>
+      )}
+      {desktop && canCreate && (
+        <form id="launch-desktop" className="launch-opts" onSubmit={(e) => { e.preventDefault(); void createDesktop(); }}>
+          <div className="field">
+            <span>桌面项目</span>
+            <button type="button" className="desktop-option desktop-field" aria-haspopup="dialog" aria-label={`桌面项目，${project?.name ?? '未选择'}`}
+              disabled={busy || !desktop.projects.length} data-autofocus={picker?.field === 'project' || undefined} onClick={() => setPicker({ field: 'project', open: true })}>
+              <ProjectLabel project={project} />
+              <IconChevronRight size={16} />
+            </button>
+          </div>
+          {!desktop.projects.length && <p className="field-err" role="alert">请先在 Antigravity 桌面端打开项目。</p>}
+          <div className="field">
+            <span>模型</span>
+            <button type="button" className="desktop-option desktop-field" aria-haspopup="dialog" disabled={busy}
+              data-autofocus={picker?.field === 'model' || undefined} onClick={() => setPicker({ field: 'model', open: true })}>
+              <span className="desktop-mark"><DesktopModelMark id={model ?? 'flash'} /></span>
+              <span className="sr-only">Antigravity 模型，</span>
+              <span className="truncate">{desktopModelInfo(model).model?.label ?? model ?? 'Flash'}</span>
+              {!model && <small>默认</small>}
+              <IconChevronRight size={16} />
+            </button>
+          </div>
+          <DesktopEffort value={model} onChange={setModel} disabled={busy} />
+          <label className="field">
+            <span>会话标题（可选）</span>
+            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="发送消息后自动生成" maxLength={DESKTOP_TITLE_LIMIT} disabled={busy} />
+          </label>
+        </form>
+      )}
       {problem === 'engine' && <p role="alert" className="field-err">电脑找不到此配置的启动程序，请切换配置或在电脑上检查引擎。</p>}
       {profile && browsing && (
         <DirBrowser

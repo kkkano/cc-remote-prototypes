@@ -1,6 +1,7 @@
 import type { AgentKind, SessionState } from '@ccremote/protocol';
 
 export function agentLabel({ agent, model }: { agent: AgentKind; model?: string | null }) {
+  if (agent === 'antigravity') return 'Antigravity';
   if (model && /gemini/i.test(model)) return 'Gemini';
   return agent === 'codex' ? 'Codex' : 'Claude';
 }

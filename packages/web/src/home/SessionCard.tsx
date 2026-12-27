@@ -37,7 +37,7 @@ export function SessionCard({ s, title, now }: { s: SessionInfo; title: string; 
   const disabled = !!busy || st.status !== 'open';
   const terminal = !!s.startupPrompt || (s.state === 'idle' && !!s.associating) || (s.state === 'starting' && now - s.startedAt > 5000) || (s.state === 'needs_confirm' && !actionable);
   const running = s.state === 'running';
-  const time = running ? hms((now - (s.turnStartedAt ?? s.startedAt)) / 1000) : ago(pending?.createdAt ?? s.turn?.endedAt ?? s.lastEventAt, now);
+  const time = running && s.agent !== 'antigravity' ? hms((now - (s.turnStartedAt ?? s.startedAt)) / 1000) : ago(pending?.createdAt ?? s.turn?.endedAt ?? s.lastEventAt, now);
   const project = [s.title !== title && s.title, s.branch].filter(Boolean).join(' · ');
   const agent = agentLabel(s);
   const handoff = control && (!control.mine || control.draft);

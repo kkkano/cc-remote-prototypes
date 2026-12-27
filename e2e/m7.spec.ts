@@ -257,3 +257,55 @@ test('新会话历史对话列表支持搜索、收起展开，且底部启动�
   await expect(launchBtn).toBeVisible();
 });
 
+test('首页历史会话按需读取、合并共用记录，部分配置失败后可刷新和筛选', async ({ page }) => {
+  let requests = 0;
+  let failCodex = true;
+  await page.route('**/api/conversations?*', (route) => {
+    requests++;
+    if (failCodex && new URL(route.request().url()).searchParams.get('profile') === 'codex-fake') {
+      return route.fulfill({ status: 503, json: { error: '暂时不可用' } });
+    }
+    return route.continue();
+  });
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  await expect(page.getByRole('button', { name: '新会话' })).toBeEnabled();
+  const current = page.getByRole('link', { name: '当前会话' });
+  const history = page.getByRole('link', { name: '历史会话' });
+  await expect(current).toHaveAttribute('aria-current', 'page');
+  expect(requests).toBe(0);
+  await history.tap();
+  await expect(history).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('alert')).toContainText('codex-fake');
+  const claude = page.getByRole('button', { name: /电脑上的 Claude 项目/ });
+  await expect(claude).toHaveCount(1);
+  failCodex = false;
+  await page.getByRole('button', { name: '刷新历史会话' }).tap();
+  const codex = page.getByRole('button', { name: /电脑上的 Codex 项目/ });
+  await expect(codex).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  const filter = page.getByRole('button', { name: '筛选启动配置' });
+  await filter.tap();
+  await page.getByRole('dialog').getByRole('button', { name: 'codex-fake' }).tap();
+  await expect(claude).toHaveCount(0);
+  await page.getByRole('button', { name: '搜索历史会话' }).tap();
+  const search = page.getByRole('searchbox');
+  await search.fill('11111111-AAAA');
+  await expect(page.getByText('没有匹配的历史会话')).toBeVisible();
+  await filter.tap();
+  await page.getByRole('dialog').getByRole('button', { name: '全部配置' }).tap();
+  await expect(claude).toContainText('computer-project');
+  await expect(codex).toHaveCount(0);
+  await claude.tap();
+  const sheet = page.getByRole('dialog', { name: '选择启动配置' });
+  await expect(sheet.getByRole('button', { name: /missing-engine/ })).toBeVisible();
+  await sheet.getByRole('button', { name: /^fake/ }).tap();
+  await expect(page.locator('.bar-top .st')).toHaveText('等你回复');
+  const url = page.url();
+  await page.getByRole('link', { name: '返回会话列表' }).tap();
+  await expect(current).toHaveAttribute('aria-current', 'page');
+  await history.tap();
+  await expect(claude).toContainText('打开');
+  await claude.tap();
+  await expect(page).toHaveURL(url);
+});
+

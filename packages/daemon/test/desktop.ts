@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { silentLogger } from '../src/log.ts';
+import type { AntigravityDesktop } from '../src/antigravity/desktop.ts';
 import { PtyHost } from '../src/pty/host.ts';
 import { LimitScheduler } from '../src/sched/limits.ts';
 import { AppServer } from '../src/server/server.ts';
@@ -12,7 +13,7 @@ import { fakeProfile, FAKE_CODEX, freePort, tmp, until } from './helpers.ts';
 
 export const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
-export async function startDesktop(webRoot: string | null, options: { home?: string; token?: string; port?: number } = {}) {
+export async function startDesktop(webRoot: string | null, options: { home?: string; token?: string; port?: number; antigravity?: AntigravityDesktop } = {}) {
   const { home = tmp(), token = randomBytes(24).toString('base64url') } = options;
   process.env.CCREMOTE_HOME = home;
   const port = options.port ?? await freePort();
@@ -29,7 +30,7 @@ export async function startDesktop(webRoot: string | null, options: { home?: str
   manager.restore();
   const limits = new LimitScheduler({ manager, log: silentLogger, submitDelayMs: 50 });
   limits.start();
-  const server = new AppServer({ host: '127.0.0.1', port, token, manager, limits, log: silentLogger, version: VERSION, webRoot, submitDelayMs: 30 });
+  const server = new AppServer({ host: '127.0.0.1', port, token, manager, limits, antigravity: options.antigravity, log: silentLogger, version: VERSION, webRoot, submitDelayMs: 30 });
   await server.listen();
   let closing: Promise<void> | undefined;
   return {

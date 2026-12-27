@@ -355,7 +355,7 @@ test('连接旧后台仍能发消息，待办引导到终端', async ({ page }) 
   expect(inputLog()).toBe(before + '\r');
 });
 
-test('同名会话可区分，慢启动与已安排续跑的任务不计入待办', async ({ page }) => {
+test('同名会话可区分，待办只统计需要操作的确认和手动续跑', async ({ page }) => {
   const startedAt = Date.now() - 20_000;
   const common = { title: '同一项目', agent: 'claude', profile: 'fake', cwd: E2E_WORK, startedAt, lastEventAt: startedAt };
   const limit = { type: 'five_hour', strategy: 'wait', retries: 0, resetsAt: Math.floor(Date.now() / 1000) + 600 };
@@ -366,8 +366,12 @@ test('同名会话可区分，慢启动与已安排续跑的任务不计入待�
       if (m.t === 'sessions') m.data.list = [
         { ...common, sid: 'slow1', state: 'starting' },
         { ...common, sid: 'trust', state: 'starting', startupPrompt: '确认工作区信任' },
+        { ...common, sid: 'reply', state: 'needs_confirm', interaction: { pendingId: 'sent', status: 'awaitingFeedback' } },
         { ...common, sid: 'auto1', state: 'limited', limit: { ...limit, resumeAt: limit.resetsAt } },
+        { ...common, sid: 'auto2', state: 'exited', interrupted: true, limit: { ...limit, resumeAt: limit.resetsAt } },
         { ...common, sid: 'limit', state: 'limited', limit: { ...limit, resumeAt: null, cancelled: true } },
+        { ...common, sid: 'crash', state: 'exited', unexpectedExit: true },
+        { ...common, sid: 'error', state: 'error' },
         { ...common, sid: 'idle1', state: 'idle' },
       ];
       ws.send(JSON.stringify(m));
@@ -375,16 +379,20 @@ test('同名会话可区分，慢启动与已安排续跑的任务不计入待�
   });
   await page.goto(`/#token=${E2E_TOKEN}`);
   const titles = page.locator('.task-row .title');
-  await expect(titles).toHaveCount(5);
-  expect(new Set(await titles.allTextContents()).size).toBe(5);
+  await expect(titles).toHaveCount(9);
+  expect(new Set(await titles.allTextContents()).size).toBe(9);
   const active = page.getByRole('region', { name: '进行中' });
-  await expect(active.locator('li')).toHaveCount(2);
+  await expect(active.locator('li')).toHaveCount(4);
   await expect(active).toContainText('启动较慢');
   await expect(active).toContainText('自动继续');
-  await expect(active.getByRole('link', { name: '查看终端' })).toHaveAttribute('href', '#/s/slow1/term');
+  await expect(active).toContainText('自动恢复');
+  await expect(active).toContainText('等待电脑确认');
+  await expect(active.locator('li').filter({ hasText: '启动较慢' }).getByRole('link', { name: '查看终端' })).toHaveAttribute('href', '#/s/slow1/term');
   const needs = page.getByRole('region', { name: '需要我处理' });
   await expect(needs).toContainText('确认工作区信任');
   await expect(needs.locator('a.title')).toHaveText([/^trust ·/, /^limit ·/]);
+  await expect(page.getByRole('region', { name: '最近结果' })).toContainText('执行失败');
+  await expect(page.getByRole('region', { name: '其他会话' })).toContainText('意外退出');
   await expect(page.locator('.dock-badge')).toHaveText('2');
   await expect(page.getByLabel('未读结果')).toHaveCount(0);
 });
@@ -542,10 +550,16 @@ test('草稿刷新后还在；发送后可以从历史填回', async ({ page }) 
   await openSession(page);
   const box = page.getByLabel('提示词', { exact: true });
   await box.fill('还没写完的草稿');
-  await expect(page.locator('.composer .draft')).toHaveText('草稿已保存');
+  const height = await page.locator('.composer').evaluate((el) => el.clientHeight);
+  await expect.poll(async () => {
+    const { origins } = await page.context().storageState({ indexedDB: true });
+    return origins.some((origin) => JSON.stringify(origin.indexedDB).includes('还没写完的草稿'));
+  }).toBe(true);
+  await expect(page.locator('.composer .draft')).toHaveCount(0);
+  expect(await page.locator('.composer').evaluate((el) => el.clientHeight)).toBe(height);
   await page.reload();
   await expect(box).toHaveValue('还没写完的草稿');
-  await expect(page.locator('.composer .draft')).toHaveText('已恢复草稿');
+  await expect(page.locator('.composer .draft')).toHaveCount(0);
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect(box).toHaveValue('');
   await page.getByRole('button', { name: '更多输入工具' }).click();

@@ -36,6 +36,7 @@ export function Sheet({ title, onClose, children, note, footer }: { title: strin
     const body = ref.current?.querySelector('.sheet-body');
     const target = body?.querySelector<HTMLElement>('[data-autofocus]') ?? body?.querySelector<HTMLElement>('button:enabled, input:enabled, select:enabled');
     (target ?? ref.current?.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
+    if (target?.hasAttribute('data-autofocus')) target.scrollIntoView({ block: 'nearest' });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close.current();
     };

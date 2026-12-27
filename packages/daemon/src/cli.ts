@@ -11,6 +11,8 @@ import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
 import { stringify } from 'yaml';
 import { webRoot } from './assets.ts';
+import { AntigravityDesktop } from './antigravity/desktop.ts';
+import { installSidecar } from './antigravity/install.ts';
 import { DeviceStore } from './auth/devices.ts';
 import { PASSWORD_MIN_LENGTH, PasswordLogin, passwordProblem, readPassword, removePassword, setPassword } from './auth/password.ts';
 import { checkProfiles, NO_ENGINES } from './config/check.ts';
@@ -40,6 +42,7 @@ const HELP = `ccremote ${VERSION}
   ccremote attach <sid>                            回到运行中的终端
                                                    Ctrl+] 分离并保留进程，Ctrl+G 接回操作
                                                    Ctrl+C 和 Esc 传给当前引擎
+  ccremote antigravity install                     安装或更新桌面 Sidecar，在 Automations 中启用
   ccremote token                                   显示本机访问地址（含本机令牌）
   ccremote pair                                    配对一台手机（显示二维码和配对码）
   ccremote devices [revoke <设备 id>]              列出已配对的设备 / 吊销一台
@@ -146,6 +149,7 @@ async function cmdStart(argv: string[]): Promise<void> {
   limits.start();
   notifier.attach(manager);
   const server = new AppServer({
+    antigravity: new AntigravityDesktop(),
     limits,
     host,
     port,
@@ -496,6 +500,10 @@ async function main(): Promise<void> {
     switch (cmd) {
       case 'start':
         return await cmdStart(rest);
+      case 'antigravity':
+        if (rest.length !== 1 || rest[0] !== 'install') throw new Error('用法：ccremote antigravity install');
+        process.stdout.write(`已安装到 ${installSidecar()}\n在 Antigravity Desktop → Automations 启用或重新启动 ccremote。已配对的设备可新建、读取桌面主会话并以用户身份续聊。\n`);
+        return;
       case 'run':
       case 'attach': {
         const request = parseTerminalArgs(cmd, rest);

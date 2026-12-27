@@ -1,5 +1,4 @@
-// 手机上传的附件（图片、文档、代码、日志等）：保存到 ~/.ccremote/uploads/<sid>/，返回电脑上的绝对路径，由手机插进提示词。
-// 提示词里写电脑上的绝对路径，Claude Code / Codex 均可用文件读取工具直接查看图片、PDF 或文本代码。
+// 手机上传的附件保存到对应会话的目录，返回电脑上的绝对路径，由手机插进提示词。
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
