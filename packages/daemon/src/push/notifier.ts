@@ -1,6 +1,7 @@
 // 推送触发：需要确认、长任务结束、额度用尽、出错、意外退出（plan M4）。
 // 同一会话的同一类推送在 throttle 时间内只发一条；静音的会话不推。
 import type { SessionInfo, SessionState } from '@ccremote/protocol';
+import type { DesktopResult } from '../antigravity/desktop.ts';
 import type { Logger } from '../log.ts';
 import type { SessionManager } from '../session/manager.ts';
 
@@ -17,7 +18,7 @@ export interface PushMessage {
 
 export interface Channel {
   readonly name: string;
-  send(m: PushMessage): Promise<void>;
+  send(m: PushMessage, deviceId?: string): Promise<void>;
 }
 
 export interface NotifierOptions {
@@ -34,6 +35,15 @@ function minutes(ms: number): string {
   return `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分钟` : ''}`;
 }
 
+function completed(name: string, durationMs: number, longTaskMs: number) {
+  if (durationMs < longTaskMs) return null;
+  return { kind: 'done' as const, title: `本轮已完成：${name}`, body: `耗时${minutes(durationMs)}，打开查看结果` };
+}
+
+function failed(name: string) {
+  return { kind: 'error' as const, title: `执行失败：${name}`, body: '打开会话查看原因' };
+}
+
 /** 状态变化 → 要不要推、推什么。纯函数，方便测试。 */
 export function decide(prev: SessionState | undefined, info: SessionInfo, previousId: string | null, now: number, longTaskMs: number): Omit<PushMessage, 'sid' | 'path'> | null {
   const s = info.state;
@@ -43,8 +53,8 @@ export function decide(prev: SessionState | undefined, info: SessionInfo, previo
     if (info.pending?.kind === 'question') return { kind: 'confirm', title: `需要回答：${name}`, body: '打开会话回答问题' };
     return { kind: 'confirm', title: `需要确认：${name}`, body: '打开会话核对待办' };
   }
-  if (s === 'idle' && turn?.outcome === 'completed' && turn.id !== previousId && turn.endedAt != null && turn.endedAt - turn.startedAt >= longTaskMs) {
-    return { kind: 'done', title: `本轮已完成：${name}`, body: `耗时${minutes(turn.endedAt - turn.startedAt)}，打开查看结果` };
+  if (s === 'idle' && turn?.outcome === 'completed' && turn.id !== previousId && turn.endedAt != null) {
+    return completed(name, turn.endedAt - turn.startedAt, longTaskMs);
   }
   if (s === prev && !(s === 'error' && turn && turn.id !== previousId)) return null;
   if (s === 'limited') {
@@ -54,7 +64,7 @@ export function decide(prev: SessionState | undefined, info: SessionInfo, previo
     const plan = l?.resumeAt == null ? '' : `，约${minutes(l.resumeAt * 1000 - now)}后续跑`;
     return { kind: 'limited', title: `额度用尽：${name}`, body: when + plan };
   }
-  if (s === 'error') return { kind: 'error', title: `执行失败：${name}`, body: '打开会话查看原因' };
+  if (s === 'error') return failed(name);
   return null;
 }
 
@@ -68,6 +78,16 @@ export class Notifier {
 
   get channelNames(): string[] {
     return this.o.channels.map((c) => c.name);
+  }
+
+  get longTaskSeconds(): number {
+    return this.o.longTaskMs / 1000;
+  }
+
+  onDesktopResult({ session, kind, durationMs }: DesktopResult, now = Date.now()): void {
+    const name = session.title || 'Antigravity';
+    const notification = kind === 'error' ? failed(name) : completed(name, durationMs, this.o.longTaskMs);
+    if (notification) this.push(session, notification, now);
   }
 
   /** 每次会话信息变化后调用（info 是合并后的完整信息） */
@@ -121,13 +141,14 @@ export class Notifier {
     void this.send({ ...d, sid: info.sid, path: `/#/s/${info.sid}` });
   }
 
-  /** 发到所有渠道；单个渠道失败只记日志 */
-  async send(m: PushMessage): Promise<{ channel: string; ok: boolean; error?: string }[]> {
-    this.o.log.info('push.send', { sid: m.sid, kind: m.kind, channels: this.channelNames });
+  /** 任务发到所有渠道，设置页可单独测试当前设备或指定渠道。 */
+  async send(m: PushMessage, target?: { deviceId: string; channel: string | null }): Promise<{ channel: string; ok: boolean; error?: string }[]> {
+    const channels = this.o.channels.filter((c) => !target?.channel || c.name === target.channel);
+    this.o.log.info('push.send', { sid: m.sid, kind: m.kind, channels: channels.map((c) => c.name) });
     return Promise.all(
-      this.o.channels.map(async (c) => {
+      channels.map(async (c) => {
         try {
-          await c.send(m);
+          await c.send(m, target?.deviceId);
           return { channel: c.name, ok: true };
         } catch (e) {
           const error = String((e as Error).message ?? e);

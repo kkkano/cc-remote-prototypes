@@ -8,12 +8,14 @@ import { expect, test } from '@playwright/test';
 import { AntigravityDesktop } from '../packages/daemon/src/antigravity/desktop.ts';
 import { desktopPaths, installSidecar } from '../packages/daemon/src/antigravity/install.ts';
 import { webRoot } from '../packages/daemon/src/assets.ts';
+import { silentLogger } from '../packages/daemon/src/log.ts';
+import { Notifier, type PushMessage } from '../packages/daemon/src/push/notifier.ts';
 import { Client, TOKEN } from '../packages/daemon/test/client.ts';
 import { repoRoot, startDesktop } from '../packages/daemon/test/desktop.ts';
 import { tmp, until } from '../packages/daemon/test/helpers.ts';
 
 // 使用打包后的 Sidecar 与安装清单，只替换 Google 的 ConversationService 和 agentapi。
-async function fixture() {
+async function fixture(notifier?: Notifier) {
   const home = tmp('desktop-test-');
   const gemini = join(home, '.gemini');
   const paths = desktopPaths(home, gemini);
@@ -83,7 +85,7 @@ async function fixture() {
   const address = api.address();
   if (!address || typeof address === 'string') throw new Error('fixture listen');
   const antigravity = new AntigravityDesktop(paths);
-  const rig = await startDesktop(webRoot(), { home, token: TOKEN, antigravity });
+  const rig = await startDesktop(webRoot(), { home, token: TOKEN, antigravity, notifier });
   const output = join(paths.sidecar, 'calls.jsonl');
   const calls = () => existsSync(output) ? readFileSync(output, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
   const install = () => installSidecar(paths, join(repoRoot, 'packages', 'daemon', 'dist', 'antigravity.js'));
@@ -112,6 +114,41 @@ async function fixture() {
     },
   };
 }
+
+test('手机离线时桌面完成、出错各推一次，首次同步、工具进度和单纯回到空闲不推', async () => {
+  const sent: PushMessage[] = [];
+  const rig = await fixture(new Notifier({ channels: [{ name: 'mem', send: async (m) => void sent.push(m) }], longTaskMs: 0, throttleMs: 0, log: silentLogger }));
+  const { other, antigravity } = rig;
+  try {
+    rig.append('ERROR_MESSAGE', {}, other.id);
+    await rig.connect();
+    other.state.runState = 'RUN_STATE_IDLE';
+    await antigravity.refresh();
+    expect(sent).toEqual([]);
+    rig.user('开始', other.id);
+    other.state.runState = 'RUN_STATE_RUNNING';
+    await antigravity.refresh();
+    rig.append('PLANNER_RESPONSE', { content: '正在执行', tool_calls: [{ name: 'read_file' }] }, other.id);
+    other.state.runState = 'RUN_STATE_IDLE';
+    await antigravity.refresh();
+    expect(sent).toEqual([]);
+    rig.append('PLANNER_RESPONSE', { content: '私有回复' }, other.id);
+    await antigravity.refresh();
+    await antigravity.refresh();
+    expect(sent).toMatchObject([{ kind: 'done', path: `/#/s/ag_${other.id}` }]);
+    rig.user('下一轮', other.id);
+    other.state.runState = 'RUN_STATE_RUNNING';
+    await antigravity.refresh();
+    rig.append('ERROR_MESSAGE', { content: '私有错误' }, other.id);
+    await antigravity.refresh();
+    other.state.runState = 'RUN_STATE_IDLE';
+    await antigravity.refresh();
+    rig.append('CHECKPOINT', { input_tokens: 123 }, other.id);
+    await antigravity.refresh();
+    expect(sent.map((m) => m.kind)).toEqual(['done', 'error']);
+    expect(JSON.stringify(sent)).not.toContain('私有');
+  } finally { await rig.close(); }
+});
 
 test('桌面任务融入当前和历史会话，旧入口、连接提示、项目筛选与返回路径可用', async ({ page }) => {
   const rig = await fixture();

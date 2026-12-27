@@ -49,6 +49,93 @@ async function logStat(file: string) {
   }
 }
 
+async function transcriptFile(logs: string) {
+  const full = join(logs, 'transcript_full.jsonl');
+  const info = await logStat(full);
+  if (info) return { file: full, info };
+  const file = join(logs, 'transcript.jsonl');
+  return { file, info: await logStat(file) };
+}
+
+function parseStep(line: string) {
+  const step: Step = JSON.parse(line);
+  const ts = Date.parse(step.created_at);
+  if (!Number.isSafeInteger(step.step_index) || !Number.isFinite(ts)) return;
+  // 桌面回退后会复用 step_index。时间戳和记录类型一起确定同一会话内的消息。
+  const id = `ag:${step.step_index}:${ts}:${step.type}`;
+  const content = typeof step.content === 'string' ? step.content : '';
+  const user = step.type === 'USER_INPUT' && (!step.source || step.source === 'USER_EXPLICIT') ? userText(content) : '';
+  return { step, ts, id, content, user };
+}
+
+interface DesktopMessage {
+  id: string;
+  ts: number;
+  kind: 'user' | 'commentary' | 'reply' | 'error';
+}
+
+function latestMessage(lines: string[]): DesktopMessage | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = parseStep(lines[i]!);
+      if (!parsed) continue;
+      const { step, content, user, id, ts } = parsed;
+      if (user) return { id, ts, kind: 'user' };
+      if (step.type === 'ERROR_MESSAGE') return { id, ts, kind: 'error' };
+      if (step.type === 'PLANNER_RESPONSE' && content.trim()) {
+        const interim = step.tool_calls?.length || step.status === 'RUNNING' || step.status === 'CANCELED' || step.status === 'ERROR';
+        return { id, ts, kind: interim ? 'commentary' : 'reply' };
+      }
+    } catch { /* 与对话流相同，跳过损坏的行 */ }
+  }
+}
+
+/** 列表只需要最后一条消息的标识。首次从文件末尾向前读，之后只检查新增的完整行。 */
+export class DesktopMessageCursor {
+  private file = '';
+  private inode = 0;
+  private size = 0;
+  private modified = 0;
+  private offset = 0;
+  message?: DesktopMessage;
+
+  async update(logs: string) {
+    const { file, info } = await transcriptFile(logs);
+    if (!info) return;
+    const same = file === this.file && info.ino === this.inode;
+    if (same && info.size === this.size && info.mtimeMs === this.modified) return;
+    const start = same && info.size > this.size ? this.offset : 0;
+    const fd = await open(file, 'r');
+    try {
+      let end = info.size;
+      let offset = start;
+      let message: typeof this.message;
+      let rest: Buffer = Buffer.alloc(0);
+      while (end > start && !message) {
+        // 长行跨块时按倍数扩大读取，避免反复复制大段日志。
+        const block = Buffer.allocUnsafe(Math.min(end - start, Math.max(64 * 1024, rest.length)));
+        end -= block.length;
+        const { bytesRead } = await fd.read(block, 0, block.length, end);
+        if (bytesRead !== block.length) return; // 桌面正在替换文件，下一次再核对
+        const data = rest.length ? Buffer.concat([block, rest]) : block;
+        const first = end === start ? 0 : data.indexOf(10) + 1;
+        const last = data.lastIndexOf(10);
+        if (last >= 0 && offset === start) offset = end + last + 1;
+        if (last >= first) message = latestMessage(data.subarray(first, last).toString('utf8').split('\n'));
+        rest = last < 0 ? data : data.subarray(0, first);
+      }
+      this.file = file;
+      this.inode = info.ino;
+      this.size = info.size;
+      this.modified = info.mtimeMs;
+      this.offset = offset;
+      if (message || !start) this.message = message;
+    } finally {
+      await fd.close();
+    }
+  }
+}
+
 class Timeline {
   readonly items = new Map<string, ThreadItem>();
   private calls = new Map<number, Tool>();
@@ -101,17 +188,12 @@ class Timeline {
   }
 
   parse(line: string): ThreadItem[] {
-    const step: Step = JSON.parse(line);
+    const parsed = parseStep(line);
+    if (!parsed) return [];
+    const { step, ts, id, content, user } = parsed;
     const index = step.step_index;
-    const ts = Date.parse(step.created_at);
-    if (!Number.isSafeInteger(index) || !Number.isFinite(ts)) return [];
-    // 桌面回退后会复用 step_index。时间戳和记录类型一起确定同一会话内的消息。
-    const id = `ag:${index}:${ts}:${step.type}`;
-    const content = typeof step.content === 'string' ? step.content : '';
     if (step.type === 'USER_INPUT') {
-      if (step.source && step.source !== 'USER_EXPLICIT') return [];
-      const text = userText(content);
-      return text ? [...this.endCalls(), { id, ts, kind: 'user', text }] : [];
+      return user ? [...this.endCalls(), { id, ts, kind: 'user', text: user }] : [];
     }
     if (step.type === 'CHECKPOINT') this.measure(id, step);
     if (step.type === 'PLANNER_RESPONSE') {
@@ -195,12 +277,7 @@ export class DesktopTranscript {
   }
 
   private async read(): Promise<void> {
-    let file = join(this.logs, 'transcript_full.jsonl');
-    let info = await logStat(file);
-    if (!info) {
-      file = join(this.logs, 'transcript.jsonl');
-      info = await logStat(file);
-    }
+    const { file, info } = await transcriptFile(this.logs);
     const rewritten = info && info.size === this.offset && info.mtimeMs !== this.modified;
     const reset = rewritten || file !== this.file || (info?.ino ?? 0) !== this.inode || (info?.size ?? 0) < this.offset;
     this.modified = info?.mtimeMs ?? 0;

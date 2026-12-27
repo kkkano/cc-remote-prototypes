@@ -129,6 +129,20 @@ describe('推送', () => {
     expect(sent.map((m) => m.kind)).toEqual(['confirm', 'done', 'exited']);
   });
 
+  it('桌面结果沿用长任务阈值、静音和节流，通知只显示项目名', () => {
+    const sent: PushMessage[] = [];
+    const n = new Notifier({ channels: [{ name: 'mem', send: async (m) => void sent.push(m) }], longTaskMs: 60_000, throttleMs: 60_000, log: silentLogger });
+    const session = info({ agent: 'antigravity', sid: 'ag_123', taskTitle: '私有标题' });
+    n.onDesktopResult({ session, kind: 'reply', durationMs: 59_999 }, 0);
+    n.onDesktopResult({ session, kind: 'reply', durationMs: 60_000 }, 1000);
+    n.onDesktopResult({ session, kind: 'error', durationMs: 10 }, 2000);
+    n.onDesktopResult({ session, kind: 'error', durationMs: 10 }, 3000);
+    n.onDesktopResult({ session: { ...session, muted: true }, kind: 'error', durationMs: 10 }, 100_000);
+    expect(sent.map((m) => m.kind)).toEqual(['done', 'error']);
+    expect(sent[0]?.path).toBe('/#/s/ag_123');
+    expect(JSON.stringify(sent)).not.toContain('私有标题');
+  });
+
   it('Web Push：失效的订阅被清掉；飞书签名和请求格式', async () => {
     const st = new DeviceStore({ file: null, localToken: TOKEN, idleDays: 0 });
     const r = st.pair(st.createCode().code, 'p');
@@ -141,6 +155,7 @@ describe('推送', () => {
     await expect(wp.send({ kind: 'test', sid: '', title: 't', body: 'b', path: '/#/' })).rejects.toThrow('410');
     expect(calls).toHaveLength(1);
     expect(st.pushTargets()).toHaveLength(0);
+    await expect(wp.send({ kind: 'test', sid: '', title: 't', body: 'b', path: '/#/' })).rejects.toThrow('还没有订阅');
 
     // 飞书：官方文档的算法（HMAC key = "timestamp\n密钥"，消息为空）
     expect(feishuSign('secret', 1700000000)).toBe('fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=');
@@ -169,13 +184,23 @@ describe('配对与吊销（服务端）', () => {
   let server: AppServer;
   let manager: SessionManager;
   const ORIGIN = 'https://pc.tail1234.ts.net';
+  const deliveries: string[] = [];
 
   beforeAll(async () => {
     process.env.CCREMOTE_HOME = tmp();
     port = await freePort();
     manager = new SessionManager({ port, profiles: [fakeProfile('fake', { config_dir: tmp() })], log: silentLogger });
     const devices = new DeviceStore({ file: join(tmp(), 'devices.json'), localToken: TOKEN, idleDays: 30 });
-    server = new AppServer({ host: '127.0.0.1', port, token: TOKEN, devices, manager, log: silentLogger, version: 'test', webRoot: null, publicOrigin: ORIGIN, vapidKey: 'BPub' });
+    const web = new WebPushChannel({
+      devices, vapid: loadVapid(join(tmp(), 'vapid.json')), contact: 'mailto:a@b.c',
+      sendFn: async (sub) => {
+        deliveries.push(sub.endpoint);
+        if (sub.endpoint.endsWith('/gone')) throw Object.assign(new Error('gone'), { statusCode: 410 });
+        return { statusCode: 201, body: '', headers: {} };
+      },
+    });
+    const notifier = new Notifier({ channels: [web, { name: 'mem', send: async () => void deliveries.push('mem') }], longTaskMs: 60_000, throttleMs: 0, log: silentLogger });
+    server = new AppServer({ host: '127.0.0.1', port, token: TOKEN, devices, manager, notifier, log: silentLogger, version: 'test', webRoot: null, publicOrigin: ORIGIN, vapidKey: 'BPub' });
     await server.listen();
   });
 
@@ -194,6 +219,28 @@ describe('配对与吊销（服务端）', () => {
       },
       ...(init.body ? { body: JSON.stringify(init.body) } : {}),
     });
+
+  it('按渠道测试只发给当前设备，其他设备已订阅也不能冒充成功，过期时回报订阅状态', async () => {
+    const { device, token } = server.devices.add('测试手机');
+    const keys = { p256dh: 'k', auth: 'a' };
+    const test = async (channel: string) => (await api(`/api/push/test?channel=${channel}`, { token, method: 'POST' })).json();
+    try {
+      server.devices.setPush('local', { keys, endpoint: 'https://push.example/pc' });
+      expect(await test('webpush')).toMatchObject({ subscribed: false, results: [{ channel: 'webpush', ok: false }] });
+      expect(deliveries).toEqual([]);
+      server.devices.setPush(device.id, { keys, endpoint: 'https://push.example/phone' });
+      expect(await test('webpush')).toMatchObject({ subscribed: true, results: [{ channel: 'webpush', ok: true }] });
+      expect(await test('mem')).toMatchObject({ results: [{ channel: 'mem', ok: true }] });
+      expect(deliveries).toEqual(['https://push.example/phone', 'mem']);
+      server.devices.setPush(device.id, { keys, endpoint: 'https://push.example/gone' });
+      expect(await test('webpush')).toMatchObject({ subscribed: false, results: [{ ok: false, error: expect.stringContaining('410') }] });
+      expect(server.devices.pushTargets().map((t) => t.deviceId)).toEqual(['local']);
+      expect((await api('/api/push/test?channel=unknown', { token, method: 'POST' })).status).toBe(400);
+    } finally {
+      server.devices.setPush('local', null);
+      server.devices.revoke(device.id);
+    }
+  });
 
   it('连接检查只报告当前来源是否允许，诊断只向电脑报告去重后的在线设备', async () => {
     const allowed = await api('/api/connection-check', { method: 'POST', origin: ORIGIN });

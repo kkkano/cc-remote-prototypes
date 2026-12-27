@@ -5,7 +5,7 @@ import { BottomNav } from '../home/BottomNav.tsx';
 import { NewSessionSheet } from '../home/NewSessionSheet.tsx';
 import { attentionCount } from '../lib/tasks.ts';
 import { conn, useConn } from '../lib/conn.ts';
-import { disablePush, enablePush, pushSupport } from '../lib/pwa.ts';
+import { disablePush, enablePush, hasPushSubscription, pushSupport, testPush } from '../lib/pwa.ts';
 import { setThemeMode, useThemeMode, type ThemeMode } from '../lib/theme.ts';
 import { ago, useNow } from '../lib/time.ts';
 import { setViewPrefs, useViewPrefs } from '../lib/viewPrefs.ts';
@@ -28,14 +28,25 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
   const [sheet, setSheet] = useState(false);
 
   const load = useCallback(() => {
+    const device = conn.state.device;
     conn
       .api<{ list: DeviceSummary[] }>('/api/devices')
-      .then((r) => { setError(null); setDevices(r.list); })
+      .then((r) => {
+        if (device !== conn.state.device) return;
+        setError(null);
+        setDevices(r.list);
+        const current = r.list.find((d) => d.current);
+        if (current && current.push !== device?.push) conn.patchDevice({ push: current.push });
+      })
       .catch(() => setError('设备列表读取失败，请打开连接检查'));
   }, []);
   useEffect(() => {
-    if (st.status === 'open') load();
-  }, [st.status, load]);
+    if (st.status !== 'open') return;
+    load();
+    const wake = () => { if (document.visibilityState === 'visible') load(); };
+    document.addEventListener('visibilitychange', wake);
+    return () => document.removeEventListener('visibilitychange', wake);
+  }, [st.status, st.device?.push, load]);
 
   const revoke = async (d: DeviceSummary) => {
     if (!confirm(`吊销「${d.name}」？它会立即断开，要重新配对才能再用。`)) return;
@@ -85,7 +96,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
 
       <section className="k-section">
         <h2 className="k-sec-title">通知</h2>
-        <PushPanel />
+        <PushPanel device={devices?.find((d) => d.current)} />
       </section>
 
       {st.device?.local && (
@@ -109,7 +120,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
                   </span>
                   <span className="d">
                     {d.local ? '用本机令牌访问，不能吊销' : `${ago(d.lastSeenAt, now)}用过`}
-                    {d.push ? '，通知已开' : ''}
+                    {d.push ? '，已订阅推送' : ''}
                   </span>
                 </span>
                 {!d.local && (
@@ -146,55 +157,97 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
   );
 }
 
-function PushPanel() {
+function PushPanel({ device }: { device?: DeviceSummary }) {
   const st = useConn();
   const [busy, setBusy] = useState(false);
+  const [active, setActive] = useState<boolean | null>(null);
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string; channel?: string } | null>(null);
   const support = pushSupport();
-  const on = !!st.device?.push;
   const channels = st.push?.channels ?? [];
+  const vapidKey = st.push?.vapidKey ?? '';
+  const web = channels.includes('webpush') && !!vapidKey;
+  const registered = !!st.device?.push;
+  const blocked = support.ok && Notification.permission === 'denied';
+  const on = registered && active && !blocked;
+  const connected = st.status === 'open';
+  const legacyAll = !st.push?.channelTest && channels.length > 1;
+  const otherChannels = channels.filter((c) => c !== 'webpush');
+  const seconds = st.push?.longTaskSeconds;
 
-  const run = async (fn: () => Promise<unknown>, done?: string) => {
+  useEffect(() => {
+    if (busy || !web || !support.ok) return;
+    let cancelled = false;
+    setActive(null);
+    hasPushSubscription(vapidKey).then((valid) => {
+      if (!cancelled) setActive(valid);
+    }).catch((e: Error) => {
+      if (cancelled) return;
+      setActive(false);
+      setFeedback({ error: true, text: e.message });
+    });
+    return () => { cancelled = true; };
+  }, [device, registered, web, support.ok, vapidKey, busy]);
+
+  const run = async (fn: () => Promise<void>, channel?: string) => {
     setBusy(true);
+    setFeedback(null);
     try {
       await fn();
-      if (done) conn.notify('info', done);
+      if (channel) {
+        const text = channel === 'webpush' ? '推送服务已接受测试，请查看这台设备的系统通知栏。' : `${CHANNEL_LABEL[channel] ?? channel}测试通知已发出`;
+        setFeedback({ error: false, text, channel });
+      }
     } catch (e) {
-      conn.notify('error', (e as Error).message);
+      setFeedback({ error: true, text: (e as Error).message });
     } finally {
       setBusy(false);
     }
   };
 
-  const test = () =>
+  const test = (channel: string) =>
     run(async () => {
-      const r = await conn.api<{ results: { channel: string; ok: boolean; error?: string }[] }>('/api/push/test', { method: 'POST' });
-      const bad = r.results.filter((x) => !x.ok);
+      const results = await testPush(channel);
+      const bad = results.filter((x) => !x.ok);
       if (bad.length) throw new Error(bad.map((x) => `${CHANNEL_LABEL[x.channel] ?? x.channel}发送失败：${x.error}`).join('；'));
-    }, '测试通知已发出');
+    }, channel);
+
+  let status = '这台设备尚未开启通知。开启后，请在系统提示中选择「允许」。';
+  if (!connected) status = '连接后台后可检查通知状态。';
+  else if (!web) status = '后台没有启用网页推送。';
+  else if (!support.ok) status = support.reason;
+  else if (blocked) status = '通知权限已被拒绝。请在系统和浏览器的网站设置里允许通知，再回到这里。';
+  else if (busy) status = '正在处理通知请求…';
+  else if (active === null) status = '正在检查这台设备的通知权限和订阅…';
+  else if (on) status = '这台设备已订阅。可发送测试通知，检查系统通知栏。';
+  else if (registered || active) status = '浏览器与后台的订阅不一致，请重新开启通知。';
+  else if (Notification.permission === 'granted') status = '已允许系统通知，还需在这台设备上开启推送。';
 
   return (
     <div className="panel">
-      <p className="panel-text">需要确认、长任务跑完、额度用尽、会话出错或意外退出时通知你。同一会话同一类通知 1 分钟内只发一条；单个会话可以在详情页静音。</p>
-      {support.ok ? (
-        <div className="panel-actions">
-          <button
-            type="button"
-            className={`cmd${on ? '' : ' primary'}`}
-            disabled={busy || !st.push?.vapidKey}
-            onClick={() => run(() => (on ? disablePush() : enablePush(st.push!.vapidKey)), on ? '这台设备的通知已关闭' : '这台设备的通知已开启')}
-          >
-            {on ? '关闭这台设备的通知' : '开启这台设备的通知'}
+      <p className="panel-text" role="status">{status}</p>
+      <div className="panel-actions">
+        {web && support.ok && !blocked && active !== null && !on && (
+          <button type="button" className="cmd primary" disabled={!connected || busy} onClick={() => run(() => enablePush(vapidKey))}>
+            {registered || active ? '重新开启通知' : '开启这台设备的通知'}
           </button>
-          <button type="button" className="cmd" disabled={busy || !channels.length} onClick={test}>
+        )}
+        {web && support.ok && !legacyAll && (
+          <button type="button" className={`cmd${on ? ' primary' : ''}`} disabled={!connected || busy || !on} onClick={() => test('webpush')}>
             发一条测试通知
           </button>
-        </div>
-      ) : (
-        <p className="panel-text warn-text">{support.reason}</p>
+        )}
+        {registered && <button type="button" className="cmd" disabled={!connected || busy} onClick={() => run(disablePush)}>关闭这台设备的通知</button>}
+        {legacyAll ? (
+          <button type="button" className="cmd" disabled={!connected || busy} onClick={() => test(on ? 'webpush' : otherChannels[0]!)}>测试所有渠道</button>
+        ) : otherChannels.map((channel) => (
+          <button type="button" className="cmd" key={channel} disabled={!connected || busy} onClick={() => test(channel)}>测试{CHANNEL_LABEL[channel] ?? channel}</button>
+        ))}
+      </div>
+      {feedback && (feedback.channel !== 'webpush' || on) && (
+        <p className={feedback.error ? 'panel-text err-text' : 'panel-text'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>
       )}
       <p className="panel-text muted">
-        渠道：{channels.map((c) => CHANNEL_LABEL[c] ?? c).join('、') || '无'}
-        {!channels.includes('feishu') && '。安卓手机在国内网络下可能收不到网页推送，可以在 config.yaml 里加飞书机器人（见 docs/remote-access.md）'}
+        需要确认、额度用尽、执行出错或意外退出时提醒。{seconds == null ? '默认耗时达到 60 秒才提醒完成。' : seconds ? `耗时达到 ${seconds} 秒才提醒完成。` : '任务完成时提醒。'}
       </p>
     </div>
   );

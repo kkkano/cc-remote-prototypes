@@ -186,10 +186,9 @@ export class DeviceStore {
     this.save();
   }
 
-  /** 推送服务说订阅已失效（404/410）时清掉 */
-  dropPush(endpoint: string): void {
-    const d = this.devices.find((x) => x.push?.endpoint === endpoint);
-    if (d) this.setPush(d.id, null);
+  /** 只清掉本次发送使用的订阅，保留请求在途时重新注册的记录。 */
+  dropPush(id: string, sub: PushSub): void {
+    if (this.get(id)?.push === sub) this.setPush(id, null);
   }
 
   pushTargets(): { deviceId: string; sub: PushSub }[] {

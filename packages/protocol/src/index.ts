@@ -187,6 +187,8 @@ export interface SessionInfo {
   pending?: PendingPrompt | null;
   /** 最近一条有意义的摘要文本，用于首页列表预览 */
   lastPreview?: string | null;
+  /** 最近的用户输入、助手回复或桌面错误。用于区分新消息与时间、用量等刷新。 */
+  lastMessageId?: string | null;
   agentSessionId: string | null;
   model: string | null;
   effort: string | null;
@@ -257,6 +259,9 @@ export interface PushHello {
   vapidKey: string;
   /** 已配置的推送渠道 */
   channels: string[];
+  /** 可按渠道测试，网页推送仅投递给发起测试的设备。 */
+  channelTest?: boolean;
+  longTaskSeconds?: number;
 }
 
 /** 设置页的设备列表 */

@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { AntigravityInfo, ClientMessage, SessionInfo } from '@ccremote/protocol';
 import { desktopPaths } from './install.ts';
-import { DesktopTranscript } from './transcript.ts';
+import { DesktopMessageCursor, DesktopTranscript } from './transcript.ts';
 
 const endpoint = z.object({ port: z.number().int().min(1).max(65535), secret: z.string().regex(/^[a-f0-9]{64}$/), pid: z.number().int().positive() });
 const catalog = z.object({
@@ -31,19 +31,28 @@ function sessionList({ projects, rows }: z.infer<typeof catalog>): SessionInfo[]
   });
 }
 
+export interface DesktopResult {
+  session: SessionInfo;
+  kind: 'reply' | 'error';
+  durationMs: number;
+}
+
 /** 只管理桌面端提供的会话引用。生命周期、权限和执行均留在 Antigravity。 */
 export class AntigravityDesktop {
   info?: AntigravityInfo;
   sessions: SessionInfo[] = [];
   private readonly transcripts = new Map<string, DesktopTranscript>();
+  private readonly cursors = new Map<string, DesktopMessageCursor>();
+  private readonly runs = new Map<string, { startedAt: number; since: number; baseline?: string | null; endedAt?: number }>();
+  private lastPoll = 0;
   private readonly sending = new Set<string>();
   private polling?: Promise<void>;
   private timer?: NodeJS.Timeout;
-  private changed?: () => void;
+  private changed?: (results: DesktopResult[]) => void;
 
   constructor(private readonly paths = desktopPaths()) {}
 
-  start(changed: () => void) {
+  start(changed: (results: DesktopResult[]) => void) {
     this.changed = changed;
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), 3000).unref();
@@ -73,7 +82,66 @@ export class AntigravityDesktop {
     await this.polling;
   }
 
+  private logs(id: string) {
+    return join(this.paths.data, 'brain', id, '.system_generated', 'logs');
+  }
+
+  // 只跟踪当前列表和打开过的会话。历史目录中其余会话无需读取日志或订阅对话流。
+  private async syncMessages(sessions: SessionInfo[]) {
+    const since = Date.now() - 86_400_000;
+    const ids = new Set(sessions.map((s) => s.sid));
+    for (const sid of this.cursors.keys()) if (!ids.has(sid)) this.cursors.delete(sid);
+    await Promise.all(sessions.map(async (session) => {
+      const previous = this.cursors.get(session.sid);
+      if (!previous && session.state === 'idle' && session.lastEventAt < since) return;
+      const cursor = previous ?? new DesktopMessageCursor();
+      this.cursors.set(session.sid, cursor);
+      try {
+        await cursor.update(this.logs(session.agentSessionId!));
+      } catch { /* 单个日志暂不可读时保留上次标识，下次轮询重试 */ }
+      session.lastMessageId = cursor.message?.id ?? null;
+      if (cursor.message) session.lastEventAt = Math.max(session.lastEventAt, cursor.message.ts);
+    }));
+  }
+
+  // 桌面状态与日志可能分两次到达。用首次空闲的时间结算，避免把等日志的时间算进任务。
+  private collectResults(sessions: SessionInfo[], now: number): DesktopResult[] {
+    const previous = new Map(this.sessions.map((s) => [s.sid, s]));
+    const results: DesktopResult[] = [];
+    for (const session of sessions) {
+      const { sid } = session;
+      const before = previous.get(sid);
+      previous.delete(sid);
+      const message = this.cursors.get(sid)?.message;
+      const run = this.runs.get(sid);
+      if (session.state === 'running') {
+        // 运行状态和第一条新记录可能在同一次轮询到达。初次发现的会话以现有记录为基线。
+        if (!run || run.endedAt != null) {
+          this.runs.set(sid, { startedAt: now, since: before ? this.lastPoll : now, baseline: before ? before.lastMessageId : message?.id });
+        }
+        continue;
+      }
+      // 一次轮询间隔内就失败的任务也要提醒。首次同步、恢复连接和回退历史不补发。
+      if (!run) {
+        if (before && message?.kind === 'error' && message.id !== before.lastMessageId && message.ts >= this.lastPoll) {
+          results.push({ session, kind: 'error', durationMs: 0 });
+        }
+        continue;
+      }
+      run.endedAt ??= now;
+      if (now - run.endedAt > 15_000 || (message?.kind === 'user' && message.ts > run.endedAt)) this.runs.delete(sid);
+      else if (message && message.id !== run.baseline && message.ts >= run.since && (message.kind === 'reply' || message.kind === 'error')) {
+        results.push({ session, kind: message.kind, durationMs: run.endedAt - run.startedAt });
+        this.runs.delete(sid);
+      }
+    }
+    for (const sid of previous.keys()) this.runs.delete(sid);
+    this.lastPoll = now;
+    return results;
+  }
+
   private async sync() {
+    const started = Date.now();
     let info: AntigravityInfo | undefined;
     let sessions: SessionInfo[] = [];
     if (existsSync(this.paths.manifest)) {
@@ -81,6 +149,7 @@ export class AntigravityDesktop {
         const data = catalog.parse(await this.request('list'));
         info = { status: 'online', projects: data.projects, capabilities: ['upload', ...(data.capabilities ?? [])] };
         sessions = sessionList(data);
+        await this.syncMessages(sessions);
       } catch (err) {
         const unavailable = err instanceof z.ZodError || (err as Error).message === 'unavailable';
         info = { status: unavailable ? 'unavailable' : 'offline', projects: [] };
@@ -88,10 +157,11 @@ export class AntigravityDesktop {
     } else if (existsSync(join(this.paths.data, 'brain')) || existsSync(join(this.paths.data, 'conversation_summaries.db'))) {
       info = { status: 'detected', projects: [] };
     }
-    if (JSON.stringify(info) === JSON.stringify(this.info) && JSON.stringify(sessions) === JSON.stringify(this.sessions)) return;
+    const results = this.collectResults(sessions, started);
+    if (!results.length && JSON.stringify(info) === JSON.stringify(this.info) && JSON.stringify(sessions) === JSON.stringify(this.sessions)) return;
     this.info = info;
     this.sessions = sessions;
-    this.changed?.();
+    this.changed?.(results);
   }
 
   subscribe(sid: string, listener: Parameters<DesktopTranscript['subscribe']>[0]) {
@@ -99,8 +169,8 @@ export class AntigravityDesktop {
     if (!session?.agentSessionId) throw new Error('桌面会话不可用，请同步后重试');
     let transcript = this.transcripts.get(sid);
     if (!transcript) {
-      const logs = join(this.paths.data, 'brain', session.agentSessionId, '.system_generated', 'logs');
-      transcript = new DesktopTranscript(logs, session.cwd);
+      if (!this.cursors.has(sid)) this.cursors.set(sid, new DesktopMessageCursor());
+      transcript = new DesktopTranscript(this.logs(session.agentSessionId), session.cwd);
       this.transcripts.set(sid, transcript);
     }
     const detach = transcript.subscribe(listener);

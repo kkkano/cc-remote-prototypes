@@ -144,10 +144,53 @@ test('电脑上的设置页：生成配对码和二维码', async ({ page }) => 
   await expect(page.locator('.pair-code')).toHaveText(/^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/);
   await expect(page.getByRole('img', { name: /配对二维码/ })).toBeVisible();
   await expect(page.getByText('还没有配置 public_origin')).toBeVisible();
-  // 测试通知走（测试用的）推送渠道
-  await page.getByRole('button', { name: '发一条测试通知' }).click();
-  await expect(page.locator('.toast')).toContainText('测试通知已发出');
-  await expect.poll(() => pushes().some((p) => p.kind === 'test')).toBe(true);
+  await expect(page.getByRole('button', { name: '发一条测试通知' })).toBeDisabled();
+});
+
+test('手机通知需要浏览器授权和当前设备订阅，授权撤回或订阅丢失时不能误报测试成功', async ({ page, request }) => {
+  // 只替换 Chrome 到外部推送服务的注册。使用真实的 SW、设备配对和订阅接口。
+  await page.addInitScript(() => {
+    let permission: NotificationPermission = 'default';
+    let subscription: object | null = null;
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => permission });
+    Notification.requestPermission = async () => permission = 'granted';
+    Object.defineProperties(PushManager.prototype, {
+      getSubscription: { value: async () => subscription },
+      subscribe: { value: async (options: PushSubscriptionOptions) => {
+        subscription = {
+          options,
+          toJSON: () => ({ endpoint: 'https://push.example/phone', keys: { p256dh: 'k', auth: 'a' } }),
+          unsubscribe: async () => { subscription = null; return true; },
+        };
+        return subscription;
+      } },
+    });
+  });
+  await pairPhone(page, request, '推送手机');
+  await page.getByRole('link', { name: /设置/ }).click();
+  const send = page.getByRole('button', { name: '发一条测试通知' });
+  const me = page.locator('.devices .row', { hasText: '推送手机' });
+  const count = () => pushes().filter((p) => p.kind === 'test').length;
+  const initial = count();
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: '开启这台设备的通知' }).tap();
+  await expect(me).toContainText('已订阅推送');
+  await send.tap();
+  await expect(page.getByText(/推送服务已接受测试/)).toBeVisible();
+  expect(count()).toBe(initial + 1);
+  await page.reload(); // 浏览器订阅丢失，后台记录仍在
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: '重新开启通知' }).tap();
+  await expect(send).toBeEnabled();
+  await page.evaluate(() => {
+    Object.defineProperty(Notification, 'permission', { value: 'denied' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(page.getByText(/通知权限已被拒绝/)).toBeVisible();
+  await expect(send).toBeDisabled();
+  await page.getByRole('button', { name: '关闭这台设备的通知' }).tap();
+  await expect(me).not.toContainText('已订阅推送');
+  expect(count()).toBe(initial + 1);
 });
 
 test('需要确认时推送；静音的会话不推', async ({ page }) => {

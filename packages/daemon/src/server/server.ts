@@ -173,7 +173,8 @@ export class AppServer {
       this.http.once('error', reject);
       this.http.listen(this.o.port, this.o.host, () => {
         this.http.off('error', reject);
-        this.o.antigravity?.start(() => {
+        this.o.antigravity?.start((results) => {
+          for (const result of results) this.o.notifier?.onDesktopResult(result);
           for (const c of this.clients) if (c.authed && c.desktop) this.sendSessions(c);
         });
         resolve();
@@ -345,7 +346,7 @@ export class AppServer {
       const del = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})$/.exec(p);
       if (del && req.method === 'DELETE') return this.revoke(res, dev, del[1]!);
       if (p === '/api/push/subscribe') return this.pushSubscribe(req, res, dev);
-      if (p === '/api/push/test' && req.method === 'POST') return this.pushTest(res, dev);
+      if (p === '/api/push/test' && req.method === 'POST') return this.pushTest(res, dev, url.searchParams.get('channel'));
       if (p === '/api/fs' && req.method === 'GET') return this.browse(res, url);
       if (p === '/api/tool-output' && req.method === 'GET') {
         const output = this.o.manager.toolOutput(url.searchParams.get('sid') ?? '', url.searchParams.get('ref') ?? '');
@@ -447,11 +448,12 @@ export class AppServer {
     return json(res, 200, {});
   }
 
-  private async pushTest(res: ServerResponse, dev: Device): Promise<void> {
+  private async pushTest(res: ServerResponse, dev: Device, channel: string | null): Promise<void> {
     const n = this.o.notifier;
     if (!n || !n.channelNames.length) return json(res, 503, { error: '没有配置任何推送渠道' });
-    const results = await n.send({ kind: 'test', sid: '', title: 'ccremote 测试通知', body: `来自「${dev.name}」的测试，点开回到首页`, path: '/#/' });
-    return json(res, 200, { results });
+    if (channel !== null && !n.channelNames.includes(channel)) return json(res, 400, { error: '没有配置这个推送渠道' });
+    const results = await n.send({ kind: 'test', sid: '', title: 'ccremote 测试通知', body: `来自「${dev.name}」的测试，点开回到首页`, path: '/#/' }, { deviceId: dev.id, channel });
+    return json(res, 200, { results, subscribed: !!dev.push });
   }
 
   /** GET /api/fs?path=… 列出电脑上的子文件夹（新会话选目录用；只列名字，不读文件内容） */
@@ -624,7 +626,7 @@ export class AppServer {
           profiles: mgr.profiles.map(summarizeProfile),
           quotaGroups: mgr.quotaGroups(),
           device: { id: dev.id, name: dev.name, local: dev.id === LOCAL_DEVICE_ID, push: !!dev.push },
-          push: { vapidKey: this.o.vapidKey ?? '', channels: this.o.notifier?.channelNames ?? [] },
+          push: { vapidKey: this.o.vapidKey ?? '', channels: this.o.notifier?.channelNames ?? [], channelTest: true, longTaskSeconds: this.o.notifier?.longTaskSeconds },
         }),
       );
       for (const sid of this.controls.keys()) this.sendControl(c, sid);

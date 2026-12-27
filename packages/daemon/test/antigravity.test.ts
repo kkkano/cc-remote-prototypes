@@ -3,12 +3,39 @@ import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import type { AntigravityUsage, ThreadItem } from '@ccremote/protocol';
 import { desktopPaths, installSidecar } from '../src/antigravity/install.ts';
-import { DesktopTranscript } from '../src/antigravity/transcript.ts';
+import { DesktopMessageCursor, DesktopTranscript } from '../src/antigravity/transcript.ts';
 import { tmp } from './helpers.ts';
 
 function line(step_index: number, type: string, fields: object) {
   return JSON.stringify({ created_at: '2026-11-23T10:00:00Z', type, step_index, ...fields }) + '\n';
 }
+
+test('桌面列表只追踪完整消息，跨块、半行、重启和用量更新保留同一标识', async () => {
+  const logs = tmp();
+  const file = join(logs, 'transcript_full.jsonl');
+  const cursor = new DesktopMessageCursor();
+  const user = line(0, 'USER_INPUT', { content: `<USER_REQUEST>${'一'.repeat(40_000)}</USER_REQUEST>` });
+  const metadata = line(1, 'USER_INPUT', { source: 'SYSTEM', content: '<USER_REQUEST>系统</USER_REQUEST>' })
+    + line(2, 'PLANNER_RESPONSE', { tool_calls: [{ name: 'read_file' }] }) + line(3, 'GENERIC', { content: 'x'.repeat(80_000) });
+  writeFileSync(file, user + metadata);
+  await cursor.update(logs);
+  const initial = cursor.message;
+  expect(initial?.id).toMatch(/^ag:0:/);
+  const reply = Buffer.from(line(4, 'PLANNER_RESPONSE', { content: '回复' }));
+  const split = reply.indexOf('回') + 1;
+  appendFileSync(file, Buffer.concat([Buffer.from(line(3, 'CHECKPOINT', { input_tokens: 123 })), reply.subarray(0, split)]));
+  await cursor.update(logs);
+  expect(cursor.message).toEqual(initial);
+  appendFileSync(file, reply.subarray(split));
+  await cursor.update(logs);
+  expect(cursor.message?.id).toMatch(/^ag:4:/);
+  const restarted = new DesktopMessageCursor();
+  await restarted.update(logs);
+  expect(restarted.message).toEqual(cursor.message);
+  writeFileSync(file, line(5, 'ERROR_MESSAGE', {}));
+  await cursor.update(logs);
+  expect(cursor.message?.id).toMatch(/^ag:5:/);
+});
 
 test('桌面记录从无到有、切换完整日志、UTF-8 半行、回退复用步骤号和截断重建', async () => {
   const dir = tmp();
