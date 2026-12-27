@@ -355,6 +355,104 @@ test('连接旧后台仍能发消息，待办引导到终端', async ({ page }) 
   expect(inputLog()).toBe(before + '\r');
 });
 
+test('其他会话可折叠、搜索和批量隐藏，长按与右键打开菜单，撤销和刷新只影响本机', async ({ page, context }, testInfo) => {
+  const now = Date.now();
+  const common = { agent: 'claude', title: '工作台', profile: 'fake', cwd: E2E_WORK, startedAt: now - 3600000, lastEventAt: now };
+  const others = Array.from({ length: 8 }, (_, i) => ({
+    ...common, sid: `test-${i}`, agent: i % 2 ? 'codex' : 'claude', taskTitle: `项目记录 ${i + 1}`,
+    state: i < 4 ? 'exited' : 'idle', interrupted: i === 1, lastEventAt: now - i * 60000,
+  }));
+  const list = [
+    { ...common, sid: 'live', taskTitle: '检查发布进度', state: 'running' },
+    { ...common, sid: 'ask', taskTitle: '等待工作区确认', state: 'starting', startupPrompt: '确认工作区信任' },
+    { ...common, sid: 'auto', taskTitle: '自动续跑', state: 'exited', interrupted: true, limit: { resumeAt: Math.floor(now / 1000) + 600, strategy: 'wait' } },
+    ...others,
+  ];
+  const writes: string[] = [];
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.t === 'sessions') m.data.list = list;
+      ws.send(JSON.stringify(m));
+    });
+    ws.onMessage((raw) => {
+      const type = JSON.parse(String(raw)).t;
+      if (!['auth', 'ping'].includes(type)) writes.push(type);
+      server.send(raw);
+    });
+  });
+  await page.goto(`/#token=${E2E_TOKEN}`);
+  const other = page.getByRole('region', { name: '其他会话' });
+  const rows = other.locator('.task-row');
+  const menu = page.getByRole('dialog');
+  const manage = other.getByRole('button', { name: '管理其他会话' });
+  const active = page.getByRole('region', { name: '进行中' });
+  const needs = page.getByRole('region', { name: '需要我处理' });
+  await expect(rows).toHaveCount(5);
+  await expect(manage).toHaveText('管理');
+  await page.screenshot({ path: testInfo.outputPath('current.png'), scale: 'css' });
+  await needs.getByRole('button', { name: '更多操作' }).tap();
+  await expect(menu.getByText('从当前列表隐藏')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  const title = active.getByRole('link', { name: '检查发布进度' });
+  const cdp = await context.newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', point?: { x: number; y: number }) =>
+    cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+  const box = (await title.boundingBox())!;
+  const point = { x: box.x + 20, y: box.y + 5 };
+  await touch('touchStart', point);
+  await touch('touchMove', { x: point.x + 25, y: point.y });
+  await touch('touchCancel');
+  await page.waitForTimeout(500);
+  await expect(menu).toHaveCount(0);
+  await touch('touchStart', point);
+  await expect(menu).toBeVisible();
+  await touch('touchEnd');
+  await expect(menu.getByText('查看进度')).toBeVisible();
+  await expect(menu.getByText('静音会话通知')).toBeVisible();
+  await expect(menu.getByText('清理托管记录与附件')).toHaveCount(0);
+  await menu.getByText('从当前列表隐藏').tap();
+  await expect(title).toHaveCount(0);
+  await page.getByRole('button', { name: '撤销' }).tap();
+  await expect(title).toBeVisible();
+  await rows.first().locator('.title').click({ button: 'right' });
+  await expect(menu.getByText('恢复会话')).toHaveCount(0);
+  await expect(menu.getByText('清理托管记录与附件')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await other.getByRole('button', { name: /其他会话 8/ }).tap();
+  await expect(rows).toHaveCount(0);
+  await page.getByRole('button', { name: '搜索会话' }).tap();
+  await page.getByRole('searchbox').fill('项目记录');
+  await expect(rows).toHaveCount(8);
+  await expect(manage).toHaveCount(0);
+  await page.getByRole('button', { name: '搜索会话' }).tap();
+  await other.getByRole('button', { name: /其他会话 8/ }).tap();
+  await other.getByRole('button', { name: '查看全部 8 条' }).tap();
+  await expect(rows).toHaveCount(8);
+  await other.getByRole('button', { name: '收起' }).tap();
+  await expect(rows).toHaveCount(5);
+  await manage.tap();
+  await menu.getByText(/隐藏所有已退出会话/).tap();
+  await expect(rows).toHaveCount(4);
+  await expect(active.locator('li')).toHaveCount(2);
+  await page.getByRole('button', { name: '撤销' }).tap();
+  await expect(rows).toHaveCount(5);
+  await manage.tap();
+  await menu.getByText(/隐藏所有已退出会话/).tap();
+  await manage.tap();
+  await menu.getByText(/隐藏所有空闲会话/).tap();
+  await page.reload();
+  await expect(manage).toBeVisible();
+  await expect(rows).toHaveCount(0);
+  await expect(active.locator('li')).toHaveCount(2);
+  await expect(page.locator('.dock-badge')).toHaveText('1');
+  await manage.tap();
+  await menu.getByText(/显示已隐藏会话/).tap();
+  await expect(rows).toHaveCount(8);
+  expect(writes).toEqual([]);
+});
+
 test('同名会话可区分，待办只统计需要操作的确认和手动续跑', async ({ page }) => {
   const startedAt = Date.now() - 20_000;
   const common = { title: '同一项目', agent: 'claude', profile: 'fake', cwd: E2E_WORK, startedAt, lastEventAt: startedAt };

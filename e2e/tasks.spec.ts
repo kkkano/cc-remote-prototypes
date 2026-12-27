@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { webRoot } from '../packages/daemon/src/assets.ts';
+import { TOKEN } from '../packages/daemon/test/client.ts';
 import { desktop, startDesktop } from '../packages/daemon/test/desktop.ts';
 import { until } from '../packages/daemon/test/helpers.ts';
 import { startTasks, tasks } from './task-fixture.ts';
@@ -93,7 +94,16 @@ for (const agent of ['claude', 'codex']) {
       expect(input()).toBe(`${prompt}\r\r`);
       pc.write('\x07');
       await expect(take).toBeEnabled();
+      await page.getByRole('link', { name: '返回会话列表' }).tap();
+      await page.locator('.task-row .task-more').tap();
+      const actions = page.getByRole('dialog');
+      await expect(actions.getByRole('button', { name: '静音会话通知' })).toBeDisabled();
+      await expect(actions.getByRole('button', { name: /结束此会话/ })).toBeDisabled();
+      await actions.getByText('从当前列表隐藏').tap();
+      await expect(title).toHaveCount(0);
       pc.write(`${follow}\r`);
+      await expect(title).toBeVisible();
+      await title.tap();
       await expect(page.locator('.th-assistant').last()).toContainText(`echo: ${follow}`);
       pc.write('\x1d');
       await pc.wait('已分离');
@@ -119,7 +129,7 @@ for (const agent of ['claude', 'codex']) {
 }
 
 test('手机接手半条输入，核对后续写或清行，断线后重新接手并从首页恢复中断记录', async ({ page }, testInfo) => {
-  let rig = await startDesktop(webRoot());
+  let rig = await startDesktop(webRoot(), { token: TOKEN });
   const pc = desktop(rig.home, ['run', 'claude'], true);
   try {
     await pc.wait('Ctrl+]');
@@ -161,16 +171,38 @@ test('手机接手半条输入，核对后续写或清行，断线后重新接�
     await box.fill('独立追问');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(page.locator('.th-assistant').last().locator('.md')).toHaveText('echo: 独立追问');
+    await expect(page.locator('.bar-top .st')).toHaveText('本轮已完成');
+    await page.getByRole('link', { name: '返回会话列表' }).tap();
+    await page.locator('.task-row .task-more').tap();
+    await page.getByText('从当前列表隐藏').tap();
+    await expect(page.getByText('当前会话已全部隐藏')).toBeVisible();
+    expect(pty.alive).toBe(true);
     await rig.close();
     await pc.wait('已中断');
-    rig = await startDesktop(webRoot(), { home: rig.home });
-    await page.goto(rig.url);
+    await expect(page.locator('.host-open')).toHaveCount(0);
+    rig = await startDesktop(webRoot(), { home: rig.home, port: rig.port, token: TOKEN });
+    await expect(page.locator('.host-open')).toBeVisible();
+    await expect(page.locator('.task-row')).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByText('当前会话已全部隐藏')).toBeVisible();
+    await page.getByRole('button', { name: '管理其他会话' }).tap();
+    await page.getByText(/显示已隐藏会话/).tap();
     const card = page.getByRole('region', { name: '其他会话' }).locator('li.card').filter({ hasText: '电脑半行手机补充' });
     await expect(card).toContainText('后台重启时中断');
     await expect(page.getByRole('region', { name: '需要我处理' })).toHaveCount(0);
     await expect(page.locator('.dock-badge')).toHaveCount(0);
-    await expect(card.getByRole('button', { name: '移除' })).toBeEnabled();
-    await card.getByRole('button', { name: '恢复', exact: true }).click();
+    await expect(card.getByRole('button', { name: /移除|恢复/ })).toHaveCount(0);
+    await card.locator('.title').tap();
+    const sheet = page.getByRole('dialog');
+    await expect(sheet).toBeVisible();
+    const confirmation = page.waitForEvent('dialog');
+    const clean = sheet.getByRole('button', { name: '清理托管记录与附件' }).tap();
+    const dialog = await confirmation;
+    expect(dialog.message()).toContain('所有设备');
+    await dialog.dismiss();
+    await clean;
+    expect(rig.manager.get(sid)).toBeDefined();
+    await sheet.getByRole('button', { name: '恢复会话' }).tap();
     await expect(page.getByRole('button', { name: '切换最近会话' })).toContainText('电脑半行手机补充');
     const next = rig.manager.list()[0]!;
     expect(next.sid).not.toBe(sid);
@@ -249,6 +281,9 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     await page.reload();
     await verifyList();
     expect(subscriptions).toEqual([]);
+    await card('D').locator('.task-more').tap();
+    await page.getByText('从当前列表隐藏').tap();
+    await expect(card('D')).toHaveCount(0);
     const order = await cards.locator('.title').allTextContents();
     await open('B');
     await expect(page.getByLabel('2 项待处理')).toBeVisible();
@@ -293,6 +328,10 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     await expect(results).toContainText('核对失败处理');
     await expect(card('E').getByLabel('未读结果')).toHaveCount(0);
     await expect(needs).toHaveCount(0);
+    await expect(card('D')).toHaveCount(0);
+    await page.getByRole('button', { name: '管理其他会话' }).tap();
+    await page.getByText(/显示已隐藏会话/).tap();
+    await expect(card('D').getByLabel('未读结果')).toBeVisible();
     await open('D');
     await expect(page.locator('.th-assistant')).toContainText('echo: 生成导出样例');
     await expect(page.locator('.th-msg-foot').last()).toBeInViewport({ ratio: 1 });
@@ -307,6 +346,9 @@ test('同一项目的五个任务和两个客户端', async ({ page }, testInfo)
     await expect(page.locator('.bar-top .st')).toHaveText('运行中');
     await back();
     await expect(card('D')).not.toContainText('echo: 生成导出样例');
+    await card('D').locator('.task-more').tap();
+    await page.getByText('从当前列表隐藏').tap();
+    await expect(card('D')).toHaveCount(0);
     writeFileSync(join(home, 'release-D'), 'ok');
     await expect(card('D')).toContainText('echo: 追加示例');
     await expect(card('D').locator('.title')).toHaveText('生成导出样例');

@@ -12,6 +12,7 @@ import { AgentMark, IconBack, IconChat, IconCheck, IconChevronDown, IconMore, Ic
 import { Sheet } from '../ui/Sheet.tsx';
 import { Composer } from './Composer.tsx';
 import { Dock } from './Dock.tsx';
+import { EndSessionButton } from './EndSessionButton.tsx';
 import { SideChatPanel } from './SideChatPanel.tsx';
 import { TermComposer } from './TermComposer.tsx';
 import { ThreadView } from './ThreadView.tsx';
@@ -98,7 +99,7 @@ export function SessionView({ session }: { session: SessionInfo }) {
   }, [side?.open, side?.messages.length]);
 
   const count = attentionCount(st.sessions);
-  const recent = currentSessions(st.sessions, st.threads, now, sid);
+  const recent = currentSessions(st, now, sid);
   const titles = taskTitles(recent);
   const project = [session.taskTitle && session.title, session.branch].filter(Boolean).join(' · ');
 
@@ -522,24 +523,7 @@ function SessionMenu({
           </>
         )}
 
-        {session.state !== 'exited' && (
-          <button
-            type="button"
-            className="row danger-row"
-            disabled={!conn.ready(session.sid)}
-            onClick={() => {
-              if (confirm(`结束会话「${session.taskTitle || session.title}」？稍后仍可从首页恢复。`)) {
-                conn.send('stop', { sid: session.sid });
-                onClose();
-              }
-            }}
-          >
-            <span className="stack">
-              <span className="t">结束此会话</span>
-              <span className="d">停止后台进程，保留对话记录</span>
-            </span>
-          </button>
-        )}
+        <EndSessionButton session={session} onClose={onClose} />
       </div>
     </Sheet>
   );

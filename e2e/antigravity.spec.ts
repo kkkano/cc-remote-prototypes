@@ -209,6 +209,53 @@ test('桌面任务融入当前和历史会话，旧入口、连接提示、项�
   } finally { await rig.close(); }
 });
 
+test('隐藏桌面会话后用量刷新不唤醒，电脑输入、回复、完成和主动打开历史都会重新显示', async ({ page }) => {
+  const rig = await fixture();
+  try {
+    const { other } = rig;
+    other.state.runState = 'RUN_STATE_IDLE';
+    await rig.connect();
+    await page.goto(rig.url);
+    const row = page.locator('.task-row').filter({ hasText: other.annotations.title });
+    const hide = async () => {
+      await row.getByRole('button', { name: '更多操作' }).tap();
+      const menu = page.getByRole('dialog');
+      await expect(menu.getByText(/清理|静音|结束此会话|恢复会话/)).toHaveCount(0);
+      await menu.getByText('从当前列表隐藏').tap();
+      await expect(row).toHaveCount(0);
+    };
+    await hide();
+    await page.reload();
+    await expect(page.getByText('当前会话已全部隐藏')).toBeVisible();
+    rig.append('CHECKPOINT', { input_tokens: 111, output_tokens: 5 }, other.id);
+    Object.assign(other.state, { updateTime: new Date().toISOString() });
+    await rig.antigravity.refresh();
+    await expect(row).toHaveCount(0);
+    rig.user('新一条输入', other.id);
+    await rig.antigravity.refresh();
+    await expect(row).toBeVisible();
+    await hide();
+    rig.append('PLANNER_RESPONSE', { content: '新的回复' }, other.id);
+    await rig.antigravity.refresh();
+    await expect(row).toBeVisible();
+    other.state.runState = 'RUN_STATE_RUNNING';
+    await rig.antigravity.refresh();
+    await expect(row).toContainText('桌面执行中');
+    await hide();
+    other.state.runState = 'RUN_STATE_IDLE';
+    await rig.antigravity.refresh();
+    await expect(row).toBeVisible();
+    await hide();
+    await page.getByRole('link', { name: '历史会话', exact: true }).tap();
+    await page.locator('.history-row').filter({ hasText: other.annotations.title }).tap();
+    await expect(page.getByText('新的回复')).toBeVisible();
+    await page.getByRole('link', { name: '返回会话列表' }).tap();
+    await page.getByRole('link', { name: '当前会话' }).tap();
+    await expect(row).toBeVisible();
+    expect(rig.calls()).toEqual([]);
+  } finally { await rig.close(); }
+});
+
 test('手机在原桌面会话续聊，步骤实时到达，断线期间的回复重连后只出现一次', async ({ page }) => {
   const rig = await fixture();
   let disconnect!: () => Promise<void>;

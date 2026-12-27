@@ -396,8 +396,8 @@ a { color: var(--run); }
 .att-cmd { font-family: var(--mono); font-size: 13px; color: var(--text-primary); }
 
 /* 标题链接覆盖整行。只有独立操作本身浮在链接上方，按钮间的空隙也能进入会话。 */
-.att-actions, .row-btns { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 4px; }
-.att-actions > *, .row-btns > * { position: relative; }
+.att-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 4px; }
+.att-actions > * { position: relative; }
 .btn-allow, .btn-deny {
   display: inline-flex;
   align-items: center;
@@ -441,10 +441,40 @@ a { color: var(--run); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.session-row a.title::after { content: ""; position: absolute; inset: 0; border-radius: 16px; }
+.task-row .title { -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+.task-row button.title { background: none; border: 0; padding: 0; text-align: left; }
+.task-row .title::after { content: ""; position: absolute; inset: 0; border-radius: 16px; }
 .session-row.st-exited .title { color: var(--text-secondary); font-weight: 550; }
 .row-right { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
 .row-time { font-size: 13px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.task-more { position: relative; color: var(--text-secondary); margin: -11px -10px -11px -3px; }
+.other-head { display: flex; align-items: center; justify-content: space-between; margin-block: -8px -4px; }
+.other-head .k-sec-title { flex: 1; margin: 0; }
+.other-head .k-sec-title button, .other-all {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+.other-head [aria-expanded="false"] svg { rotate: -90deg; }
+.other-manage, .other-all { color: var(--allow-fg); font-size: 14px; font-weight: 550; }
+.other-manage { width: auto; min-width: 44px; margin-right: -8px; padding-inline: 8px; border-radius: 12px; white-space: nowrap; }
+.other-all { justify-content: center; }
+.other-all[aria-expanded="true"] svg { rotate: 180deg; }
+.task-home .sheet-head h2 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-home .sheet-x { flex: none; }
+.task-menu { margin: 0; padding: 0; border: 0; min-width: 0; }
+.task-menu .row { min-height: 52px; color: var(--text-primary); font-weight: 500; text-decoration: none; }
+.task-menu .row .t { font-weight: inherit; }
+.task-menu .row .d { font-weight: 400; }
+.task-menu .row > svg { flex: none; color: var(--text-secondary); }
+.task-menu .danger-row { margin-top: 8px; position: relative; }
+.task-menu .danger-row::before { content: ''; position: absolute; inset: -4px 12px auto; border-top: 1px solid var(--border-subtle); }
+.task-menu .danger-row, .row.danger-row > svg { color: var(--danger); }
 
 .run-signal { display: flex; align-items: center; height: 14px; gap: 2px; }
 .run-signal i { width: 3px; height: 12px; background: var(--run); border-radius: 2px; animation: run-meter 1s ease-in-out infinite alternate; }
@@ -3239,6 +3269,10 @@ a { color: var(--run); }
 .toast-error .toast-dot { background: var(--danger); }
 .toast-warn { border-color: var(--fox-border); }
 .toast-warn .toast-dot { background: var(--warn); }
+.toast-action { align-items: center; padding-block: 0; font-size: 14px; }
+.toast-action .toast-dot { margin: 0; background: var(--allow-fg); }
+.toast-undo { border: 0; background: transparent; color: var(--allow-fg); font-weight: 600; min-height: 44px; padding: 0 10px; }
+.app:has(.sheet) .toast-action { display: none; }
 
 /* ---------- 配对页 ---------- */
 .pair {
@@ -3881,13 +3915,13 @@ a { color: var(--run); }
     transition-duration: 0s;
   }
 }
-:is(.session-row, .attention-card):has(a.title:is([data-pressed], :active)),
+:is(.session-row, .attention-card):has(.title:is([data-pressed], :active)), .task-menu .row:is([data-pressed], :active),
 :is(.session-tabs a, .history-row:enabled, .history-choice, .history-filter):is([data-pressed], :active),
 :is(.k-circle-btn, .sheet-x, .ic:not(.open), .dock-nav-item, .k-title-btn, .k-meta-btn, .ks-run-head, .ks-step-row, .k-attach-item):not(:disabled):is([data-pressed], :active) {
   background-color: var(--select-bg);
   transition-duration: 0s;
 }
-:is(.session-row, .attention-card):has(a.title:focus-visible) {
+:is(.session-row, .attention-card):has(.title:focus-visible) {
   outline: 2px solid var(--ink-solid);
   outline-offset: -2px;
 }
@@ -3908,7 +3942,7 @@ a { color: var(--run); }
   }
   :is(.btn-allow, .apr-btn-allow, .q-next-btn, .pair-go, .primary):enabled:hover { background-color: var(--allow-hover); }
   :is(.dock-compose-btn, .btn-fox-solid):enabled:hover { background-color: var(--fox-border); }
-  :is(.session-row, .attention-card):has(a.title:hover),
+  :is(.session-row, .attention-card):has(.title:hover), .task-menu .row:not(:disabled):hover,
   :is(.session-tabs a, .history-row:enabled, .history-choice, .history-filter):hover { background-color: var(--bg-hover); }
 }
 

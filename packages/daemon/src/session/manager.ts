@@ -665,7 +665,10 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       this.patch(sid, { associating: true });
     }
     const changed = e.thread.addUser(text, Date.now());
-    if (changed.length) this.emit('thread', sid, changed);
+    if (changed.length) {
+      this.emit('thread', sid, changed);
+      this.patch(sid, { lastMessageId: changed[0]!.id });
+    }
   }
 
   /** 执行斜杠命令：处理 /new、/clear 的状态同步，并自动捕获查询型斜杠命令的终端输出写入对话流。 */
@@ -724,7 +727,7 @@ export class SessionManager extends EventEmitter<ManagerEvents> {
       e.finalText = undefined;
       this.patch(sid, {
         ...(e.tail || name === 'new' ? { agentSessionId: null } : {}), ctx: null, lastEventAt: now, associating: false,
-        taskId: randomBytes(9).toString('base64url'), taskTitle: null, lastPreview: null,
+        taskId: randomBytes(9).toString('base64url'), taskTitle: null, lastPreview: null, lastMessageId: null,
         turn: null, turnStartedAt: null, pending: null, transient: null, activity: null, state: 'idle', limit: null,
       });
       const changed = e.thread.addNotice('info', name === 'new' ? '已开始新对话（/new）' : '已清空对话（/clear）', now);

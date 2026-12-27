@@ -5,7 +5,7 @@ import { agentLabel } from '../lib/labels.ts';
 import { limitPlanText } from '../lib/limit.ts';
 import { canRespond, hasResult, taskStatus, unread } from '../lib/tasks.ts';
 import { ago, hms } from '../lib/time.ts';
-import { AgentMark, IconCheck, IconChevronRight } from '../ui/Icons.tsx';
+import { AgentMark, IconCheck, IconChevronRight, IconMore } from '../ui/Icons.tsx';
 
 function summary(s: SessionInfo, now: number): string {
   const p = s.pending;
@@ -25,14 +25,15 @@ function summary(s: SessionInfo, now: number): string {
   return taskStatus(s);
 }
 
-type TaskAction = 'allow' | 'deny' | 'resume';
+type TaskAction = 'allow' | 'deny';
 
-export function SessionCard({ s, title, now }: { s: SessionInfo; title: string; now: number }) {
+export function SessionCard({ s, title, now, onMenu }: { s: SessionInfo; title: string; now: number; onMenu: () => void }) {
   const st = useConn();
   const [busy, setBusy] = useState<TaskAction | null>(null);
   const pending = s.pending;
   const control = st.controls[s.sid];
   const href = `#/s/${s.sid}`;
+  const menuId = `task-menu-${s.sid}`;
   const actionable = canRespond(s, st.capabilities);
   const disabled = !!busy || st.status !== 'open';
   const terminal = !!s.startupPrompt || (s.state === 'idle' && !!s.associating) || (s.state === 'starting' && now - s.startedAt > 5000) || (s.state === 'needs_confirm' && !actionable);
@@ -45,24 +46,30 @@ export function SessionCard({ s, title, now }: { s: SessionInfo; title: string; 
   const act = async (action: TaskAction) => {
     setBusy(action);
     try {
-      if (action === 'resume') {
-        const sid = await conn.request('resume', { sid: s.sid });
-        if (sid) location.hash = `#/s/${sid}`;
-      } else if (pending) await conn.approve(s.sid, pending.id, action);
+      if (pending) await conn.approve(s.sid, pending.id, action);
     } catch (err) {
       conn.notify('error', (err as Error).message);
     } finally { setBusy(null); }
   };
   return (
-    <li className={`card session-row task-row st-${s.state} agent-${s.agent}`} aria-busy={!!busy}>
+    <li className={`card session-row task-row st-${s.state} agent-${s.agent}`} aria-busy={!!busy}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        if ((event.nativeEvent as PointerEvent).pointerType !== 'touch') onMenu();
+      }}>
       <AgentMark agent={s.agent} model={s.model} size={25} />
       <div className="row-main">
         <div className="row-top">
-          {s.interrupted ? <span className="title">{title}</span> : <a className="title" href={href}>{title}</a>}
+          {s.interrupted
+            ? <button type="button" className="title" data-long-press={menuId} aria-haspopup="dialog" onClick={onMenu}>{title}</button>
+            : <a className="title" data-long-press={menuId} href={href}>{title}</a>}
           <span className="row-right">
             {unread(s, st.readTurns) && <span className="task-unread" aria-label="未读结果" />}
             {running && <span className="run-signal" role="img" aria-label="运行中"><i /><i /><i /></span>}
             <span className="row-time">{time}</span>
+            <button id={menuId} type="button" className="k-circle-btn task-more" aria-label="更多操作" aria-haspopup="dialog" onClick={onMenu}>
+              <IconMore size={22} />
+            </button>
           </span>
         </div>
         <div className={`task-summary${s.turn?.outcome === 'failed' ? ' err-text' : ''}`}>{summary(s, now)}</div>
@@ -88,12 +95,6 @@ export function SessionCard({ s, title, now }: { s: SessionInfo; title: string; 
             <a className="task-inspect" href={href}>{request.diff ? '查看改动' : '查看详情'}<IconChevronRight /></a>
             <button type="button" className="btn-deny" data-haptic="commit" disabled={disabled} onClick={() => void act('deny')}>{busy === 'deny' ? '处理中…' : '拒绝'}</button>
             <button type="button" className="btn-allow" data-haptic="commit" disabled={disabled} onClick={() => void act('allow')}><IconCheck size={15} />{busy === 'allow' ? '处理中…' : '允许一次'}</button>
-          </div>
-        )}
-        {s.state === 'exited' && (
-          <div className="row-btns">
-            {s.agentSessionId && <button type="button" className="btn-mini primary-soft" disabled={disabled} onClick={() => void act('resume')}>{busy === 'resume' ? '恢复中…' : '恢复'}</button>}
-            <button type="button" className="btn-mini" disabled={disabled} onClick={() => conn.send('dismiss', { sid: s.sid })}>移除</button>
           </div>
         )}
       </div>

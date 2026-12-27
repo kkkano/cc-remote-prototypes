@@ -33,6 +33,44 @@ async function setup() {
 }
 
 describe('升级重连', () => {
+  it('隐藏按设备保存，重连、额度刷新和后台中断不会唤醒，待办和新消息优先显示', async () => {
+    const { c, first, sockets } = await setup();
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) });
+    first.sync();
+    const running = { sid: 'one', state: 'running', turn: { id: 't1', outcome: 'active' }, lastMessageId: 'u1' };
+    const desktop = { sid: 'ag_demo', agent: 'antigravity', state: 'idle', lastMessageId: 'reply1' };
+    const pending = { sid: 'ask', state: 'needs_confirm' };
+    first.receive('sessions', { list: [running, desktop, pending] });
+    c.hideSessions(c.state.sessions);
+    expect(Object.keys(c.state.hidden)).toEqual(['one', 'ag_demo']);
+    expect(first.send).not.toHaveBeenCalled();
+    c.setToken('another');
+    sockets[1]!.sync([], 'other');
+    expect(c.state.hidden).toEqual({});
+    c.setToken('original');
+    const ws = sockets[2]!;
+    ws.sync();
+    ws.receive('sessions', { list: [{ ...running, state: 'exited', interrupted: true, turn: { id: 't1', outcome: 'unknown' } }] });
+    ws.receive('sessions', { list: [running, { ...desktop, lastEventAt: 11 }] });
+    ws.receive('session', { sid: 'one', patch: { ctx: 30, muted: true, lastEventAt: 20 } });
+    expect(Object.keys(c.state.hidden)).toEqual(['one', 'ag_demo']);
+    ws.receive('session', { sid: 'one', patch: { lastMessageId: 'a1' } });
+    expect(Object.keys(c.state.hidden)).toEqual(['ag_demo']);
+    ws.receive('sessions', { list: [running, { ...desktop, lastMessageId: 'reply2' }] });
+    expect(c.state.hidden).toEqual({});
+    for (const patch of [
+      { state: 'needs_confirm' }, { state: 'limited', limit: { resumeAt: null } }, { state: 'error' },
+      { state: 'idle', turn: { id: 't1', outcome: 'completed' } }, { turn: { id: 't2', outcome: 'active' } },
+    ]) {
+      ws.receive('sessions', { list: [running] });
+      c.hideSessions(c.state.sessions);
+      expect(c.state.hidden.one).toBeDefined();
+      ws.receive('session', { sid: 'one', patch });
+      expect(c.state.hidden).toEqual({});
+    }
+  });
+
   it('新 hello 更新提示，保留会话状态和订阅，不调用 reload', async () => {
     const { c, sockets, first, reload } = await setup();
     first.receive('hello', { serverVersion: '0.1.0', profiles: [], quotaGroups: [], device: null, push: null });

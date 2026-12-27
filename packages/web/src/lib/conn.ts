@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 import type { AntigravityInfo, AntigravityUsage, ClientMessage, CommandCount, DeviceHello, ProfileSummary, PushHello, QuotaGroupInfo, QuotaSnapshot, ServerMessage, SessionControl, SessionInfo, SideChatState, ThreadItem } from '@ccremote/protocol';
 import { needsRefresh } from './version.ts';
 import { kvDel, kvGet, kvSet } from './store.ts';
-import { hasResult, type ReadTurns } from './tasks.ts';
+import { hasResult, hiddenSnapshot, shouldReveal, taskGroup, type HiddenSessions, type ReadTurns } from './tasks.ts';
 
 const TOKEN_KEY = 'ccremote.token';
 
@@ -19,6 +19,8 @@ export interface ConnState {
   termReady: Set<string>;
   controls: Record<string, SessionControl>;
   readTurns: ReadTurns;
+  hidden: HiddenSessions;
+  opened: Set<string>;
   serverVersion: string | null;
   refreshRequired: boolean;
   profiles: ProfileSummary[];
@@ -30,7 +32,7 @@ export interface ConnState {
   quotas: Record<string, QuotaSnapshot>;
   threads: Record<string, ThreadItem[]>;
   sides: Record<string, SideChatState>;
-  notices: { id: number; level: string; text: string }[];
+  notices: { id: number; level: string; text: string; undo?: () => void }[];
   /** 当前设备（hello 里下发） */
   device: DeviceHello | null;
   push: PushHello | null;
@@ -83,7 +85,7 @@ export class Conn {
   /** 在途的命令（同样的命令不重复发） */
   private inflight = new Map<string, Promise<void>>();
   private noticeTimers = new Map<number, number>();
-  state: ConnState = { status: 'connecting', capabilities: [], threadReady: new Set(), termReady: new Set(), controls: {}, readTurns: {}, serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, desktopUsage: {}, sides: {}, notices: [], device: null, push: null };
+  state: ConnState = { status: 'connecting', capabilities: [], threadReady: new Set(), termReady: new Set(), controls: {}, readTurns: {}, hidden: {}, opened: new Set(), serverVersion: null, refreshRequired: false, profiles: [], quotaGroups: [], commands: [], sessions: [], quotas: {}, threads: {}, desktopUsage: {}, sides: {}, notices: [], device: null, push: null };
 
   constructor(private _token: string | null) {}
 
@@ -167,7 +169,7 @@ export class Conn {
     this.threadSubs.clear();
     this.sinks.clear();
     this.lastSeq.clear();
-    this.set({ authFailure: undefined, device: null, push: null, sessions: [], antigravity: undefined, threads: {}, desktopUsage: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, capabilities: [], serverVersion: null, refreshRequired: false });
+    this.set({ authFailure: undefined, device: null, push: null, sessions: [], antigravity: undefined, threads: {}, desktopUsage: {}, sides: {}, quotas: {}, commands: [], profiles: [], quotaGroups: [], notices: [], readTurns: {}, hidden: {}, opened: new Set(), capabilities: [], serverVersion: null, refreshRequired: false });
   }
 
   private disconnect(): void {
@@ -226,6 +228,67 @@ export class Conn {
     return this.synced(sid) && this.state.controls[sid]?.mine !== false;
   }
 
+  private loadHidden(device?: string): HiddenSessions {
+    if (!device) return {};
+    if (device === this.state.device?.id) return this.state.hidden;
+    try {
+      const data = JSON.parse(localStorage.getItem(`ccremote.hidden.${device}`) ?? '{}') as HiddenSessions;
+      return Object.fromEntries(Object.entries(data).filter(([, item]) => item && typeof item === 'object' && 'state' in item));
+    } catch { return {}; }
+  }
+
+  private saveHidden(hidden: HiddenSessions): void {
+    const device = this.state.device?.id;
+    if (!device) return;
+    try { localStorage.setItem(`ccremote.hidden.${device}`, JSON.stringify(hidden)); }
+    catch { /* 存储不可用时仍保留本次浏览的选择 */ }
+  }
+
+  hideSessions(rows: SessionInfo[]): void {
+    const added: HiddenSessions = {};
+    for (const s of rows) {
+      if (taskGroup(s) === 0 || this.state.hidden[s.sid] || !this.state.sessions.includes(s)) continue;
+      added[s.sid] = hiddenSnapshot(s, this.state.threads[s.sid]);
+    }
+    const ids = Object.keys(added);
+    if (!ids.length) return;
+    const hidden = { ...this.state.hidden, ...added };
+    this.saveHidden(hidden);
+    this.set({ hidden });
+    this.notify('info', ids.length === 1 ? '已隐藏会话' : `已隐藏 ${ids.length} 条会话`, () => {
+      this.showSessions(ids.filter((sid) => this.state.hidden[sid] === added[sid]));
+    });
+  }
+
+  showSessions(ids: string[]): void {
+    const opened = new Set(this.state.opened);
+    for (const sid of ids) if (sid.startsWith('ag_')) opened.add(sid);
+    if (!ids.some((sid) => this.state.hidden[sid])) {
+      if (opened.size !== this.state.opened.size) this.set({ opened });
+      return;
+    }
+    const hidden = { ...this.state.hidden };
+    for (const sid of ids) delete hidden[sid];
+    this.saveHidden(hidden);
+    this.set({ hidden, opened, notices: this.state.notices.filter((n) => !n.undo) });
+  }
+
+  private syncHidden(sessions: SessionInfo[]): HiddenSessions {
+    const current = this.state.hidden;
+    const ids = Object.keys(current);
+    if (!ids.length) return current;
+    const byId = new Map(sessions.map((s) => [s.sid, s]));
+    const hidden = { ...current };
+    for (const sid of ids) {
+      const s = byId.get(sid);
+      // 桌面短暂离线时其目录会整体缺席，重新同步后再核对。
+      if (s ? shouldReveal(s, current[sid]!) : !sid.startsWith('ag_')) delete hidden[sid];
+    }
+    if (Object.keys(hidden).length === ids.length) return current;
+    this.saveHidden(hidden);
+    return hidden;
+  }
+
   markRead(sid: string, turnId: string): void {
     const session = this.state.sessions.find((s) => s.sid === sid);
     const device = this.state.device;
@@ -280,7 +343,7 @@ export class Conn {
       threadReady.delete(sid);
       termReady.delete(sid);
     }
-    this.set({ sessions, threads, desktopUsage, sides, controls, threadReady, termReady });
+    this.set({ sessions, hidden: this.syncHidden(sessions), threads, desktopUsage, sides, controls, threadReady, termReady });
   }
 
   private onMessage(m: ServerMessage): void {
@@ -289,7 +352,7 @@ export class Conn {
         this.retry = 0;
         this.legacyNoSide = false;
         this.legacySideNotified = false;
-        this.set({ capabilities: m.data.capabilities ?? [], serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, push: m.data.push, quotas: {}, commands: [] });
+        this.set({ capabilities: m.data.capabilities ?? [], serverVersion: m.data.serverVersion, refreshRequired: needsRefresh(m.data.serverVersion), profiles: m.data.profiles, quotaGroups: m.data.quotaGroups, device: m.data.device, hidden: this.loadHidden(m.data.device?.id), push: m.data.push, quotas: {}, commands: [] });
         // 重连后恢复订阅（按当前需要选择 thread / term / both）
         const sids = new Set([...this.sinks.keys(), ...this.threadSubs]);
         for (const sid of sids) this.sendSub(sid);
@@ -304,7 +367,7 @@ export class Conn {
       case 'session': {
         const sessions = this.state.sessions.map((s) => (s.sid === m.data.sid ? { ...s, ...m.data.patch } : s));
         if (m.data.patch.taskId) this.syncReadTurns(sessions);
-        return this.set({ sessions });
+        return this.set({ sessions, hidden: this.state.hidden[m.data.sid] ? this.syncHidden(sessions) : this.state.hidden });
       }
       case 'session.removed':
         return this.replaceSessions(this.state.sessions.filter((s) => s.sid !== m.data.sid));
@@ -407,17 +470,17 @@ export class Conn {
     }
   }
 
-  notify(level: string, text: string): void {
+  notify(level: string, text: string, undo?: () => void): void {
     const id = ++noticeId;
     // 相同文案短时间重复到达时保留最新一条，避免刷屏
     const prev = this.state.notices.filter((n) => {
-      if (n.text !== text) return true;
+      if (n.text !== text && !(undo && n.undo)) return true;
       const t = this.noticeTimers.get(n.id);
       if (t !== undefined) clearTimeout(t);
       this.noticeTimers.delete(n.id);
       return false;
     });
-    const next = [...prev, { id, level, text }];
+    const next = [...prev, { id, level, text, undo }];
     while (next.length > 3) {
       const dropped = next.shift()!;
       const t = this.noticeTimers.get(dropped.id);
@@ -607,6 +670,7 @@ export class Conn {
   }
 
   attachThread(sid: string): () => void {
+    this.showSessions([sid]);
     this.threadSubs.add(sid);
     this.sendSub(sid);
     return () => {

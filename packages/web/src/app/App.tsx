@@ -38,7 +38,7 @@ export function App() {
   const check = () => setChecking(true);
   const m = /^#\/s\/([A-Za-z0-9_-]+)/.exec(hash);
   const session = m ? st.sessions.find((s) => s.sid === m[1]) : undefined;
-  // 后台程序重启时中断的会话没有终端可看，只能在首页恢复或移除
+  // 后台程序重启时中断的会话没有终端可看，回到首页操作。
   useEffect(() => {
     if (session?.interrupted) location.hash = '#/';
   }, [session?.interrupted]);
@@ -80,9 +80,13 @@ export function App() {
       {checking && <ConnectionCheck onClose={() => setChecking(false)} />}
       <div className="toasts" aria-live="polite">
         {st.notices.map((n) => (
-          <div key={n.id} className={`toast toast-${n.level}`} role={n.level === 'error' ? 'alert' : 'status'}>
+          <div key={n.id} className={`toast toast-${n.level}${n.undo ? ' toast-action' : ''}`} role={n.level === 'error' ? 'alert' : 'status'}>
             <span className="toast-dot" aria-hidden="true" />
             <span className="toast-text">{n.text}</span>
+            {n.undo && <button className="toast-undo" type="button" onClick={() => {
+              n.undo?.();
+              conn.dismissNotice(n.id);
+            }}>撤销</button>}
             <button
               type="button"
               className="toast-close"

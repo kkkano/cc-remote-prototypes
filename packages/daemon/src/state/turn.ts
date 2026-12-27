@@ -34,6 +34,8 @@ export function reduceTurn(cur: SessionInfo, base: Partial<SessionInfo>, event: 
     if (first?.kind === 'user' && !first.text.trimStart().startsWith('/')) patch.taskTitle = shortTitle(first.text);
   }
   if (event.replay) return patch;
+  const message = ingest?.changed.findLast((item) => item.kind === 'user' || item.kind === 'assistant');
+  if (message && message.id !== cur.lastMessageId) patch.lastMessageId = message.id;
   if (cur.transient && !('transient' in base) && (startId || base.state || 'activity' in base || ingest?.changed.length)) {
     patch.transient = null;
     if (!('activity' in base)) patch.activity = null;

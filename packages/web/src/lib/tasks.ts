@@ -5,11 +5,47 @@ import { clock } from './time.ts';
 export const groups = ['需要我处理', '进行中', '最近结果', '其他会话'] as const;
 export type ReadTurns = Record<string, string>;
 
-// 桌面端会一次返回全部历史。当前列表只保留正在执行、一天内更新或本次打开过的会话。
-export function currentSessions(sessions: SessionInfo[], threads: Record<string, ThreadItem[]>, now: number, currentSid?: string) {
+export interface HiddenSession {
+  state: SessionInfo['state'];
+  taskId?: string;
+  turnId?: string;
+  outcome?: NonNullable<SessionInfo['turn']>['outcome'];
+  messageId?: string | null;
+  threadMessageId?: string;
+}
+export type HiddenSessions = Record<string, HiddenSession>;
+
+export function hiddenSnapshot(s: SessionInfo, thread?: ThreadItem[]): HiddenSession {
+  // 对话流比桌面列表刷新得快，隐藏前已经看到的最后一条回复也算在内。
+  const latest = s.agent === 'antigravity'
+    ? thread?.findLast((item) => item.kind === 'user' || item.kind === 'assistant' || (item.kind === 'notice' && item.level === 'error'))
+    : undefined;
+  return {
+    state: s.state, taskId: s.taskId, turnId: s.turn?.id, outcome: s.turn?.outcome,
+    messageId: s.lastMessageId, threadMessageId: latest?.id,
+  };
+}
+
+/** 只看消息、轮次和需要用户关注的状态。重连快照、额度刷新和后台重启本身不算新消息。 */
+export function shouldReveal(s: SessionInfo, hidden: HiddenSession): boolean {
+  if (taskGroup(s) === 0) return true;
+  if (s.taskId && s.taskId !== hidden.taskId) return true;
+  if (s.lastMessageId && s.lastMessageId !== hidden.messageId && s.lastMessageId !== hidden.threadMessageId) return true;
+  if (s.turn && s.turn.id !== hidden.turnId) return true;
+  if (hasResult(s) && s.turn?.outcome !== hidden.outcome) return true;
+  if (s.state === hidden.state) return false;
+  if (s.state === 'exited') return !!s.unexpectedExit && !s.interrupted;
+  if (s.state === 'running') return !s.transient;
+  return s.state === 'error' || (s.state === 'idle' && hidden.state === 'running' && !s.turn);
+}
+
+// 桌面端会一次返回全部历史。保留执行中、一天内更新，或本次打开和恢复显示的会话。
+export function currentSessions({ sessions, hidden, opened }: {
+  sessions: SessionInfo[]; hidden: HiddenSessions; opened: Set<string>;
+}, now: number, currentSid?: string) {
   const since = now - 24 * 60 * 60 * 1000;
-  return sessions.filter((s) => s.agent !== 'antigravity' || s.state !== 'idle' || s.lastEventAt >= since
-    || s.sid === currentSid || !!threads[s.sid]);
+  return sessions.filter((s) => s.sid === currentSid || (!hidden[s.sid] && (s.agent !== 'antigravity'
+    || s.state !== 'idle' || s.lastEventAt >= since || opened.has(s.sid))));
 }
 
 export function matchesSession(s: SessionInfo, query: string, title = s.taskTitle) {

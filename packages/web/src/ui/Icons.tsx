@@ -142,6 +142,25 @@ export const IconMore = ({ size = 19 }: { size?: number }) => (
   </svg>
 );
 
+export const IconEye = ({ hidden = false }: { hidden?: boolean }) => (
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    {hidden ? <path d="M3 3l18 18M9.9 9.9a3 3 0 0 0 4.2 4.2M6.2 6.2A15 15 0 0 0 2 12q5 10 15 6.4M10 5.2Q17.5 4 22 12q-.9 2-2.5 3.8" />
+      : <><path d="M2 12q10-14 20 0-10 14-20 0Z" /><circle cx="12" cy="12" r="3" /></>}
+  </svg>
+);
+
+export const IconBell = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M6 9a6 6 0 1 1 12 0c0 4 1 6 2 7v1H4v-1c1-1 2-3 2-7M10 20q2 2 4 0" />
+  </svg>
+);
+
+export const IconTrash = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 6h18M9 6V3h6v3M5.5 6l1 13a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7" />
+  </svg>
+);
+
 export const IconCheck = ({ size = 15 }: { size?: number }) => (
   <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
     <path d="m5 12.5 4.5 4.5L19 7.5" />

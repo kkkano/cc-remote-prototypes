@@ -201,7 +201,7 @@ export interface SessionInfo {
   turnStartedAt?: number | null;
   limit: LimitInfo | null;
   exitCode: number | null;
-  /** 后台程序重启时还在运行、被强制结束的会话；只能"恢复"或"移除"，没有终端可看 */
+  /** 后台程序重启时还在运行、被强制结束的会话，没有终端可看 */
   interrupted?: boolean;
   /** 不推送这个会话的通知 */
   muted?: boolean;

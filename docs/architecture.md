@@ -58,6 +58,8 @@ stateDiagram-v2
 
 首次连接只同步摘要。「最近结果」单独统计完成、失败和手动中断的未读轮次。已读进度按浏览器保存，用 `taskId` 和轮次匹配，旧记录回退到 `sid`。[首页分组与排序](../packages/web/src/lib/tasks.ts)
 
+隐藏偏好按配对设备和 `sid` 保存在浏览器。网页收到全量列表或增量补丁时，核对消息标识 `lastMessageId`、任务、轮次和待办状态。时间和用量更新保留隐藏偏好。后台对近期、执行中或已打开的 Antigravity 会话从日志末尾定位最近的用户输入、回复或错误，随后增量检查完整行。列表只同步消息标识，打开详情时才订阅正文。[列表同步](../packages/web/src/lib/conn.ts) · [桌面日志解析](../packages/daemon/src/antigravity/transcript.ts)
+
 切到「历史会话」时，网页按启动配置请求 `/api/conversations`，按引擎、会话 ID 和项目目录合并托管记录，再与桌面主会话一起按更新时间排序。已在托管的记录直接打开原会话，已退出的同配置任务走 `resume`，其余终端记录用原目录和记录 ID 请求 `launch`。桌面会话直接订阅原对话。[历史列表与恢复](../packages/web/src/home/HistoryList.tsx)
 
 ## Antigravity Desktop 接入
