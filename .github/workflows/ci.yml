@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # 固定 Windows 镜像，避免 latest 迁移后 ConPTY 终端测试行为变化。
+        # macOS 使用 Intel runner，避开 arm64 容量不足导致的未启动取消。
+        os: [windows-2022, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # 卡住时（b818b8d 的 Windows E2E 挂了 25 分钟）别一直占着 runner
     timeout-minutes: 30
