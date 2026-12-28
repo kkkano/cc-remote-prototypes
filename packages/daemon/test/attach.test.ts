@@ -328,6 +328,62 @@ it('后台重启后先读回中断记录，再由首页恢复新 sid，保留静
   expect(manager.get(next)?.limit).toBeNull();
 }, 35_000);
 
+it('CLI 画面断档后重新同步期间，Ctrl+G 等待就绪后接回', async () => {
+  const send = WebSocket.prototype.send;
+  let terminalSocket: WebSocket | undefined;
+  let gap = false;
+  let takes = 0;
+  const frames = vi.spyOn(WebSocket.prototype, 'send').mockImplementation(function (this: WebSocket, ...args) {
+    const [raw] = args;
+    if (typeof raw === 'string') {
+      const m = JSON.parse(raw);
+      if (m.t === 'term.snapshot' && !terminalSocket) terminalSocket = this;
+      if (this === terminalSocket && m.t === 'term.data' && gap) {
+        gap = false;
+        m.data.seq++;
+        args[0] = JSON.stringify(m);
+      }
+    }
+    send.apply(this, args);
+  });
+  let release!: () => void;
+  const syncing = new Promise<void>((r) => { release = r; });
+  try {
+    const pc = cli('run', 'claude');
+    await pc.wait('Ctrl+]');
+    terminalSocket!.on('message', (raw) => {
+      const m = JSON.parse(String(raw));
+      if (m.t === 'control.take' && m.id === 'take') takes++;
+    });
+    const { sid } = manager.list()[0]!;
+    const p = manager.pty(sid)!;
+    const phone = await connect(sid);
+    phone.send('control.take', {}, 'phone-take');
+    await until(() => phone.c.find('ack', (m) => m.data.id === 'phone-take'));
+    await pc.wait('手机控制中');
+    const snapshot = p.snapshot.bind(p);
+    let resynchronizing = false;
+    vi.spyOn(p, 'snapshot').mockImplementationOnce(async () => {
+      resynchronizing = true;
+      await syncing;
+      return snapshot();
+    });
+    gap = true;
+    p.write('\x1b');
+    await until(() => resynchronizing);
+    pc.write('\x07');
+    await pc.wait('正在接回');
+    expect(takes).toBe(0);
+    release();
+    await until(() => phone.c.controls.get(sid)?.owner === 'terminal');
+    expect(takes).toBe(1);
+    expect(input()).toBe('\x1b');
+  } finally {
+    release();
+    frames.mockRestore();
+  }
+});
+
 it.each(['claude', 'codex'])('源码 CLI %s 启动、交接、分离、重附着与自然退出', async (agent) => {
   let launches = 0;
   manager.on('added', () => launches++);
@@ -342,7 +398,7 @@ it.each(['claude', 'codex'])('源码 CLI %s 启动、交接、分离、重附着
   const phone = await connect(sid);
   await until(() => first.state === 'idle', 15_000, 'engine ready');
   pc.term.resize(109, 32);
-  await until(() => p.cols === 109 && p.rows === 31, 5000, 'CLI resize');
+  await expect.poll(() => ({ cols: p.cols, rows: p.rows, output: pc.text().slice(-300) }), { timeout: 5000 }).toMatchObject({ cols: 109, rows: 31 });
   pc.write('中文验证\r');
   await until(() => first.turn?.outcome === 'completed' && first.agentSessionId, 15_000, 'first response');
   expect(first.taskTitle).toBe('中文验证');
@@ -354,7 +410,8 @@ it.each(['claude', 'codex'])('源码 CLI %s 启动、交接、分离、重附着
   await until(() => p.cols === 43);
   pc.term.resize(115, 36);
   pc.write('\x07');
-  await until(() => phone.c.controls.get(sid)?.owner === 'terminal' && p.cols === 115 && p.rows === 35, 5000, 'Ctrl+G');
+  await expect.poll(() => ({ owner: phone.c.controls.get(sid)?.owner, cols: p.cols, rows: p.rows, output: pc.text().slice(-300) }), { timeout: 5000 })
+    .toMatchObject({ owner: 'terminal', cols: 115, rows: 35 });
   pc.write('\x1d');
   await pc.wait('已分离');
   expect(await pc.exited()).toBe(0);

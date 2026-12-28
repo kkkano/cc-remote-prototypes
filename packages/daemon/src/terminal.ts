@@ -57,6 +57,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
     let closed = false;
     let snapshot = false;
     let ready = false;
+    let takePending = false;
     let seq = 0;
     let keys = new TerminalKeys();
     let deadline: NodeJS.Timeout;
@@ -115,10 +116,16 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
       if (cols !== control.cols || rows !== control.rows) send({ v: 1, t: 'term.resize', lease: control.lease, data: { sid, cols, rows } });
     }
 
+    function take() {
+      if (!takePending || !ready || control?.mine) return;
+      takePending = false;
+      send({ v: 1, t: 'control.take', id: 'take', lease: control?.lease, data: { sid } });
+    }
+
     function status() {
       if (!active || !control) return;
       const who = control.owner === 'web' ? '手机控制中' : control.owner ? '另一台电脑控制中' : '等待接手';
-      const action = control.mine ? '电脑控制中' : `${who} · Ctrl+G 接回`;
+      const action = takePending ? '正在接回' : control.mine ? '电脑控制中' : `${who} · Ctrl+G 接回`;
       const text = `${action} · Ctrl+] 分离 · ${sid}`;
       const label = text.length + (text.match(/[^\x00-\x7f]/g)?.length ?? 0) < stdout.columns
         ? text : control.mine ? 'Ctrl+] 分离' : 'Ctrl+G 接回';
@@ -135,8 +142,11 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
           send({ v: 1, t: 'term.input', lease: control.lease, data: { sid, data: data.slice(start, end) } });
           start = end;
         }
-      } else if (ready && action === 'take') {
-        send({ v: 1, t: 'control.take', id: 'take', lease: control?.lease, data: { sid } });
+      } else if (action === 'take') {
+        // 画面重新同步时保留接回请求，等 term.ready 后再使用当前控制权代次。
+        takePending = true;
+        status();
+        take();
       } else if (!control?.mine) {
         status();
       }
@@ -198,6 +208,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
           if (m.data.mine) ready = false;
         }
         control = m.data;
+        if (control.mine) takePending = false;
         if (!control.mine) status();
       } else if (m.t === 'term.snapshot') {
         if (!active) {
@@ -223,6 +234,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
         clearTimeout(deadline);
         ready = true;
         resize();
+        take();
       }
     }
 
