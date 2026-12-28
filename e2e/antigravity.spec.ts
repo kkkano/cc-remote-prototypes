@@ -50,6 +50,8 @@ async function fixture(notifier?: Notifier) {
   append('PLANNER_RESPONSE', { content: '电脑上已经完成的回复', thinking: 'hidden-thoughts', model: 'gemini-helium-xhigh', input_tokens: 31, cache_read_tokens: 112, output_tokens: 46 });
   const created: (typeof original)[] = [];
   const requests: object[] = [];
+  const cancellations: object[] = [];
+  const cancellation: { fail?: boolean; onCancel?: () => Promise<void> } = {};
   const csrf = randomUUID();
   const api = createServer(async (req, res) => {
     if (req.headers['x-antigravity-csrf-token'] !== csrf || req.headers['connect-protocol-version'] !== '1') return res.writeHead(403).end();
@@ -79,6 +81,16 @@ async function fixture(notifier?: Notifier) {
       const match = [original, ...created].find((c) => c.id === data.conversationId);
       if (match) return res.end(JSON.stringify(match));
     }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation') {
+      cancellations.push(data);
+      if (cancellation.fail) return res.writeHead(503).end();
+      await cancellation.onCancel?.();
+      const match = [original, ...created].find((c) => c.id === data.cascadeId);
+      if (match) {
+        match.state.runState = 'RUN_STATE_IDLE';
+        return res.end('{}');
+      }
+    }
     res.writeHead(404).end();
   });
   await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
@@ -106,7 +118,7 @@ async function fixture(notifier?: Notifier) {
     expect(antigravity.info?.status).toBe('online');
   }
   return {
-    ...rig, sid: `ag_${id}`, original, other, user, append, calls, created, requests, antigravity, install, connect, paths,
+    ...rig, sid: `ag_${id}`, original, other, user, append, calls, created, requests, cancellations, cancellation, antigravity, install, connect, paths,
     close: async () => {
       await rig.close();
       sidecar?.kill();
@@ -330,6 +342,72 @@ test('手机在原桌面会话续聊，步骤实时到达，断线期间的回�
     await expect(list).toBeVisible();
     await expect(page).toHaveURL(/#\/history$/);
     expect(rig.manager.list()).toHaveLength(0);
+  } finally { await rig.close(); }
+});
+
+test('桌面停止按钮等待真实空闲，跨设备只中断一次，保留草稿和其他会话', async ({ page }) => {
+  const rig = await fixture();
+  let release: (() => void) | undefined;
+  try {
+    rig.original.state.runState = 'RUN_STATE_RUNNING';
+    rig.cancellation.onCancel = () => new Promise<void>((resolve) => { release = resolve; });
+    await rig.connect();
+    await page.goto(rig.url);
+    await page.getByRole('link', { name: rig.original.annotations.title }).tap();
+    const stop = page.getByRole('button', { name: '停止当前任务', exact: true });
+    await expect(stop).toBeEnabled();
+    const second = new Client(rig.port);
+    await second.opened();
+    second.send('auth', { token: TOKEN, client: 'web', antigravity: true });
+    await until(() => second.sessions.has(rig.sid));
+    second.send('sub', { sid: rig.sid, mode: 'thread' });
+    await until(() => second.find('thread.snapshot'));
+    await stop.tap();
+    await expect(stop).toBeDisabled();
+    await expect(stop).toHaveAttribute('title', '正在停止…');
+    await until(() => release);
+    second.send('cmd', { kind: 'key', sid: rig.sid, key: 'Esc' }, 'same-stop');
+    const prompt = page.getByLabel('提示词', { exact: true });
+    await prompt.fill('下一条草稿');
+    await expect(stop).toBeDisabled();
+    expect(rig.cancellations).toEqual([{ cascadeId: rig.original.id }]);
+    release!();
+    await until(() => second.find('ack', (m) => m.data.id === 'same-stop'));
+    await expect(stop).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
+    await expect(prompt).toHaveValue('下一条草稿');
+    await expect(page.getByText('桌面任务已停止', { exact: true })).toBeVisible();
+    expect(rig.antigravity.sessions.find((s) => s.sid === rig.sid)?.state).toBe('idle');
+    expect(rig.other.state.runState).toBe('RUN_STATE_RUNNING');
+    second.send('cmd', { kind: 'key', sid: rig.sid, key: 'Esc' }, 'already-idle');
+    await until(() => second.find('ack', (m) => m.data.id === 'already-idle'));
+    expect(rig.cancellations).toHaveLength(1);
+    expect(rig.calls()).toHaveLength(0);
+    expect(rig.manager.list()).toHaveLength(0);
+  } finally { release?.(); await rig.close(); }
+});
+
+test('桌面停止失败保留运行状态，旧组件显示停止入口并提示更新', async ({ page }) => {
+  const rig = await fixture();
+  try {
+    rig.original.state.runState = 'RUN_STATE_RUNNING';
+    rig.cancellation.fail = true;
+    await rig.connect();
+    await page.goto(rig.url);
+    await page.getByRole('link', { name: rig.original.annotations.title }).tap();
+    const stop = page.getByRole('button', { name: '停止当前任务', exact: true });
+    await expect(stop).toBeEnabled();
+    await stop.tap();
+    await expect(page.getByText('停止结果待核实，请查看 Antigravity 桌面会话', { exact: true })).toBeVisible();
+    await expect(stop).toBeEnabled();
+    expect(rig.antigravity.sessions.find((s) => s.sid === rig.sid)?.state).toBe('running');
+    expect(rig.cancellations).toHaveLength(1);
+    rig.antigravity.stop();
+    rig.antigravity.info!.capabilities = ['create', 'model', 'upload'];
+    await page.reload();
+    await expect(stop).toBeDisabled();
+    await expect(stop).toHaveAttribute('title', '请更新并重启 Antigravity 的 ccremote 组件后再停止任务');
+    expect(rig.cancellations).toHaveLength(1);
   } finally { await rig.close(); }
 });
 
@@ -598,18 +676,27 @@ test('桌面端重新检查忙碌和归档，拒绝直接访问、越权写入�
     await until(() => legacy.find('sessions'));
     expect(legacy.sessions.size).toBe(0);
     const c = await open();
+    c.send('cmd', { kind: 'key', sid, key: 'Esc' }, 'no-stop-sub');
+    await until(() => c.find('error', (m) => m.data.id === 'no-stop-sub' && m.data.text.includes('先打开')));
     c.send('antigravity.send', message, 'no-sub');
     await until(() => c.find('error', (m) => m.data.id === 'no-sub'));
     c.send('sub', { sid, mode: 'term' });
     await until(() => c.find('error', (m) => m.data.text.includes('网页对话')));
     c.send('sub', { sid, mode: 'thread' });
     await until(() => c.find('thread.snapshot'));
+    c.send('cmd', { kind: 'key', sid, key: 'Ctrl+C' }, 'desktop-key');
+    await until(() => c.find('error', (m) => m.data.id === 'desktop-key' && m.data.text.includes('桌面端')));
+    c.send('stop', { sid });
+    await until(() => c.find('error', (m) => !m.data.id && m.data.text.includes('桌面端')));
     original.state.runState = 'RUN_STATE_RUNNING';
     c.send('antigravity.send', message, 'busy');
     await until(() => c.find('error', (m) => m.data.id === 'busy' && m.data.text.includes('忙碌')));
     original.state.runState = 'RUN_STATE_IDLE';
     await rig.antigravity.refresh();
     original.annotations.archived = true;
+    c.send('cmd', { kind: 'key', sid, key: 'Esc' }, 'archived-stop');
+    await until(() => c.find('error', (m) => m.data.id === 'archived-stop' && m.data.text.includes('已变更')));
+    expect(rig.cancellations).toHaveLength(0);
     c.send('antigravity.send', message, 'archived');
     await until(() => c.find('error', (m) => m.data.id === 'archived'));
     expect(rig.calls()).toHaveLength(0);

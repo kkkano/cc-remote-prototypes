@@ -234,6 +234,7 @@ export const Composer = memo(function Composer({
   const alive = session.state !== 'exited';
   const { text, setText, submitText, canSend, status, composing, composition } = useInputDraft(session, 'thread');
   const [popover, setPopover] = useState<PopoverKind>(null);
+  const [stopping, setStopping] = useState(false);
   const desktop = useDesktopComposer(session, text, setText, popover === 'commands', setPopover);
   const [effortDraft, setEffortDraft] = useState<string>(session.effort ?? profile?.effort ?? 'medium');
   const wrapRef = useRef<HTMLFormElement>(null);
@@ -298,7 +299,7 @@ export const Composer = memo(function Composer({
 
   const running = session.state === 'running';
   const empty = !text.trim();
-  const stop = !desktop && empty && running;
+  const stop = stopping || empty && running;
 
   const sendSlashQuick = (value: string) => {
     setPopover(null);
@@ -320,11 +321,16 @@ export const Composer = memo(function Composer({
     void pushHistory(text.trim()).then((list) => (history.current = { list, i: -1 }));
   };
   const submit = (asText = false) => {
-    if (!alive || blocked || uploading || composing.current) return;
+    if (!alive || blocked || uploading || stopping || composing.current) return;
     if (desktop?.command && !asText) return desktop.submitCommand();
     setPopover(null);
     if (stop) {
-      void conn.cmd({ kind: 'key', sid, key: 'Esc' }).catch((e: Error) => conn.notify('error', e.message));
+      if (desktop && !desktop.canStop) return;
+      setStopping(true);
+      void conn.cmd({ kind: 'key', sid, key: 'Esc' })
+        .then(() => { if (desktop) conn.notify('info', '桌面任务已停止'); })
+        .catch((e: Error) => conn.notify('error', e.message))
+        .finally(() => setStopping(false));
       return;
     }
     if (sendDisabled) return;
@@ -739,9 +745,9 @@ export const Composer = memo(function Composer({
           <button
             type="submit"
             className={`send-round${stop ? ' stop' : ''}`}
-            title={!desktop?.command && desktop?.waiting || undefined}
-            disabled={!alive || blocked || uploading || (!desktop?.command && (stop ? !conn.ready(sid) : sendDisabled))}
-            aria-label={stop ? '停止当前任务（Esc）' : hasPendingApproval ? '拒绝并发送' : '发送'}
+            title={stopping ? '正在停止…' : stop ? desktop?.stopHint : !desktop?.command && desktop?.waiting || undefined}
+            disabled={!alive || blocked || uploading || stopping || (!desktop?.command && (stop ? !conn.ready(sid) || !!desktop && !desktop.canStop : sendDisabled))}
+            aria-label={stop ? desktop ? '停止当前任务' : '停止当前任务（Esc）' : hasPendingApproval ? '拒绝并发送' : '发送'}
           >
             {stop ? <IconStop size={16} /> : <IconSend size={21} />}
           </button>

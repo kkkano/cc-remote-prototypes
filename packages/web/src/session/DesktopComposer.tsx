@@ -134,6 +134,9 @@ export function useDesktopComposer(
     waiting, feedback: tooLong || upgrade, sendBlocked: !!(waiting || tooLong || (selected && upgrade)),
     usage, command, onInput, onKeyDown, openCommands, run, submitCommand,
     canUpload: synced && capabilities?.includes('upload'),
+    canStop: synced && capabilities?.includes('interrupt'),
+    stopHint: !synced ? '正在同步桌面会话…' : !capabilities?.includes('interrupt')
+      ? '请更新并重启 Antigravity 的 ccremote 组件后再停止任务' : '停止当前桌面任务',
     modelId: selected ?? usage?.model,
     modelName: family,
     modelDescription: selected ? `下一条使用 ${current.label}` : usage?.model ? `最近使用 ${current.label}` : current.label,

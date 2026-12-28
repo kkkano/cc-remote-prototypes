@@ -10,7 +10,7 @@ export type AgentKind = LaunchAgent | 'antigravity';
 export interface AntigravityInfo {
   status: 'detected' | 'offline' | 'unavailable' | 'online';
   projects: { id: string; name: string; cwd: string }[];
-  capabilities?: ('create' | 'model' | 'upload')[];
+  capabilities?: ('create' | 'model' | 'upload' | 'interrupt')[];
 }
 
 /** 桌面在本会话实际记录的模型和 Token。最新一笔输入包含缓存读取。 */

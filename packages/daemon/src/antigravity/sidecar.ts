@@ -130,8 +130,9 @@ export async function startSidecar({ home, gemini, env }: SidecarOptions) {
   if (!address || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(address) || !csrf || !exe) {
     throw new Error('请从 Antigravity Desktop 的 Automations 启动 ccremote');
   }
-  async function rpc<T>(method: 'ListConversations' | 'GetConversation' | 'CreateConversation', data: object): Promise<T> {
-    const response = await fetch(`http://${address}/product.v1.ConversationService/${method}`, {
+  async function rpc<T>(method: 'ListConversations' | 'GetConversation' | 'CreateConversation' | 'CancelCascadeInvocation', data: object): Promise<T> {
+    const service = method === 'CancelCascadeInvocation' ? 'exa.language_server_pb.LanguageServerService' : 'product.v1.ConversationService';
+    const response = await fetch(`http://${address}/${service}/${method}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(method === 'CreateConversation' ? 12_000 : 4000), body: JSON.stringify(data),
       headers: { 'content-type': 'application/json', 'connect-protocol-version': '1', 'x-antigravity-csrf-token': csrf! },
     });
@@ -166,7 +167,24 @@ export async function startSidecar({ home, gemini, env }: SidecarOptions) {
       idle: c.state?.runState === 'RUN_STATE_IDLE' && !busy.has(c.id) && !sending.has(c.id),
     }));
     allowed = new Map(rows.map((r) => [r.id, r.projectId]));
-    return { projects, rows, capabilities: ['create', 'model'] };
+    return { projects, rows, capabilities: ['create', 'model', 'interrupt'], supportsStatus: true };
+  }
+
+  // 只查当前会话。发消息前和日志变化后沿用相同的归档、来源、项目与忙碌检查。
+  async function conversationStatus(id: string) {
+    if (!allowed.has(id)) return 'invalid';
+    const reply = await rpc<Conversation | { conversation: Conversation }>('GetConversation', { conversationId: id });
+    const c = 'conversation' in reply ? reply.conversation : reply;
+    const { cli, busy } = exclusions(gemini);
+    if (c.id !== id || !interactive(c, cli) || (c.metadata?.projectId ?? '') !== allowed.get(id)) return 'invalid';
+    return c.state?.runState === 'RUN_STATE_IDLE' && !busy.has(id) ? 'idle' : 'busy';
+  }
+
+  async function interrupt(id: string) {
+    const status = await conversationStatus(id);
+    if (status !== 'busy') return status;
+    await rpc('CancelCascadeInvocation', { cascadeId: id });
+    return 'submitted';
   }
 
   async function create({ operationId, projectId, model, title }: CreateRequest) {
@@ -207,11 +225,8 @@ export async function startSidecar({ home, gemini, env }: SidecarOptions) {
     if (sending.has(id)) return 'busy';
     sending.add(id);
     try {
-      const reply = await rpc<Conversation | { conversation: Conversation }>('GetConversation', { conversationId: id });
-      const c = 'conversation' in reply ? reply.conversation : reply;
-      const { cli, busy } = exclusions(gemini);
-      if (c.id !== id || !interactive(c, cli) || (c.metadata?.projectId ?? '') !== allowed.get(id)) return 'invalid';
-      if (c.state?.runState !== 'RUN_STATE_IDLE' || busy.has(id)) return 'busy';
+      const status = await conversationStatus(id);
+      if (status !== 'idle') return status;
       if (sent.includes(messageId)) return 'duplicate';
       sent.push(messageId);
       if (sent.length > 4096) sent.shift();
@@ -242,7 +257,7 @@ export async function startSidecar({ home, gemini, env }: SidecarOptions) {
     }
     try {
       if (req.url === '/list') return res.end(JSON.stringify(await list()));
-      if (req.url !== '/send' && req.url !== '/create') return res.writeHead(404).end();
+      if (req.url !== '/send' && req.url !== '/create' && req.url !== '/status' && req.url !== '/interrupt') return res.writeHead(404).end();
       let body = '';
       req.setEncoding('utf8');
       for await (const chunk of req) {
@@ -250,6 +265,11 @@ export async function startSidecar({ home, gemini, env }: SidecarOptions) {
         if (body.length > 80_000) return res.writeHead(413).end();
       }
       const data = JSON.parse(body);
+      if (req.url === '/status') {
+        const result = sending.has(data.id) ? 'busy' : await conversationStatus(data.id);
+        return res.end(JSON.stringify({ result }));
+      }
+      if (req.url === '/interrupt') return res.end(JSON.stringify({ result: await interrupt(data.id) }));
       const reply = req.url === '/create' ? await create(data) : { result: await send(data) };
       res.end(JSON.stringify(reply));
     } catch {

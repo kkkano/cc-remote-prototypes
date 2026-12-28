@@ -4,17 +4,19 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { AntigravityInfo, ClientMessage, SessionInfo } from '@ccremote/protocol';
 import { desktopPaths } from './install.ts';
-import { DesktopMessageCursor, DesktopTranscript } from './transcript.ts';
+import { DesktopMessageCursor, DesktopTranscript, type DesktopMessage } from './transcript.ts';
 
 const endpoint = z.object({ port: z.number().int().min(1).max(65535), secret: z.string().regex(/^[a-f0-9]{64}$/), pid: z.number().int().positive() });
 const catalog = z.object({
-  capabilities: z.array(z.enum(['create', 'model'])).optional(),
+  supportsStatus: z.boolean().optional(),
+  capabilities: z.array(z.enum(['create', 'model', 'interrupt'])).optional(),
   projects: z.array(z.object({ id: z.string(), name: z.string(), cwd: z.string() })),
   rows: z.array(z.object({
     id: z.guid(), projectId: z.string(), title: z.string(), idle: z.boolean(),
     created: z.string().optional(), updated: z.string().optional(),
   })),
 });
+const desktopStatus = z.object({ result: z.enum(['idle', 'busy', 'invalid']) });
 
 function sessionList({ projects, rows }: z.infer<typeof catalog>): SessionInfo[] {
   const byId = new Map(projects.map((project) => [project.id, project]));
@@ -46,21 +48,25 @@ export class AntigravityDesktop {
   private readonly runs = new Map<string, { startedAt: number; since: number; baseline?: string | null; endedAt?: number }>();
   private lastPoll = 0;
   private readonly sending = new Set<string>();
+  private readonly interrupting = new Map<string, Promise<void>>();
+  private supportsStatus = false;
+  private readonly checking = new Map<string, DesktopMessage>();
   private polling?: Promise<void>;
   private timer?: NodeJS.Timeout;
-  private changed?: (results: DesktopResult[]) => void;
+  private changed?: (results: DesktopResult[], session?: SessionInfo) => void;
   private endpointCache?: { stamp: string; value: z.infer<typeof endpoint> };
 
   constructor(private readonly paths = desktopPaths()) {}
 
-  start(changed: (results: DesktopResult[]) => void) {
+  start(changed: (results: DesktopResult[], session?: SessionInfo) => void) {
     this.changed = changed;
     void this.refresh();
-    this.timer = setInterval(() => void this.refresh(), 3000).unref();
+    this.timer = setInterval(() => { if (!this.polling) void this.refresh(); }, 3000).unref();
   }
 
   stop() {
     clearInterval(this.timer);
+    this.checking.clear();
     this.changed = undefined;
   }
 
@@ -74,12 +80,12 @@ export class AntigravityDesktop {
     return value;
   }
 
-  private async request(route: 'list' | 'send' | 'create', body?: object): Promise<unknown> {
+  private async request(route: 'list' | 'send' | 'create' | 'status' | 'interrupt', body?: object, timeoutMs = route === 'list' ? 10_000 : 18_000): Promise<unknown> {
     const { port, secret, pid } = this.readEndpoint();
     process.kill(pid, 0); // 上次退出时留下的地址可能已被其他程序复用
     const response = await fetch(`http://127.0.0.1:${port}/${route}`, {
       method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(route === 'list' ? 10_000 : 18_000),
+      body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(timeoutMs),
     });
     if (response.status === 503) throw new Error('unavailable');
     if (!response.ok) throw new Error('offline');
@@ -115,14 +121,15 @@ export class AntigravityDesktop {
   }
 
   // 桌面状态与日志可能分两次到达。用首次空闲的时间结算，避免把等日志的时间算进任务。
-  private collectResults(sessions: SessionInfo[], now: number): DesktopResult[] {
+  private collectResults(sessions: SessionInfo[], now: number, update?: DesktopMessage): DesktopResult[] {
     const previous = new Map(this.sessions.map((s) => [s.sid, s]));
     const results: DesktopResult[] = [];
     for (const session of sessions) {
       const { sid } = session;
       const before = previous.get(sid);
       previous.delete(sid);
-      const message = this.cursors.get(sid)?.message;
+      const latest = update ?? this.cursors.get(sid)?.message;
+      const message = latest?.id === session.lastMessageId ? latest : undefined;
       const run = this.runs.get(sid);
       if (session.state === 'running') {
         // 运行状态和第一条新记录可能在同一次轮询到达。初次发现的会话以现有记录为基线。
@@ -145,21 +152,76 @@ export class AntigravityDesktop {
         this.runs.delete(sid);
       }
     }
-    for (const sid of previous.keys()) this.runs.delete(sid);
-    this.lastPoll = now;
+    if (!update) {
+      for (const sid of previous.keys()) this.runs.delete(sid);
+      this.lastPoll = now;
+    }
     return results;
+  }
+
+  // 日志和执行状态由桌面分别写入。只在轮次边界短暂复查当前会话，新消息使旧查询失效。
+  private async syncStatus(sid: string, message: DesktopMessage, initial: boolean) {
+    if (!this.supportsStatus) return;
+    const session = this.sessions.find((s) => s.sid === sid);
+    if (!session) return;
+    this.checking.delete(sid);
+    const finishing = message.kind === 'reply' || message.kind === 'error';
+    if (message.kind === 'commentary' && session.state === 'running') return;
+    if (initial && finishing === (session.state === 'idle')) return;
+    this.checking.set(sid, message);
+    try {
+      for (const ms of initial ? [0] : [0, 100, 250, 500, 1000]) {
+        if (ms) await delay(ms);
+        if (this.checking.get(sid) !== message) return;
+        const started = Date.now();
+        const response = await this.request('status', { id: session.agentSessionId });
+        if (this.checking.get(sid) !== message) return;
+        if (started < this.lastPoll) continue;
+        const { result } = desktopStatus.parse(response);
+        if (result === 'invalid') {
+          void this.refresh();
+          return;
+        }
+        const current = this.sessions.find((s) => s.sid === sid);
+        if (!current) return;
+        const state = result === 'idle' ? 'idle' : 'running';
+        if (current.state !== state || current.lastMessageId !== message.id) {
+          const next: SessionInfo = { ...current, state, lastMessageId: message.id, lastEventAt: Math.max(message.ts, current.lastEventAt) };
+          const results = this.collectResults([next], Date.now(), message);
+          this.sessions = this.sessions.map((s) => s === current ? next : s);
+          this.changed?.(results, next);
+        }
+        if (finishing === (state === 'idle')) return;
+      }
+    } catch { /* 组件切换或暂不可用时交给完整列表恢复。 */ }
+    finally {
+      if (this.checking.get(sid) === message) this.checking.delete(sid);
+    }
   }
 
   private async sync() {
     const started = Date.now();
+    const before = this.sessions;
     let info: AntigravityInfo | undefined;
     let sessions: SessionInfo[] = [];
     if (existsSync(this.paths.manifest)) {
       try {
         const data = catalog.parse(await this.request('list'));
+        this.supportsStatus = !!data.supportsStatus;
         info = { status: 'online', projects: data.projects, capabilities: ['upload', ...(data.capabilities ?? [])] };
         sessions = sessionList(data);
         await this.syncMessages(sessions);
+        // 分页读取可能比单会话查询晚返回，不能把刚更新的状态覆盖成旧值。
+        if (before !== this.sessions) {
+          const newer = new Map(this.sessions.filter((s, i) => s !== before[i]).map((s) => [s.sid, s]));
+          for (const session of sessions) {
+            const current = newer.get(session.sid);
+            if (!current) continue;
+            session.state = current.state;
+            session.lastMessageId = current.lastMessageId;
+            session.lastEventAt = Math.max(session.lastEventAt, current.lastEventAt);
+          }
+        }
       } catch (err) {
         const unavailable = err instanceof z.ZodError || (err as Error).message === 'unavailable';
         info = { status: unavailable ? 'unavailable' : 'offline', projects: [] };
@@ -180,7 +242,9 @@ export class AntigravityDesktop {
     let transcript = this.transcripts.get(sid);
     if (!transcript) {
       if (!this.cursors.has(sid)) this.cursors.set(sid, new DesktopMessageCursor());
-      transcript = new DesktopTranscript(this.logs(session.agentSessionId), session.cwd);
+      transcript = new DesktopTranscript(this.logs(session.agentSessionId), session.cwd, (message, initial) => {
+        if (this.transcripts.get(sid) === transcript) void this.syncStatus(sid, message, initial);
+      });
       this.transcripts.set(sid, transcript);
     }
     const detach = transcript.subscribe(listener);
@@ -208,6 +272,41 @@ export class AntigravityDesktop {
     }
     if (!visible()) throw new Error('已创建，正在等待桌面同步，请在历史会话中查看');
     return sid;
+  }
+
+  async interrupt(sid: string): Promise<void> {
+    const existing = this.interrupting.get(sid);
+    if (existing) return existing;
+    if (!this.info?.capabilities?.includes('interrupt')) throw new Error('请更新并重启 Antigravity 的 ccremote 组件后再停止任务');
+    const session = this.sessions.find((s) => s.sid === sid);
+    if (!session || !this.transcripts.get(sid)?.active) throw new Error('请先打开桌面会话');
+    const pending = (async () => {
+      this.checking.delete(sid);
+      // cmd 回执窗口为 8 秒；只查询当前会话，结果不明时不重放停止操作。
+      const deadline = Date.now() + 6500;
+      const reply = await this.request('interrupt', { id: session.agentSessionId }, 5000)
+        .then((data) => z.object({ result: z.enum(['submitted', 'idle', 'invalid']) }).parse(data)).catch(() => undefined);
+      if (reply?.result === 'invalid') throw new Error('桌面会话已变更，请重新打开');
+      for (const ms of [0, 100, 250, 500, 1000]) {
+        if (Date.now() + ms >= deadline) break;
+        if (ms) await delay(ms);
+        const status = await this.request('status', { id: session.agentSessionId }, Math.max(1, Math.min(2000, deadline - Date.now())))
+          .then((data) => desktopStatus.parse(data).result).catch(() => undefined);
+        if (status === 'invalid') throw new Error('桌面会话已变更，请重新打开');
+        if (status !== 'idle') continue;
+        const current = this.sessions.find((s) => s.sid === sid);
+        if (!current) throw new Error('桌面会话已变更，请重新打开');
+        const next: SessionInfo = { ...current, state: 'idle', activity: null, lastEventAt: Date.now() };
+        this.checking.delete(sid);
+        this.runs.delete(sid);
+        this.sessions = this.sessions.map((s) => s === current ? next : s);
+        this.changed?.([], next);
+        return;
+      }
+      throw new Error('停止结果待核实，请查看 Antigravity 桌面会话');
+    })().finally(() => this.interrupting.delete(sid));
+    this.interrupting.set(sid, pending);
+    return pending;
   }
 
   async send({ sid, messageId, text, model }: Extract<ClientMessage, { t: 'antigravity.send' }>['data']) {

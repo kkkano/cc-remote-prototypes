@@ -68,24 +68,27 @@ function parseStep(line: string) {
   return { step, ts, id, content, user };
 }
 
-interface DesktopMessage {
+export interface DesktopMessage {
   id: string;
   ts: number;
   kind: 'user' | 'commentary' | 'reply' | 'error';
+}
+
+function messageOf({ step, content, user, id, ts }: NonNullable<ReturnType<typeof parseStep>>): DesktopMessage | undefined {
+  if (user) return { id, ts, kind: 'user' };
+  if (step.type === 'ERROR_MESSAGE') return { id, ts, kind: 'error' };
+  if (step.type === 'PLANNER_RESPONSE' && content.trim()) {
+    const interim = step.tool_calls?.length || step.status === 'RUNNING' || step.status === 'CANCELED' || step.status === 'ERROR';
+    return { id, ts, kind: interim ? 'commentary' : 'reply' };
+  }
 }
 
 function latestMessage(lines: string[]): DesktopMessage | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const parsed = parseStep(lines[i]!);
-      if (!parsed) continue;
-      const { step, content, user, id, ts } = parsed;
-      if (user) return { id, ts, kind: 'user' };
-      if (step.type === 'ERROR_MESSAGE') return { id, ts, kind: 'error' };
-      if (step.type === 'PLANNER_RESPONSE' && content.trim()) {
-        const interim = step.tool_calls?.length || step.status === 'RUNNING' || step.status === 'CANCELED' || step.status === 'ERROR';
-        return { id, ts, kind: interim ? 'commentary' : 'reply' };
-      }
+      const message = parsed && messageOf(parsed);
+      if (message) return message;
     } catch { /* 与对话流相同，跳过损坏的行 */ }
   }
 }
@@ -138,6 +141,7 @@ export class DesktopMessageCursor {
 
 class Timeline {
   readonly items = new Map<string, ThreadItem>();
+  message?: DesktopMessage;
   private calls = new Map<number, Tool>();
   private readonly measurements = new Map<string, AntigravityUsage>();
   private summary?: AntigravityUsage;
@@ -190,6 +194,7 @@ class Timeline {
   parse(line: string): ThreadItem[] {
     const parsed = parseStep(line);
     if (!parsed) return [];
+    this.message = messageOf(parsed) ?? this.message;
     const { step, ts, id, content, user } = parsed;
     const index = step.step_index;
     if (step.type === 'USER_INPUT') {
@@ -243,7 +248,11 @@ export class DesktopTranscript {
   private reading?: Promise<void>;
   private readonly listeners = new Map<Listener, boolean>();
 
-  constructor(private readonly logs: string, private readonly cwd?: string) {
+  constructor(
+    private readonly logs: string,
+    private readonly cwd?: string,
+    private readonly onMessage?: (message: DesktopMessage, initial: boolean) => void,
+  ) {
     this.timeline = new Timeline(cwd);
   }
 
@@ -277,6 +286,8 @@ export class DesktopTranscript {
   }
 
   private async read(): Promise<void> {
+    const previous = this.timeline.message;
+    const initial = !this.file;
     const { file, info } = await transcriptFile(this.logs);
     const rewritten = info && info.size === this.offset && info.mtimeMs !== this.modified;
     const reset = rewritten || file !== this.file || (info?.ino ?? 0) !== this.inode || (info?.size ?? 0) < this.offset;
@@ -322,5 +333,7 @@ export class DesktopTranscript {
         listener('thread.snapshot', [...this.timeline.items.values()], usage);
       } else if (updates.size || usage !== priorUsage) listener('thread.upsert', [...updates.values()], usage);
     }
+    const message = this.timeline.message;
+    if (message && (message.id !== previous?.id || message.kind !== previous.kind)) this.onMessage?.(message, initial);
   }
 }

@@ -179,9 +179,15 @@ export class AppServer {
       this.http.once('error', reject);
       this.http.listen(this.o.port, this.o.host, () => {
         this.http.off('error', reject);
-        this.o.antigravity?.start((results) => {
+        this.o.antigravity?.start((results, session) => {
           for (const result of results) this.o.notifier?.onDesktopResult(result);
-          for (const c of this.clients) if (c.authed && c.desktop) this.sendSessions(c);
+          for (const c of this.clients) {
+            if (!c.authed || !c.desktop) continue;
+            if (session) {
+              const { sid, state, lastEventAt, lastMessageId } = session;
+              this.send(c, msg('session', { sid, patch: { state, lastEventAt, lastMessageId } }));
+            } else this.sendSessions(c);
+          }
         });
         resolve();
       });
@@ -683,6 +689,13 @@ export class AppServer {
     if (m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'term.resize' && m.t !== 'term.input' && m.t !== 'ping') {
       const d = m.data as { sid?: string; kind?: string; key?: string };
       this.o.log.info('audit', { device: c.deviceId, type: m.t, sid: d.sid, kind: d.kind, key: d.key });
+    }
+    if (m.t === 'cmd' && desktopSid(m.data.sid) && m.data.kind === 'key' && m.data.key === 'Esc') {
+      const { sid } = m.data;
+      if (!c.desktop?.has(sid) || !this.o.antigravity || c.ws.readyState !== c.ws.OPEN) throw new Error('请先打开桌面会话');
+      await this.o.antigravity.interrupt(sid);
+      if (m.id) this.send(c, msg('ack', { id: m.id, sid }));
+      return;
     }
     if (m.data && 'sid' in m.data && desktopSid(m.data.sid) && m.t !== 'sub' && m.t !== 'unsub' && m.t !== 'antigravity.send') {
       throw new Error('请在 Antigravity 桌面端处理此操作');
