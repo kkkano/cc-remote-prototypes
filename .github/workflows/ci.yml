@@ -38,8 +38,56 @@ jobs:
       # Linux 上 node-pty 没有预编译包，需要编译工具（ubuntu runner 自带）
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      # Windows 上串行驱动真实 ConPTY，避免并行集成用例争抢终端通知。
-      - run: pnpm test ${{ runner.os == 'Windows' && '--no-file-parallelism' || '' }}
+      - name: Windows TTY resize diagnostics
+        if: runner.os == 'Windows'
+        run: |
+          @'
+          import { readFileSync, mkdirSync } from 'node:fs';
+          import { release } from 'node:os';
+          import { resolve } from 'node:path';
+          import { PtyHost } from './packages/daemon/src/pty/host.ts';
+          import { until } from './packages/daemon/test/helpers.ts';
+          console.log('Windows release', release());
+          mkdirSync('.artifacts/tty-diag', { recursive: true });
+          for (const mode of ['plain', 'alternate', 'region', 'status', 'status-no-region', 'status-no-save', 'status-csi']) {
+            const file = resolve('.artifacts/tty-diag', `${mode}.jsonl`);
+            const code = `
+              const { appendFileSync } = require('node:fs');
+              const { stdin, stdout } = process;
+              const log = (kind) => appendFileSync(process.env.TTY_DIAG_FILE, JSON.stringify({ kind, cols: stdout.columns, rows: stdout.rows }) + '\\n');
+              const status = () => stdout.write(
+                ${mode === 'status-no-save' ? "''" : mode === 'status-csi' ? "'\\x1b[s'" : "'\\x1b7'"} +
+                ${mode === 'status-no-region' ? "''" : "'\\x1b[1;' + (stdout.rows - 1) + 'r'"} +
+                '\\x1b[' + stdout.rows + ';1H\\x1b[2K\\x1b[7mstatus\\x1b[0m' +
+                ${mode === 'status-no-save' ? "'\\x1b[H'" : mode === 'status-csi' ? "'\\x1b[u'" : "'\\x1b8'"}
+              );
+              stdin.setRawMode(true);
+              stdin.on('data', () => {});
+              stdout.on('resize', () => { log('resize'); if (${mode.startsWith('status')}) status(); });
+              if (${mode !== 'plain'}) stdout.write('\\x1b[?1049h');
+              if (${mode === 'region'}) stdout.write('\\x1b[1;' + (stdout.rows - 1) + 'r');
+              if (${mode.startsWith('status')}) status();
+              stdout.write('READY');
+              log('ready');
+              setInterval(() => log('tick'), 250);
+            `;
+            const term = new PtyHost({
+              target: { file: process.execPath, args: ['-e', code], display: 'tty diagnostic' },
+              cwd: process.cwd(), env: { ...process.env, TTY_DIAG_FILE: file }, cols: 126, rows: 38,
+            });
+            let raw = '';
+            term.on('frame', (frame) => { raw += frame.data; });
+            await until(() => raw.includes('READY'), 5000);
+            term.resize(109, 32);
+            await new Promise((r) => setTimeout(r, 750));
+            term.resize(115, 36);
+            await new Promise((r) => setTimeout(r, 750));
+            console.log(mode, readFileSync(file, 'utf8'));
+            term.dispose();
+          }
+          process.exit(0);
+          '@ | node --import tsx --input-type=module
+      - run: pnpm test
       - run: pnpm build
       # 手机视口 E2E：GitHub 的三种 runner 都预装了 Chrome，不用下载浏览器
       - run: pnpm test:e2e
