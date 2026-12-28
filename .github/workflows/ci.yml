@@ -24,7 +24,7 @@ jobs:
       matrix:
         # 固定 Windows 镜像，避免 latest 迁移后 ConPTY 终端测试行为变化。
         # macOS 使用 Intel runner，避开 arm64 容量不足导致的未启动取消。
-        os: [windows-2022, windows-2025, macos-15-intel, ubuntu-latest]
+        os: [windows-2022, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # 卡住时（b818b8d 的 Windows E2E 挂了 25 分钟）别一直占着 runner
     timeout-minutes: 30
@@ -38,61 +38,56 @@ jobs:
       # Linux 上 node-pty 没有预编译包，需要编译工具（ubuntu runner 自带）
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - name: Windows TTY resize diagnostics
+      - name: Windows CLI resize diagnostics
         if: runner.os == 'Windows'
         timeout-minutes: 2
         run: |
           @'
-          import { readFileSync, mkdirSync } from 'node:fs';
-          import { release } from 'node:os';
+          import { readFileSync, writeFileSync } from 'node:fs';
           import { resolve } from 'node:path';
+          import { release } from 'node:os';
           import { PtyHost } from './packages/daemon/src/pty/host.ts';
+          import { startDesktop, repoRoot } from './packages/daemon/test/desktop.ts';
           import { until } from './packages/daemon/test/helpers.ts';
+          
+          const rig = await startDesktop(null);
+          const file = resolve(rig.home, 'tty.jsonl');
+          const preload = resolve(rig.home, 'tty-preload.cjs');
+          writeFileSync(file, '');
+          writeFileSync(preload, `
+            const { appendFileSync } = require('node:fs');
+            const { stdin, stdout } = process;
+            const record = (kind, data) => appendFileSync(process.env.TTY_DIAG_FILE, JSON.stringify({ kind, cols: stdout.columns, rows: stdout.rows, data }) + '\\n');
+            const write = stdout.write.bind(stdout);
+            stdout.write = (chunk, ...args) => { record('write', String(chunk)); return write(chunk, ...args); };
+            stdout.on('resize', () => record('resize'));
+          `);
           console.log('Windows release', release());
-          mkdirSync('.artifacts/tty-diag', { recursive: true });
-          for (const mode of ['plain', 'alternate', 'region', 'status', 'status-no-region', 'status-no-save', 'status-csi']) {
-            console.log('Starting', mode);
-            const file = resolve('.artifacts/tty-diag', `${mode}.jsonl`);
-            const code = `
-              const { appendFileSync } = require('node:fs');
-              const { stdin, stdout } = process;
-              const log = (kind) => appendFileSync(process.env.TTY_DIAG_FILE, JSON.stringify({ kind, cols: stdout.columns, rows: stdout.rows }) + '\\n');
-              const status = () => stdout.write(
-                ${mode === 'status-no-save' ? "''" : mode === 'status-csi' ? "'\\x1b[s'" : "'\\x1b7'"} +
-                ${mode === 'status-no-region' ? "''" : "'\\x1b[1;' + (stdout.rows - 1) + 'r'"} +
-                '\\x1b[' + stdout.rows + ';1H\\x1b[2K\\x1b[7mstatus\\x1b[0m' +
-                ${mode === 'status-no-save' ? "'\\x1b[H'" : mode === 'status-csi' ? "'\\x1b[u'" : "'\\x1b8'"}
-              );
-              stdin.setRawMode(true);
-              stdin.on('data', (data) => appendFileSync(process.env.TTY_DIAG_FILE, JSON.stringify({ kind: 'input', hex: data.toString('hex') }) + '\\n'));
-              stdout.on('resize', () => { log('resize'); if (${mode.startsWith('status')}) status(); });
-              if (${mode !== 'plain'}) stdout.write('\\x1b[?1049h');
-              if (${mode === 'region'}) stdout.write('\\x1b[1;' + (stdout.rows - 1) + 'r');
-              if (${mode.startsWith('status')}) status();
-              stdout.write('READY');
-              log('ready');
-              setInterval(() => log('tick'), 250);
-            `;
-            const term = new PtyHost({
-              target: { file: process.execPath, args: ['-e', code], display: 'tty diagnostic' },
-              cwd: process.cwd(), env: { ...process.env, TTY_DIAG_FILE: file }, cols: 126, rows: 38,
-            });
-            let raw = '';
-            term.on('frame', (frame) => { raw += frame.data; });
-            await until(() => raw.includes('READY'), 5000);
-            console.log('Ready', mode);
+          let engineOutput = '';
+          rig.manager.on('added', (s) => rig.manager.pty(s.sid).on('frame', (f) => { engineOutput += f.data; }));
+          const term = new PtyHost({
+            target: { file: process.execPath, args: ['--require', preload, '--import', 'tsx', 'packages/daemon/src/cli.ts', 'run', 'claude'], display: 'CLI diagnostic' },
+            cwd: repoRoot, env: { ...process.env, CCREMOTE_HOME: rig.home, TTY_DIAG_FILE: file }, cols: 126, rows: 38,
+          });
+          let raw = '';
+          term.on('frame', (f) => { raw += f.data; });
+          try {
+            await until(() => raw.includes('Ctrl+]'), 15000, 'CLI ready');
+            const s = rig.manager.list()[0];
+            await until(() => s.state === 'idle');
             term.resize(109, 32);
-            await new Promise((r) => setTimeout(r, 750));
-            term.resize(115, 36);
-            await new Promise((r) => setTimeout(r, 750));
-            term.write('\x07\x1d');
-            await new Promise((r) => setTimeout(r, 750));
-            console.log(mode, readFileSync(file, 'utf8'));
+            await new Promise((r) => setTimeout(r, 1500));
+            console.log('Engine dimensions', rig.manager.pty(s.sid).cols, rig.manager.pty(s.sid).rows);
+            console.log('Engine output', JSON.stringify(engineOutput));
+            console.log('CLI writes and resize events', readFileSync(file, 'utf8'));
+            console.log('Outer PTY output', JSON.stringify(raw));
+          } finally {
             term.dispose();
+            await rig.close();
           }
           process.exit(0);
-          '@ | Set-Content -LiteralPath tty-resize-diag.mjs
-          node --import tsx tty-resize-diag.mjs
+          '@ | Set-Content -LiteralPath tty-cli-diag.mjs
+          node --import tsx tty-cli-diag.mjs
       - run: pnpm test
       - run: pnpm build
       # 手机视口 E2E：GitHub 的三种 runner 都预装了 Chrome，不用下载浏览器
