@@ -203,7 +203,10 @@ export class AppServer {
     this.o.antigravity?.stop();
     for (const c of this.clients) c.ws.terminate();
     this.wss.close();
-    await new Promise<void>((r) => this.http.close(() => r()));
+    await new Promise<void>((r) => {
+      this.http.close(() => r());
+      this.http.closeAllConnections();
+    });
   }
 
   private originAllowed(req: IncomingMessage): boolean {

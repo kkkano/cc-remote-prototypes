@@ -158,6 +158,7 @@ test('手机接手半条输入，核对后续写或清行，断线后重新接�
     await page.reload();
     await expect(take).toBeEnabled();
     await expect(box).toHaveCount(0);
+    await pc.wait('等待接手');
     pc.write('\x07');
     await until(() => pty.cols === 126 && pty.rows === 37);
     pc.write('清掉这一行');

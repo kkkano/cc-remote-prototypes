@@ -106,6 +106,8 @@ let pasting = false;
 let waitingConfirm = null;
 let editCount = 0;
 let questionStep = 0;
+let confirmationInput = '';
+let confirmationPasting = false;
 let busy = false;
 let overlay = false;
 let cancelSlow = null;
@@ -309,17 +311,44 @@ function onKey(s) {
   if (inputLog) appendFileSync(inputLog, s);
   if (waitingConfirm) {
     const r = waitingConfirm;
-    if (questionStep) {
-      if (s.startsWith('\x1b[200~')) questionStep--;
-      if (s === '\r' && ++questionStep === 4) {
-        questionStep = 0;
-        waitingConfirm = null;
-        r(true);
+    const begin = '\x1b[200~';
+    const end = '\x1b[201~';
+    confirmationInput += s;
+    while (waitingConfirm && confirmationInput) {
+      if (confirmationPasting) {
+        const stop = confirmationInput.indexOf(end);
+        if (stop < 0) {
+          confirmationInput = confirmationInput.slice(1 - end.length);
+          break;
+        }
+        confirmationInput = confirmationInput.slice(stop + end.length);
+        confirmationPasting = false;
+        continue;
       }
-      return;
+      if (questionStep) {
+        if (confirmationInput.startsWith(begin)) {
+          questionStep--;
+          confirmationPasting = true;
+          confirmationInput = confirmationInput.slice(begin.length);
+          continue;
+        }
+        if (begin.startsWith(confirmationInput)) break;
+      }
+      const key = confirmationInput[0];
+      confirmationInput = confirmationInput.slice(1);
+      if (questionStep) {
+        if (key === '\r' && ++questionStep === 4) {
+          questionStep = 0;
+          waitingConfirm = null;
+          r(true);
+        }
+      } else if (key === 'y' || key === '\r') { waitingConfirm = null; r(true); }
+      else if (key === 'n' || key === '\x1b') { waitingConfirm = null; r(false); }
     }
-    if (s === 'y' || s === '\r') { waitingConfirm = null; r(true); }
-    else if (s === 'n' || s === '\x1b') { waitingConfirm = null; r(false); }
+    if (!waitingConfirm) {
+      confirmationInput = '';
+      confirmationPasting = false;
+    }
     return;
   }
   let i = 0;

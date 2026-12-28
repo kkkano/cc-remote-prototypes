@@ -198,7 +198,7 @@ test('P3 对话与终端在中文组合态和 229 回车时不提交，粘贴保
     const value = `${mode}中文输入\n  第二行\n\n    最后一行`;
     await page.evaluate((text) => navigator.clipboard.writeText(text), value);
     await input.focus();
-    await page.keyboard.press('Control+v');
+    await page.keyboard.press('ControlOrMeta+v');
     await expect(input).toHaveValue(value);
     await input.evaluate((el, ctrlKey) => {
       const enter = { key: 'Enter', ctrlKey, bubbles: true, cancelable: true };
@@ -210,6 +210,7 @@ test('P3 对话与终端在中文组合态和 229 回车时不提交，粘贴保
     }, mode === '对话');
     await expect(input).toHaveValue(value);
     expect(inputLog()).toBe(before);
+    await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
     await input.press(mode === '对话' ? 'Control+Enter' : 'Enter');
     await expect.poll(inputLog).toBe(`${before}\x1b[200~${value}\x1b[201~\r`);
     await expect(input).toHaveValue('');
@@ -357,6 +358,7 @@ test('连接旧后台仍能发消息，待办引导到终端', async ({ page }) 
 
 test('其他会话可折叠、搜索和批量隐藏，长按与右键打开菜单，撤销和刷新只影响本机', async ({ page, context }, testInfo) => {
   const now = Date.now();
+  await page.clock.install({ time: now });
   const common = { agent: 'claude', title: '工作台', profile: 'fake', cwd: E2E_WORK, startedAt: now - 3600000, lastEventAt: now };
   const others = Array.from({ length: 8 }, (_, i) => ({
     ...common, sid: `test-${i}`, agent: i % 2 ? 'codex' : 'claude', taskTitle: `项目记录 ${i + 1}`,
@@ -393,22 +395,28 @@ test('其他会话可折叠、搜索和批量隐藏，长按与右键打开菜�
   await expect(manage).toHaveText('管理');
   await page.screenshot({ path: testInfo.outputPath('current.png'), scale: 'css' });
   await needs.getByRole('button', { name: '更多操作' }).tap();
+  await expect(menu).toBeVisible();
   await expect(menu.getByText('从当前列表隐藏')).toHaveCount(0);
   await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
   const title = active.getByRole('link', { name: '检查发布进度' });
   const cdp = await context.newCDPSession(page);
   const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd' | 'touchCancel', point?: { x: number; y: number }) =>
     cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
   const box = (await title.boundingBox())!;
   const point = { x: box.x + 20, y: box.y + 5 };
+  // 固定手势计时，避免 CI 的 CDP 延迟把移动取消变成长按。
+  await page.clock.pauseAt(now + 60_000);
   await touch('touchStart', point);
   await touch('touchMove', { x: point.x + 25, y: point.y });
   await touch('touchCancel');
-  await page.waitForTimeout(500);
+  await page.clock.runFor(500);
   await expect(menu).toHaveCount(0);
   await touch('touchStart', point);
+  await page.clock.runFor(500);
   await expect(menu).toBeVisible();
   await touch('touchEnd');
+  await page.clock.resume();
   await expect(menu.getByText('查看进度')).toBeVisible();
   await expect(menu.getByText('静音会话通知')).toBeVisible();
   await expect(menu.getByText('清理托管记录与附件')).toHaveCount(0);

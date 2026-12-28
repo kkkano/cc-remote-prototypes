@@ -291,4 +291,21 @@ describe('fake-claude 端到端', () => {
       expect(manager.get(sid)?.taskTitle).toBe('另一项任务');
     } finally { manager.stop(sid); }
   });
+
+  it.each([
+    { name: '合并回车', chunks: ['\r\r\r'] },
+    { name: '分片自定义粘贴', chunks: ['\r\x1b[20', '0~第一行\r第二行\x1b[2', '01~\r\r\r'] },
+  ])('fake-claude 提问接受 $name', async ({ chunks }) => {
+    const { sid } = await manager.launch('fake', { cwd: home });
+    try {
+      await until(() => manager.get(sid)?.state === 'idle');
+      manager.write(sid, 'QUESTION\r');
+      await until(() => manager.get(sid)?.pending?.kind === 'question');
+      for (const chunk of chunks) {
+        manager.write(sid, chunk);
+        await until(() => input('fake').endsWith(chunk));
+      }
+      await until(() => manager.get(sid)?.turn?.outcome === 'completed', 5000, 'question completion');
+    } finally { manager.stop(sid); }
+  });
 });
