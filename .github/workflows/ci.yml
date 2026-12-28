@@ -24,7 +24,7 @@ jobs:
       matrix:
         # 固定 Windows 镜像，避免 latest 迁移后 ConPTY 终端测试行为变化。
         # macOS 使用 Intel runner，避开 arm64 容量不足导致的未启动取消。
-        os: [windows-2022, macos-15-intel, ubuntu-latest]
+        os: [windows-2022, windows-2025, macos-15-intel, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     # 卡住时（b818b8d 的 Windows E2E 挂了 25 分钟）别一直占着 runner
     timeout-minutes: 30
@@ -40,6 +40,7 @@ jobs:
       - run: pnpm typecheck
       - name: Windows TTY resize diagnostics
         if: runner.os == 'Windows'
+        timeout-minutes: 2
         run: |
           @'
           import { readFileSync, mkdirSync } from 'node:fs';
@@ -50,6 +51,7 @@ jobs:
           console.log('Windows release', release());
           mkdirSync('.artifacts/tty-diag', { recursive: true });
           for (const mode of ['plain', 'alternate', 'region', 'status', 'status-no-region', 'status-no-save', 'status-csi']) {
+            console.log('Starting', mode);
             const file = resolve('.artifacts/tty-diag', `${mode}.jsonl`);
             const code = `
               const { appendFileSync } = require('node:fs');
@@ -62,7 +64,7 @@ jobs:
                 ${mode === 'status-no-save' ? "'\\x1b[H'" : mode === 'status-csi' ? "'\\x1b[u'" : "'\\x1b8'"}
               );
               stdin.setRawMode(true);
-              stdin.on('data', () => {});
+              stdin.on('data', (data) => appendFileSync(process.env.TTY_DIAG_FILE, JSON.stringify({ kind: 'input', hex: data.toString('hex') }) + '\\n'));
               stdout.on('resize', () => { log('resize'); if (${mode.startsWith('status')}) status(); });
               if (${mode !== 'plain'}) stdout.write('\\x1b[?1049h');
               if (${mode === 'region'}) stdout.write('\\x1b[1;' + (stdout.rows - 1) + 'r');
@@ -78,15 +80,19 @@ jobs:
             let raw = '';
             term.on('frame', (frame) => { raw += frame.data; });
             await until(() => raw.includes('READY'), 5000);
+            console.log('Ready', mode);
             term.resize(109, 32);
             await new Promise((r) => setTimeout(r, 750));
             term.resize(115, 36);
+            await new Promise((r) => setTimeout(r, 750));
+            term.write('\x07\x1d');
             await new Promise((r) => setTimeout(r, 750));
             console.log(mode, readFileSync(file, 'utf8'));
             term.dispose();
           }
           process.exit(0);
-          '@ | node --import tsx --input-type=module
+          '@ | Set-Content -LiteralPath tty-resize-diag.mjs
+          node --import tsx tty-resize-diag.mjs
       - run: pnpm test
       - run: pnpm build
       # 手机视口 E2E：GitHub 的三种 runner 都预装了 Chrome，不用下载浏览器
