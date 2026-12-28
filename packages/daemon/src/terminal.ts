@@ -41,6 +41,17 @@ function size() {
 const OFFLINE = '无法连接后台，请先运行 ccremote start';
 const RESTORE = '\x1b[r\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1l\x1b[0m\x1b[?1049l\x1b[?25h';
 
+/** 内层 ConPTY 的尺寸通知不能改外层窗口，否则预留的状态行会造成尺寸回传循环。 */
+export class TerminalOutput {
+  private tail = '';
+
+  read(chunk: string): string {
+    const text = this.tail + chunk;
+    this.tail = text.match(/\x1b(?:\[[\d;]*)?$/)?.[0] ?? '';
+    return text.slice(0, text.length - this.tail.length).replace(/\x1b\[8;\d+;\d+t/g, '');
+  }
+}
+
 /** CLI 仅订阅 daemon 持有的 PTY。断线不重放启动或输入。 */
 export function runTerminal(request: TerminalRequest, url: string, token: string): Promise<number> {
   const { stdin, stdout } = process;
@@ -60,6 +71,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
     let takePending = false;
     let seq = 0;
     let keys = new TerminalKeys();
+    let output = new TerminalOutput();
     let deadline: NodeJS.Timeout;
     let heartbeat: NodeJS.Timeout;
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGHUP', 'SIGTERM'];
@@ -221,6 +233,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
         }
         snapshot = true;
         seq = m.data.seq;
+        output = new TerminalOutput();
         stdout.write(`\x1b[0m\x1b[2J\x1b[1;${size().rows}r\x1b[H${m.data.data}\x1b[?2004h`);
       } else if (m.t === 'term.data' && snapshot && m.data.seq > seq) {
         if (m.data.seq !== seq + 1) {
@@ -228,7 +241,7 @@ export function runTerminal(request: TerminalRequest, url: string, token: string
           return subscribe();
         }
         seq = m.data.seq;
-        stdout.write(m.data.data);
+        stdout.write(output.read(m.data.data));
         if (/\x1b\[(?:[02]?J|\?1049[hl]|r)/.test(m.data.data)) status();
       } else if (m.t === 'term.ready' && snapshot && m.data.seq === seq) {
         clearTimeout(deadline);

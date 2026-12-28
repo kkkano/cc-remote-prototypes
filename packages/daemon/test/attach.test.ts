@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { TerminalInput, TerminalKeys } from '../src/pty/input.ts';
 import type { SessionManager } from '../src/session/manager.ts';
-import { parseTerminalArgs, selectProfile } from '../src/terminal.ts';
+import { parseTerminalArgs, selectProfile, TerminalOutput } from '../src/terminal.ts';
 import { Client, TOKEN } from './client.ts';
 import { desktop, repoRoot, startDesktop } from './desktop.ts';
 import { until } from './helpers.ts';
@@ -40,6 +40,17 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const t of terminals.splice(0)) t.dispose();
   await rig.close();
+});
+
+it('嵌套终端过滤分片的调窗口通知，保留颜色、光标和尺寸查询', () => {
+  const resize = '\x1b[8;31;109t';
+  const other = '\x1b[36m中文\x1b[0m\x1b[8;9H\x1b[18t';
+  for (let split = 0; split <= resize.length; split++) {
+    const output = new TerminalOutput();
+    expect(output.read(other + resize.slice(0, split)) + output.read(resize.slice(split) + other)).toBe(other + other);
+  }
+  const output = new TerminalOutput();
+  expect([...other + resize + other].map((char) => output.read(char)).join('')).toBe(other + other);
 });
 
 it('快捷键与粘贴合并到达时只识别粘贴外的分离与接回，超长粘贴丢弃到结束标记', async () => {
