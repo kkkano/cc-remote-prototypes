@@ -38,7 +38,8 @@ jobs:
       # Linux 上 node-pty 没有预编译包，需要编译工具（ubuntu runner 自带）
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      # Windows 上串行驱动真实 ConPTY，避免并行集成用例争抢终端通知。
+      - run: pnpm test ${{ runner.os == 'Windows' && '--no-file-parallelism' || '' }}
       - run: pnpm build
       # 手机视口 E2E：GitHub 的三种 runner 都预装了 Chrome，不用下载浏览器
       - run: pnpm test:e2e

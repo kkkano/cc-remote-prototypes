@@ -592,6 +592,7 @@ describe('fake-codex 会话', () => {
     prompt(b, 'from b');
     await until(() => manager.get(b)?.agentSessionId, 10000, 'b id');
     expect(manager.get(a)!.agentSessionId).not.toBe(manager.get(b)!.agentSessionId);
+    await until(() => manager.get(a)?.lastPreview === 'echo: from a' && manager.get(b)?.lastPreview === 'echo: from b', 10000, 'both responses');
     expect(readFileSync(findRolloutById(codexHome, manager.get(a)!.agentSessionId!)!, 'utf8')).toContain('from a');
     expect(readFileSync(findRolloutById(codexHome, manager.get(b)!.agentSessionId!)!, 'utf8')).toContain('from b');
   });
