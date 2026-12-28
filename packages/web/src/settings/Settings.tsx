@@ -4,7 +4,7 @@ import type { DeviceSummary } from '@ccremote/protocol';
 import { BottomNav } from '../home/BottomNav.tsx';
 import { NewSessionSheet } from '../home/NewSessionSheet.tsx';
 import { attentionCount } from '../lib/tasks.ts';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { disablePush, enablePush, hasPushSubscription, pushSupport, testPush } from '../lib/pwa.ts';
 import { setThemeMode, useThemeMode, type ThemeMode } from '../lib/theme.ts';
 import { ago, useNow } from '../lib/time.ts';
@@ -19,7 +19,13 @@ const THEME_OPTIONS: { id: ThemeMode; label: string }[] = [
 ];
 
 export function Settings({ onCheck }: { onCheck: () => void }) {
-  const st = useConn();
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    device: s.device,
+    serverVersion: s.serverVersion,
+    profiles: s.profiles,
+    attention: attentionCount(s.sessions),
+  }), shallowEqual);
   const now = useNow(30_000);
   const theme = useThemeMode();
   const { haptics } = useViewPrefs();
@@ -147,7 +153,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
 
       <BottomNav
         active="settings"
-        attentionCount={attentionCount(st.sessions)}
+        attentionCount={st.attention}
         canLaunch={st.status === 'open'}
         onNew={() => setSheet(true)}
       />
@@ -158,7 +164,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
 }
 
 function PushPanel({ device }: { device?: DeviceSummary }) {
-  const st = useConn();
+  const st = useConnSelector((s) => ({ status: s.status, device: s.device, push: s.push }), shallowEqual);
   const [busy, setBusy] = useState(false);
   const [active, setActive] = useState<boolean | null>(null);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string; channel?: string } | null>(null);

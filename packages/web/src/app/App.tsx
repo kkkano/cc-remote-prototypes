@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { DesktopStatus } from '../home/DesktopStatus.tsx';
 import { Home } from '../home/Home.tsx';
-import { QuotaView } from '../home/QuotaView.tsx';
 import { PairView, codeFromHash } from '../pair/PairView.tsx';
-import { Settings } from '../settings/Settings.tsx';
-import { SessionView } from '../session/SessionView.tsx';
 import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { IconX } from '../ui/Icons.tsx';
 import { ConnectionCheck } from './ConnectionCheck.tsx';
+
+const SessionView = lazy(() => import('../session/SessionView.tsx').then((m) => ({ default: m.SessionView })));
+const Settings = lazy(() => import('../settings/Settings.tsx').then((m) => ({ default: m.Settings })));
+const QuotaView = lazy(() => import('../home/QuotaView.tsx').then((m) => ({ default: m.QuotaView })));
 
 function useHashRoute(): string {
   const [hash, setHash] = useState(location.hash);
@@ -84,7 +85,7 @@ export function App() {
       {st.refreshRequired && <div className="version-warning" role="status">后台版本已变化（{st.serverVersion}），请先保存草稿再手动刷新。
         <button type="button" className="cmd" onClick={() => location.reload()}>手动刷新</button>
       </div>}
-      {page}
+      <Suspense fallback={<div className="empty">正在加载…</div>}>{page}</Suspense>
       {checking && <ConnectionCheck onClose={() => setChecking(false)} />}
       <div className="toasts" aria-live="polite">
         {st.notices.map((n) => (

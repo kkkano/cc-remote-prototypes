@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { CLIENT_VERSION } from '../lib/version.ts';
 import { Sheet } from '../ui/Sheet.tsx';
 
@@ -19,7 +19,12 @@ async function checkOrigin(): Promise<string> {
 }
 
 export function ConnectionCheck({ onClose }: { onClose: () => void }) {
-  const st = useConn();
+  const st = useConnSelector((s) => ({
+    status: s.status,
+    refreshRequired: s.refreshRequired,
+    authFailure: s.authFailure,
+    serverVersion: s.serverVersion,
+  }), shallowEqual);
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState('');
   useEffect(() => {

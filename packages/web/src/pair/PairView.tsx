@@ -2,7 +2,7 @@
 // 电脑上开了密码登录（ccremote password set）时，多一个“用密码登录”。
 import { useEffect, useRef, useState } from 'react';
 import { originProblem, unreachable } from '../app/ConnectionCheck.tsx';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, useConnSelector } from '../lib/conn.ts';
 import { isIOS, isStandalone } from '../lib/pwa.ts';
 
 function guessName(): string {
@@ -25,7 +25,7 @@ export function codeFromHash(hash: string): string | null {
 type Mode = 'code' | 'password';
 
 export function PairView({ onCheck, checking }: { onCheck: () => void; checking: boolean }) {
-  const { authFailure } = useConn();
+  const authFailure = useConnSelector((s) => s.authFailure);
   const codeField = useRef<HTMLInputElement>(null);
   const [code, setCode] = useState(() => codeFromHash(location.hash) ?? '');
   const [password, setPassword] = useState('');

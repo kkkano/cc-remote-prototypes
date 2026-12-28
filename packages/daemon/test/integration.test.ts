@@ -162,6 +162,33 @@ describe('fake-claude 端到端', () => {
     c.ws.close();
   }, 90000);
 
+  it('一次读取的多行对话合成一帧，保留消息顺序和同一 ID 的最后版本', async () => {
+    const { sid } = await manager.launch('fake', { cwd: home });
+    const c = new Client(port);
+    try {
+      await c.auth();
+      c.send('sub', { sid, mode: 'thread' });
+      await until(() => c.find('thread.snapshot') && c.sessions.get(sid)?.state === 'idle');
+      const file = join(home, 'batch.jsonl');
+      const lines = [
+        { type: 'user', message: { role: 'user', content: '问题' } },
+        { type: 'assistant', message: { role: 'assistant', id: 'a', content: '草稿' } },
+        { type: 'assistant', message: { role: 'assistant', id: 'b', content: '另一条' } },
+        { type: 'assistant', message: { role: 'assistant', id: 'a', content: '定稿' } },
+      ];
+      writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+      manager.onHook(sid, { hook_event_name: 'SessionStart', transcript_path: file });
+      c.send('ping', {});
+      await until(() => c.find('pong'));
+      expect(c.msgs.filter((m) => m.t === 'thread.upsert')).toMatchObject([
+        { data: { sid, items: [{ text: '问题' }, { text: '定稿' }, { text: '另一条' }] } },
+      ]);
+    } finally {
+      c.ws.close();
+      manager.stop(sid);
+    }
+  });
+
   it('双端同时审批只写一次，旧卡无法操作下一张相同的审批', async () => {
     const a = new Client(port);
     const b = new Client(port);

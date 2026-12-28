@@ -838,10 +838,6 @@ export class Conn {
 
 export const conn = new Conn(captureToken());
 
-export function useConn(): ConnState {
-  return useSyncExternalStore(conn.subscribe, () => conn.state);
-}
-
 /** 按需订阅连接状态切片，避免无关会话或字段变更引发整棵组件树重渲染。 */
 export function useConnSelector<T>(selector: (state: ConnState) => T, equal: (a: T, b: T) => boolean = Object.is): T {
   const cache = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });

@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ConversationSummary, LaunchCheck, ProfileSummary } from '@ccremote/protocol';
 import { DESKTOP_TITLE_LIMIT, validDesktopModel } from '@ccremote/protocol/antigravity';
 import { desktopModelInfo, desktopOperationId, saveDesktopModel } from '../lib/antigravity.ts';
-import { conn, useConn } from '../lib/conn.ts';
+import { conn, shallowEqual, useConnSelector } from '../lib/conn.ts';
 import { ago, useNow } from '../lib/time.ts';
 import { DesktopEffort, DesktopModelMark, DesktopModelSheet } from '../ui/DesktopModel.tsx';
 import { EffortSlider } from '../ui/EffortSlider.tsx';
@@ -32,7 +32,7 @@ export function NewSessionSheet({ profiles, onClose, desktopDefaults }: {
   onClose: () => void;
   desktopDefaults?: { projectId?: string; model?: string };
 }) {
-  const { antigravity, status } = useConn();
+  const { antigravity, status } = useConnSelector((s) => ({ antigravity: s.antigravity, status: s.status }), shallowEqual);
   const [recent] = useState(recentLaunches);
   const lastName = recent[0]?.profile;
   const last = profiles.find((p) => p.name === lastName);

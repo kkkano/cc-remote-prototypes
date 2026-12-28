@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import QRCode from 'qrcode';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
-import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type DeviceSummary, type ServerMessage } from '@ccremote/protocol';
+import { ClientMessage, KEY_BYTES, PROTOCOL_VERSION, bracketedPaste, msg, type DeviceSummary, type ServerMessage, type ThreadItem } from '@ccremote/protocol';
 import { desktopSid } from '@ccremote/protocol/antigravity';
 import { DeviceStore, LOCAL_DEVICE_ID, PAIR_ERRORS, type Device } from '../auth/devices.ts';
 import type { PasswordLogin } from '../auth/password.ts';
@@ -930,10 +930,24 @@ export class AppServer {
 
   private wireManager(): void {
     const mgr = this.o.manager;
+    // 一次轮询会同步读出多行。按首次出现顺序保留每条消息的最新版本，状态切换前先送达正文。
+    const pending = new Map<string, Map<string, ThreadItem>>();
+    const flushThread = (sid: string) => {
+      const batch = pending.get(sid);
+      if (!batch) return;
+      pending.delete(sid);
+      let payload: string | undefined;
+      for (const c of this.clients) {
+        if (!c.authed || !c.threadSubs.has(sid) || c.ws.readyState !== c.ws.OPEN) continue;
+        payload ??= JSON.stringify(msg('thread.upsert', { sid, items: [...batch.values()] }));
+        this.sendRaw(c, payload);
+      }
+    };
     mgr.on('added', () => {
       for (const c of this.clients) if (c.authed) this.sendSessions(c);
     });
     mgr.on('removed', (sid) => {
+      pending.delete(sid);
       this.controls.delete(sid);
       for (const c of this.clients) {
         c.input.cancel(sid);
@@ -945,6 +959,7 @@ export class AppServer {
       this.broadcast(msg('session.removed', { sid }));
     });
     mgr.on('session', (e) => {
+      if (e.patch.state) flushThread(e.sid);
       this.broadcast(msg('session', e));
       if (e.patch.state === 'exited' && this.controls.delete(e.sid)) this.publishControl(e.sid);
     });
@@ -952,12 +967,13 @@ export class AppServer {
     mgr.on('commands', (list) => this.broadcast(msg('commands', { list })));
     mgr.on('notice', (n) => this.broadcast(msg('notice', n)));
     mgr.on('thread', (sid, items) => {
-      let payload: string | undefined;
-      for (const c of this.clients) {
-        if (!c.authed || !c.threadSubs.has(sid) || c.ws.readyState !== c.ws.OPEN) continue;
-        payload ??= JSON.stringify(msg('thread.upsert', { sid, items }));
-        this.sendRaw(c, payload);
+      let batch = pending.get(sid);
+      if (!batch) {
+        batch = new Map();
+        pending.set(sid, batch);
+        queueMicrotask(() => flushThread(sid));
       }
+      for (const item of items) batch.set(item.id, item);
     });
     mgr.on('side', (sid, side) => {
       let payload: string | undefined;
