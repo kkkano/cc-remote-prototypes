@@ -184,8 +184,8 @@ export class AppServer {
           for (const c of this.clients) {
             if (!c.authed || !c.desktop) continue;
             if (session) {
-              const { sid, state, lastEventAt, lastMessageId } = session;
-              this.send(c, msg('session', { sid, patch: { state, lastEventAt, lastMessageId } }));
+              const { sid, state, lastEventAt, lastMessageId, turn = null } = session;
+              this.send(c, msg('session', { sid, patch: { state, lastEventAt, lastMessageId, turn } }));
             } else this.sendSessions(c);
           }
         });

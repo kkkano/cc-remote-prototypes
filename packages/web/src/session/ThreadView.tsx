@@ -271,7 +271,7 @@ export const ThreadView = memo(function ThreadView({
   onOpenTerminal?: () => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
-  const result = useRef<HTMLElement>(null);
+  const [marker, setMarker] = useState<HTMLElement | null>(null);
   const { threadReady, capabilities, control, readTurns } = useConnSelector((s) => ({
     threadReady: s.threadReady.has(session.sid),
     capabilities: s.capabilities,
@@ -396,10 +396,12 @@ export const ThreadView = memo(function ThreadView({
   const terminalHelp = session.startupPrompt || slowStart || (session.state === 'needs_confirm' && (!supported || disconnected));
   const showResult = hasResult(session) && !session.pending && session.state !== 'starting' && session.state !== 'running';
   const needsRead = showResult && unread(session, readTurns);
-  const resultInReply = showResult && session.turn?.outcome === 'completed' && lastItem?.kind === 'assistant' && lastItem.phase !== 'commentary' && !lastItem.streaming;
   const resultId = session.turn?.id;
+  // 桌面列表可能先于正文到达，只在对应回复或错误实际可见时标记已读。
+  const resultItemId = session.agent === 'antigravity' ? resultId
+    : session.turn?.outcome === 'completed' && lastItem?.kind === 'assistant' && lastItem.phase !== 'commentary' && !lastItem.streaming
+      ? lastItem.id : undefined;
   useEffect(() => {
-    const marker = result.current;
     if (!marker || !resultId || !needsRead || disconnected || covered) return;
     let visible = false;
     const check = () => {
@@ -415,7 +417,7 @@ export const ThreadView = memo(function ThreadView({
       observer.disconnect();
       document.removeEventListener('visibilitychange', check);
     };
-  }, [needsRead, resultId, resultInReply, lastItem?.id, session.sid, disconnected, covered]);
+  }, [needsRead, resultId, marker, session.sid, disconnected, covered]);
   const pauseMotion = disconnected || session.state !== 'running' || !!activeApproval || !!activeQuestion;
   const showTurnStatus = session.state === 'running' && !activeApproval && !activeQuestion;
   const turnSince = session.turnStartedAt ?? session.lastEventAt;
@@ -484,8 +486,9 @@ export const ThreadView = memo(function ThreadView({
                 const item = block.item;
                 if (item.kind === 'tool') return <StepCard key={item.id} sid={session.sid} item={item} defaultOpen paused={pauseMotion} />;
                 if (item.kind === 'user') return <UserBubble key={item.id} text={item.text} />;
-                if (item.kind === 'assistant') return <AssistantBlock key={item.id} item={item} resultRef={resultInReply && item === lastItem ? result : undefined} />;
-                return <div key={item.id} className={`th-notice th-notice-${item.level}`}>{item.text}</div>;
+                const resultRef = showResult && item.id === resultItemId ? setMarker : undefined;
+                if (item.kind === 'assistant') return <AssistantBlock key={item.id} item={item} resultRef={resultRef} />;
+                return <div key={item.id} ref={resultRef} className={`th-notice th-notice-${item.level}`}>{item.text}</div>;
               })}
             </section>
           ))}
@@ -514,8 +517,8 @@ export const ThreadView = memo(function ThreadView({
             </div>
           )}
 
-          {showResult && !resultInReply && (
-            <footer ref={result} className={`th-notice th-notice-${session.turn?.outcome === 'failed' ? 'error' : 'info'}`}>
+          {showResult && !resultItemId && (
+            <footer ref={setMarker} className={`th-notice th-notice-${session.turn?.outcome === 'failed' ? 'error' : 'info'}`}>
               {session.turn?.outcome === 'failed' ? `执行失败 · ${session.lastPreview || session.activity || '请查看终端'}`
                 : session.turn?.outcome === 'interrupted' ? '本轮已中断'
                 : !session.lastPreview ? '本轮已结束，查看对话' : lastItem?.kind === 'assistant' ? '本轮已完成' : session.lastPreview}

@@ -162,6 +162,49 @@ test('手机离线时桌面完成、出错各推一次，首次同步、工具�
   } finally { await rig.close(); }
 });
 
+test('桌面新结果按轮次显示未读，看到对应回复或错误后刷新仍为已读', async ({ page }) => {
+  const rig = await fixture();
+  const { other, antigravity } = rig;
+  try {
+    await rig.connect();
+    await page.goto(rig.url);
+    const results = page.getByRole('region', { name: '最近结果' });
+    const unread = results.getByLabel('未读结果');
+    const open = results.getByRole('link', { name: other.annotations.title });
+    const back = page.getByRole('link', { name: '返回会话列表' });
+    await expect(page.getByRole('region', { name: '进行中' })).toContainText(other.annotations.title);
+    rig.append('PLANNER_RESPONSE', { content: '报告已完成' }, other.id);
+    other.state.runState = 'RUN_STATE_IDLE';
+    await antigravity.refresh();
+    await expect(results.getByRole('heading')).toContainText('1 未读');
+    await expect(unread).toBeVisible();
+    await antigravity.refresh();
+    await page.reload();
+    await expect(unread).toBeVisible();
+    await open.tap();
+    await expect(page.getByText('报告已完成')).toBeInViewport();
+    await back.tap();
+    await expect(open).toBeVisible();
+    await expect(unread).toHaveCount(0);
+    await page.reload();
+    await expect(open).toBeVisible();
+    await expect(unread).toHaveCount(0);
+
+    rig.user('下一轮', other.id);
+    await antigravity.refresh();
+    await expect(results).toHaveCount(0);
+    rig.append('ERROR_MESSAGE', {}, other.id);
+    await antigravity.refresh();
+    await expect(results).toContainText('执行失败');
+    await expect(unread).toBeVisible();
+    await open.tap();
+    await expect(page.getByText('执行出错，请在 Antigravity 桌面端查看详情')).toBeInViewport();
+    await back.tap();
+    await expect(open).toBeVisible();
+    await expect(unread).toHaveCount(0);
+  } finally { await rig.close(); }
+});
+
 test('桌面任务融入当前和历史会话，旧入口、连接提示、项目筛选与返回路径可用', async ({ page }) => {
   const rig = await fixture();
   try {

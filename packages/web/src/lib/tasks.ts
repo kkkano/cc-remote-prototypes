@@ -122,7 +122,7 @@ export function taskTitles(sessions: SessionInfo[]): Map<string, string> {
 }
 
 export function taskStatus(s: SessionInfo): string {
-  if (s.agent === 'antigravity') return s.state === 'idle' ? '空闲' : '桌面执行中';
+  if (s.agent === 'antigravity' && !hasResult(s)) return s.state === 'idle' ? '空闲' : '桌面执行中';
   if (s.interaction) {
     if (s.interaction.status === 'uncertain') return '结果待核实';
     return s.interaction.status === 'submitting' ? '正在提交' : '等待电脑确认';

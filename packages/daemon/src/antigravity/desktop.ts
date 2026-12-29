@@ -131,6 +131,7 @@ export class AntigravityDesktop {
       const latest = update ?? this.cursors.get(sid)?.message;
       const message = latest?.id === session.lastMessageId ? latest : undefined;
       const run = this.runs.get(sid);
+      session.turn = null;
       if (session.state === 'running') {
         // 运行状态和第一条新记录可能在同一次轮询到达。初次发现的会话以现有记录为基线。
         if (!run || run.endedAt != null) {
@@ -138,18 +139,30 @@ export class AntigravityDesktop {
         }
         continue;
       }
-      // 一次轮询间隔内就失败的任务也要提醒。首次同步、恢复连接和回退历史不补发。
-      if (!run) {
-        if (before && message?.kind === 'error' && message.id !== before.lastMessageId && message.ts >= this.lastPoll) {
-          results.push({ session, kind: 'error', durationMs: 0 });
-        }
+      // 列表每次轮询都会重建。仅保留同一条结果，首次同步和历史回退不产生未读。
+      if (before?.turn && before.turn.id === session.lastMessageId) {
+        session.turn = before.turn;
         continue;
       }
-      run.endedAt ??= now;
-      if (now - run.endedAt > 15_000 || (message?.kind === 'user' && message.ts > run.endedAt)) this.runs.delete(sid);
-      else if (message && message.id !== run.baseline && message.ts >= run.since && (message.kind === 'reply' || message.kind === 'error')) {
-        results.push({ session, kind: message.kind, durationMs: run.endedAt - run.startedAt });
-        this.runs.delete(sid);
+      if (run) {
+        run.endedAt ??= now;
+        if (now - run.endedAt > 15_000 || (message?.kind === 'user' && message.ts > run.endedAt)) {
+          this.runs.delete(sid);
+          continue;
+        }
+      }
+      if (!message || (message.kind !== 'reply' && message.kind !== 'error')) continue;
+      if (run) {
+        if (message.id === run.baseline || message.ts < run.since) continue;
+      } else if (!before || message.id === before.lastMessageId || message.ts < this.lastPoll) continue;
+
+      const startedAt = run?.startedAt ?? message.ts;
+      const endedAt = run?.endedAt ?? message.ts;
+      session.turn = { id: message.id, startedAt, endedAt, outcome: message.kind === 'reply' ? 'completed' : 'failed' };
+      this.runs.delete(sid);
+      // 轮询间已结束的短任务也显示结果，只有错误需要立即推送。
+      if (run || message.kind === 'error') {
+        results.push({ session, kind: message.kind, durationMs: endedAt - startedAt });
       }
     }
     if (!update) {
@@ -296,7 +309,7 @@ export class AntigravityDesktop {
         if (status !== 'idle') continue;
         const current = this.sessions.find((s) => s.sid === sid);
         if (!current) throw new Error('桌面会话已变更，请重新打开');
-        const next: SessionInfo = { ...current, state: 'idle', activity: null, lastEventAt: Date.now() };
+        const next: SessionInfo = { ...current, state: 'idle', activity: null, turn: null, lastEventAt: Date.now() };
         this.checking.delete(sid);
         this.runs.delete(sid);
         this.sessions = this.sessions.map((s) => s === current ? next : s);

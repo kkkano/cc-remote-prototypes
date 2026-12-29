@@ -361,7 +361,7 @@ export class Conn {
   private computeReadTurns(sessions: SessionInfo[]): ReadTurns {
     const device = this.state.device?.id;
     if (!device) return this.state.readTurns;
-    const tasks = (list: SessionInfo[]) => new Set(list.filter((s) => s.agent !== 'antigravity').map((s) => s.taskId ?? s.sid));
+    const tasks = (list: SessionInfo[]) => new Set(list.map((s) => s.taskId ?? s.sid));
     const before = tasks(this.state.sessions);
     const current = tasks(sessions);
     let readTurns: ReadTurns = this.state.readTurns;
@@ -371,7 +371,8 @@ export class Conn {
         if (readTurns === this.state.readTurns) readTurns = { ...readTurns };
         delete readTurns[task];
       }
-      void kvDel(`read:${device}:${task}`);
+      // 桌面离线或会话移出近期列表时，保留本机已读记录供下次同步。
+      if (!task.startsWith('ag_')) void kvDel(`read:${device}:${task}`);
     }
     for (const task of current) {
       if (before.has(task)) continue;
