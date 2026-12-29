@@ -47,7 +47,7 @@ describe('overlay → -c', () => {
       overlay: { model_provider: 'ccr', 'model_providers.ccr.env_key': 'CCR_KEY' },
       flags: { skip_permissions: true },
     });
-    const plan = buildCodexLaunch(p, { cwd: dir, resume: 'abc-123', model: 'gpt-y', effort: 'high' }, ctx({ ...base(), CODEX_THREAD_ID: 't', CODEX_HOME: join(dir, 'h') }));
+    const plan = buildCodexLaunch(p, { cwd: dir, resume: 'abc-123', model: 'gpt-y', effort: 'high' }, ctx({ ...base(), TERM: 'dumb', CODEX_THREAD_ID: 't', CODEX_HOME: join(dir, 'h') }));
     const args = plan.target.args as string[];
     expect(args.slice(0, 2)).toEqual(['resume', 'abc-123']);
     expect(args).toContain('model_provider="ccr"');
@@ -56,6 +56,7 @@ describe('overlay → -c', () => {
     expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
     expect(args.join(' ')).not.toContain('sk-fake-secret');
     expect(plan.env.CCR_KEY).toBe('sk-fake-secret');
+    expect(plan.env.TERM).toBe('xterm-256color');
     expect(plan.env.CODEX_HOME).toBe(join(dir, 'h').replace(/\\/g, '/'));
     expect(Object.keys(plan.env).map((k) => k.toUpperCase())).not.toContain('CODEX_THREAD_ID');
     expect(plan.settings).toBeNull();
@@ -240,6 +241,7 @@ describe('画面 → 状态', () => {
   it('启动完成、审批、首次启动的选择；回复正文里的问句不算', () => {
     expect(codexScreenState(screen('› Ask Codex to do anything', '  ? for shortcuts'), { state: 'starting', turnActive: false })).toBe('idle');
     expect(codexScreenState(screen('Welcome to Codex', '> 1. Sign in with ChatGPT', 'Press enter to continue'), { state: 'starting', turnActive: false })).toBe('needs_confirm');
+    expect(codexScreenState(screen('WARNING: TERM is set to "dumb".', 'Continue anyway? [y/N]: '), { state: 'starting', turnActive: false })).toBe('needs_confirm');
     expect(codexScreenState(screen('Folder access', 'E:\\ccremote', 'Trust this folder?', '› 1. Trust and continue', 'enter continue · esc back'), { state: 'idle', turnActive: false })).toBe('needs_confirm');
     expect(codexScreenState(screen('  Would you like to run the following command?', '› 1. Yes, proceed (y)', '  Press enter to confirm or esc to cancel'), { state: 'running', turnActive: true })).toBe('needs_confirm');
     expect(codexScreenState(screen('• Ran echo', '• Working (1s • esc to interrupt)'), { state: 'needs_confirm', turnActive: true })).toBe('running');

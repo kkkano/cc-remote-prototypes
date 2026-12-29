@@ -66,6 +66,8 @@ export function prepareCodexHome(p: Profile, home: string): void {
 export function buildCodexLaunch(profile: Profile, req: LaunchRequest, ctx: LaunchContext): LaunchPlan {
   const warnings: string[] = [];
   const env = new EnvBuilder(ctx.baseEnv).applyBuiltinClear();
+  // 后台可能从非交互终端启动，托管的 Codex 实际运行在 xterm PTY 中。
+  if (!env.get('TERM') || env.get('TERM') === 'dumb') env.set('TERM', 'xterm-256color');
   for (const k of profile.env_clear) env.delete(k);
   for (const [k, v] of Object.entries(profile.env)) env.set(k, typeof v === 'string' ? v : resolveSecret(v.secret, ctx.baseEnv));
 

@@ -166,7 +166,7 @@ export function applyRollout(
  */
 const PROMPT = /^(?:Press enter to confirm or esc to cancel|Press enter to continue|Trust this folder\?|enter continue\s*·\s*esc back)$/i;
 /** 只在启动阶段算"需要确认"的选择（沙盒设置、有新版本）；会话中打开 /model 这类选择框不算 */
-const START_PROMPT = /^(?:enter select\s*·\s*esc back|enter continue\s*·\s*esc skip)$/i;
+const START_PROMPT = /^(?:enter select\s*·\s*esc back|enter continue\s*·\s*esc skip|Continue anyway\? \[y\/N\]:)$/i;
 /** 输入框已经就绪 */
 const READY = /^(?:[›>]\s*Ask Codex to do anything|\? for shortcuts(?:\s+⚠.*)?)$/i;
 const BUSY = /^(?:[•✻]\s*[^()]*\([^()]*\besc to interrupt\)|esc to interrupt)$/i;
