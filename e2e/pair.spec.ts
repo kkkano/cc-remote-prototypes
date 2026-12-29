@@ -173,6 +173,7 @@ test('手机通知需要浏览器授权和当前设备订阅，授权撤回或�
   const count = () => pushes().filter((p) => p.kind === 'test').length;
   const initial = count();
   await expect(send).toBeDisabled();
+  await expect(me).toContainText('未订阅推送');
   await page.getByRole('button', { name: '开启这台设备的通知' }).tap();
   await expect(me).toContainText('已订阅推送');
   await send.tap();
@@ -189,7 +190,7 @@ test('手机通知需要浏览器授权和当前设备订阅，授权撤回或�
   await expect(page.getByText(/通知权限已被拒绝/)).toBeVisible();
   await expect(send).toBeDisabled();
   await page.getByRole('button', { name: '关闭这台设备的通知' }).tap();
-  await expect(me).not.toContainText('已订阅推送');
+  await expect(me).toContainText('未订阅推送');
   expect(count()).toBe(initial + 1);
 });
 

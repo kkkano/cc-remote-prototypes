@@ -126,7 +126,7 @@ export function Settings({ onCheck }: { onCheck: () => void }) {
                   </span>
                   <span className="d">
                     {d.local ? '用本机令牌访问，不能吊销' : `${ago(d.lastSeenAt, now)}用过`}
-                    {d.push ? '，已订阅推送' : ''}
+                    {d.push ? '，已订阅推送' : '，未订阅推送'}
                   </span>
                 </span>
                 {!d.local && (
